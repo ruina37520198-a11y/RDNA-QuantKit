@@ -51,8 +51,9 @@ if (-not $hasDeps) {
     if ($LASTEXITCODE -ne 0) { throw "pip install -r requirements.txt failed." }
 }
 
-# 2. Ensure prebuilt rdna9070.exe + bundled ROCm runtime DLLs exist (download from GitHub Release ZIP if missing)
-$needEngine = (-not (Test-Path $exe)) -or (-not (Test-Path (Join-Path (Split-Path -Parent $exe) "amdhip64_7.dll")))
+# 2. Ensure prebuilt rdna9070.exe + bundled ROCm 7 runtime DLLs exist (download from GitHub Release ZIPs if missing)
+$dstEngDir = Split-Path -Parent $exe
+$needEngine = (-not (Test-Path $exe)) -or (-not (Test-Path (Join-Path $dstEngDir "amdhip64_7.dll")))
 if ($needEngine) {
     if ($SkipDownload) {
         if (-not (Test-Path $exe)) {
@@ -62,7 +63,7 @@ if ($needEngine) {
         $zipName = "RDNA-QuantKit-$ReleaseTag-Windows-x64.zip"
         $relUrl  = "https://github.com/$GhRepo/releases/download/$ReleaseTag/$zipName"
         $tmpZip  = Join-Path $env:TEMP $zipName
-        Write-Host "[QUICKSTART] Downloading prebuilt engine + ROCm DLLs from $relUrl ..."
+        Write-Host "[QUICKSTART] Downloading prebuilt engine + core ROCm DLLs from $relUrl ..."
         Invoke-WebRequest -Uri $relUrl -OutFile $tmpZip -UseBasicParsing
         $tmpDir = Join-Path $env:TEMP ("rdna_extract_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
         Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
@@ -71,7 +72,6 @@ if ($needEngine) {
             throw "rdna9070.exe not found inside $zipName"
         }
         $srcEngDir = $foundExe.DirectoryName
-        $dstEngDir = Split-Path -Parent $exe
         New-Item -ItemType Directory -Force -Path $dstEngDir | Out-Null
         Copy-Item -Force "$srcEngDir\rdna9070.exe" $exe
         Get-ChildItem -Path $srcEngDir -Filter "*.dll" | ForEach-Object {
@@ -82,8 +82,42 @@ if ($needEngine) {
             Copy-Item -Recurse -Force $srcLic (Join-Path $dstEngDir "licenses")
         }
         Remove-Item -Recurse -Force $tmpDir, $tmpZip -ErrorAction SilentlyContinue
-        Write-Host "[QUICKSTART] Installed self-contained engine + ROCm DLLs into: $dstEngDir"
+        Write-Host "[QUICKSTART] Installed engine + core ROCm DLLs into: $dstEngDir"
     }
+}
+
+# 2b. Ensure matched amd_comgr.dll exists (auto-download paired ROCm7-Comgr-DLL.zip if missing)
+$comgrCheckDirs = @($dstEngDir)
+if ($RocmBin -ne "")    { $comgrCheckDirs += ($RocmBin -split ";") }
+if ($env:RDNA_ROCM_BIN) { $comgrCheckDirs += ($env:RDNA_ROCM_BIN -split ";") }
+if ($env:ROCM_PATH)     { $comgrCheckDirs += (Join-Path $env:ROCM_PATH "bin") }
+$hasComgr = $false
+foreach ($d in $comgrCheckDirs) {
+    if ($d -and (Test-Path (Join-Path $d "amd_comgr.dll"))) { $hasComgr = $true; break }
+}
+if (-not $hasComgr -and -not $SkipDownload) {
+    $comgrZipName = "RDNA-QuantKit-$ReleaseTag-ROCm7-Comgr-DLL.zip"
+    $comgrUrl     = "https://github.com/$GhRepo/releases/download/$ReleaseTag/$comgrZipName"
+    $tmpComgrZip  = Join-Path $env:TEMP $comgrZipName
+    Write-Host "[QUICKSTART] Downloading matched ROCm 7 amd_comgr.dll from $comgrUrl ..."
+    Invoke-WebRequest -Uri $comgrUrl -OutFile $tmpComgrZip -UseBasicParsing
+    $tmpComgrDir = Join-Path $env:TEMP ("rdna_comgr_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+    Expand-Archive -Path $tmpComgrZip -DestinationPath $tmpComgrDir -Force
+    $foundComgr = Get-ChildItem -Path $tmpComgrDir -Recurse -Filter "amd_comgr.dll" | Select-Object -First 1
+    if (-not $foundComgr) {
+        throw "amd_comgr.dll not found inside $comgrZipName"
+    }
+    New-Item -ItemType Directory -Force -Path $dstEngDir | Out-Null
+    Copy-Item -Force $foundComgr.FullName (Join-Path $dstEngDir "amd_comgr.dll")
+    $srcComgrLic = Join-Path $foundComgr.DirectoryName "licenses"
+    if (Test-Path $srcComgrLic) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $dstEngDir "licenses") | Out-Null
+        Get-ChildItem -Path $srcComgrLic -File | ForEach-Object {
+            Copy-Item -Force $_.FullName (Join-Path $dstEngDir "licenses\$($_.Name)")
+        }
+    }
+    Remove-Item -Recurse -Force $tmpComgrDir, $tmpComgrZip -ErrorAction SilentlyContinue
+    Write-Host "[QUICKSTART] Installed amd_comgr.dll into: $dstEngDir"
 }
 
 # 3. Ensure model GGUF exists (resumable download from Hugging Face if missing)
@@ -116,14 +150,16 @@ if ($env:ROCM_PATH) { $dllDirs += (Join-Path $env:ROCM_PATH "bin") }
 $dllDirs += (Split-Path -Parent $exe)
 $dllDirs += ($env:PATH -split ";")
 $hasHip = $false
+$hasComgrFinal = $false
 foreach ($d in $dllDirs) {
-    if ($d -and (Test-Path (Join-Path $d "amdhip64_7.dll"))) { $hasHip = $true; break }
+    if ($d -and (Test-Path (Join-Path $d "amdhip64_7.dll"))) { $hasHip = $true }
+    if ($d -and (Test-Path (Join-Path $d "amd_comgr.dll")))  { $hasComgrFinal = $true }
 }
-if (-not $hasHip) {
+if (-not $hasHip -or -not $hasComgrFinal) {
     Write-Warning (
-        "amdhip64_7.dll was not detected in PATH or -RocmBin. " +
-        "rdna9070.exe requires Windows AMD ROCm 7 HIP runtime DLLs (amdhip64_7.dll, rocblas.dll, libhipblaslt.dll). " +
-        "Pass -RocmBin <dir> or set `$env:RDNA_ROCM_BIN if startup reports STATUS_DLL_NOT_FOUND."
+        "Required Windows AMD ROCm 7 HIP runtime DLLs (amdhip64_7.dll / amd_comgr.dll) were not all detected. " +
+        "Extract both GitHub Release ZIPs (RDNA-QuantKit-$ReleaseTag-Windows-x64.zip + RDNA-QuantKit-$ReleaseTag-ROCm7-Comgr-DLL.zip), " +
+        "rerun without -SkipDownload, or pass -RocmBin <dir>."
     )
 }
 

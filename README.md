@@ -41,7 +41,7 @@
 ### Prerequisites / 事前需求
 - **GPU**: AMD Radeon RX 9070 (`gfx1201`) real-silicon verified. The prebuilt 13-arch fat binary also compiles with `0` VGPR/SGPR spills for RDNA 4 (`gfx1200`, `gfx1201`), RDNA 3.5 (`gfx1150–1152`), RDNA 3 (`gfx1100–1103`), and RDNA 2 (`gfx1030–1035`) *(non-`gfx1201` targets are ISA-audited only, not hardware-tested)*.
 - **Python**: Python `3.10+` (`python` on `PATH`).
-- **AMD ROCm Runtime DLLs**: **Already bundled** inside `RDNA-QuantKit-v2.14.6-Windows-x64.zip` (`amdhip64_7.dll`, `amd_comgr.dll`, `rocblas.dll`, `libhipblaslt.dll`, `rocm_kpack.dll`, `libtensilelite-host.dll`, `origami.dll` — zero external ROCm SDK install required; only standard AMD Adrenalin GPU driver needed! If building from source without the Release ZIP, pass `-RocmBin <dir>` or set `$env:RDNA_ROCM_BIN`).
+- **AMD ROCm Runtime DLLs**: **Already bundled** in the GitHub Release (`v2.14.6`) across two standard Windows ZIPs — `RDNA-QuantKit-v2.14.6-Windows-x64.zip` (`rdna9070.exe` + `amdhip64_7.dll`, `rocblas.dll`, `libhipblaslt.dll`, `rocm_kpack.dll`, `libtensilelite-host.dll`, `origami.dll`) and `RDNA-QuantKit-v2.14.6-ROCm7-Comgr-DLL.zip` (`amd_comgr.dll`, auto-downloaded by `.\quickstart.ps1`, or extract both ZIPs into the same folder for offline use). Zero external ROCm SDK installation required — only standard AMD Adrenalin GPU driver needed! *(If building from source without the Release ZIPs, pass `-RocmBin <dir>` or set `$env:RDNA_ROCM_BIN`.)*
 
 ### Option A — One-Click Quickstart (Recommended / 推薦一鍵啟動)
 
@@ -49,7 +49,7 @@
 2. Open PowerShell in the extracted folder and run:
 
 ```powershell
-# Auto-creates server_venv, installs requirements.txt, downloads Ornith-1.5-9B Q4_M (~5.24 GiB) from Hugging Face, and starts http://127.0.0.1:8090
+# Auto-creates server_venv, installs requirements.txt, auto-fetches matched amd_comgr.dll + Ornith-1.5-9B Q4_M (~5.24 GiB) from Hugging Face, and starts http://127.0.0.1:8090
 .\quickstart.ps1
 
 # Optional: enable customizable phrase ban & TTS tag redirection (hot-reloaded on file edit!)
