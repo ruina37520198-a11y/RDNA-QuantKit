@@ -1,0 +1,28 @@
+{
+  "enabled": true,
+  "fields": [
+    "reply",
+    "spoken_text",
+    "text"
+  ],
+  "apply_to_plain_text": true,
+  "max_replacements": 16,
+  "ban": [
+    "[cues"
+  ],
+  "replace": {
+    "哈哈哈": "[laughs]",
+    "哈哈哈哈": "[laughs]",
+    "呵呵呵": "[laughs]",
+    "嘻嘻嘻": "[laughs]",
+    "嘻嘻": "[laughs]",
+    "嘿嘿嘿": "[laughs]",
+    "嘆了口氣": "[sighs]",
+    "咳咳咳": "[coughs]",
+    "咳咳": "[coughs]",
+    "深吸一口氣": "[breath]",
+    "ふふふ": "[laughs]",
+    "あはは": "[laughs]",
+    "ははは": "[laughs]"
+  }
+}

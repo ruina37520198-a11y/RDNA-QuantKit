@@ -1,0 +1,969 @@
+#!/usr/bin/env python3
+"""Pure-CPU Unit, Property & Adversarial Boundary Tests for rdna_server.py (v2.14.6) and smoke_chat_27b.py."""
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import re
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from unittest import mock
+
+KIT_DIR = Path(__file__).resolve().parent
+if str(KIT_DIR) not in sys.path:
+    sys.path.insert(0, str(KIT_DIR))
+
+import llguidance
+from fastapi.testclient import TestClient
+
+import check_engine_health as ceh
+import rdna_server as rs
+from smoke_chat_27b import Qwen35GGUFTokenizer
+
+
+class TestPhraseRulesNormalization(unittest.TestCase):
+    def test_defaults_and_valid(self) -> None:
+        d = rs.normalize_phrase_rules(None)
+        self.assertEqual(d["enabled"], False)
+        self.assertEqual(d["ban"], [])
+        self.assertEqual(d["replace"], {})
+        self.assertEqual(d["fields"], [])
+        self.assertEqual(d["apply_to_plain_text"], True)
+        self.assertEqual(d["max_replacements"], 16)
+
+        v = rs.normalize_phrase_rules({
+            "enabled": True,
+            "ban": ["[cues", "", "[cues"],
+            "replace": {"哈哈哈": "[laughs]", "same": "same", "": "x", "y": ""},
+            "fields": [" reply ", ""],
+            "apply_to_plain_text": False,
+            "max_replacements": 8,
+        })
+        self.assertTrue(v["enabled"])
+        self.assertEqual(v["ban"], ["[cues"])
+        self.assertEqual(v["replace"], {"哈哈哈": "[laughs]"})
+        self.assertEqual(v["fields"], ["reply"])
+        self.assertFalse(v["apply_to_plain_text"])
+        self.assertEqual(v["max_replacements"], 8)
+
+    def test_strict_rejects_falsy_and_wrong_types(self) -> None:
+        bad_payloads: List[Any] = [
+            "not-a-dict",
+            123,
+            {"enabled": "false"},
+            {"enabled": 1},
+            {"apply_to_plain_text": "true"},
+            {"ban": False},
+            {"ban": ""},
+            {"ban": [123]},
+            {"replace": False},
+            {"replace": ["a"]},
+            {"replace": {"k": 1}},
+            {"fields": 0},
+            {"fields": [None]},
+            {"max_replacements": True},
+            {"max_replacements": 0},
+            {"max_replacements": -5},
+            {"max_replacements": 65},
+            {"max_replacements": 1.5},
+            {"max_replacements": float("nan")},
+            {"max_replacements": float("inf")},
+            {"ban": [f"p{i}" for i in range(129)]},
+            {"ban": ["x" * 129]},
+            {"replace": {f"k{i}": f"v{i}" for i in range(257)}},
+            {"replace": {"a" * 129: "b"}},
+        ]
+        for bad in bad_payloads:
+            with self.subTest(payload=bad):
+                with self.assertRaises(ValueError):
+                    rs.normalize_phrase_rules(bad)
+
+
+class TestFieldPathMatchingAndSchemaBan(unittest.TestCase):
+    def setUp(self) -> None:
+        self.btok = llguidance.LLTokenizer("byte")
+
+    def _compile_and_check(
+        self,
+        name: str,
+        params: Dict[str, Any],
+        ban: List[str],
+        fields: List[str],
+        ok_samples: List[str],
+        bad_samples: List[str],
+    ) -> None:
+        tools = [{"type": "function", "function": {"name": name, "parameters": params}}]
+        lark = rs.build_tool_call_lark(tools, "required", ban_phrases=ban, ban_fields=fields)
+        ir = llguidance.LLMatcher.grammar_from_lark(lark)
+        m_chk = llguidance.LLMatcher(self.btok, ir)
+        self.assertFalse(m_chk.is_error(), f"Grammar compile failed for {name}: {m_chk.get_error()}\n{lark}")
+
+        def accepts(txt: str) -> bool:
+            m = llguidance.LLMatcher(self.btok, ir)
+            for b in txt.encode("utf-8"):
+                if not m.consume_token(b):
+                    return False
+            return m.is_accepting()
+
+        for s in ok_samples:
+            self.assertTrue(accepts(s), f"{name} unexpectedly rejected valid sample: {s!r}")
+        for s in bad_samples:
+            self.assertFalse(accepts(s), f"{name} unexpectedly accepted banned/invalid sample: {s!r}")
+
+    def test_field_path_matches_string_arrays_and_nested_paths(self) -> None:
+        self.assertTrue(rs._field_path_matches(["replies", "[]"], {"replies"}))
+        self.assertTrue(rs._field_path_matches(["segments", "[]", "reply"], {"reply"}))
+        self.assertTrue(rs._field_path_matches(["segments", "[]", "reply"], {"segments[].reply"}))
+        self.assertTrue(rs._field_path_matches(["segments", "[]", "reply"], {"segments.reply"}))
+        self.assertTrue(rs._field_path_matches(["segments", "[]", "reply"], {"segments[].*"}))
+        self.assertTrue(rs._field_path_matches(["segments", "[]", "reply"], {"segments[]"}))
+        self.assertFalse(rs._field_path_matches(["segments", "[]", "expression"], {"reply"}))
+        self.assertFalse(rs._field_path_matches(["segments", "[]", "cues", "[]"], {"segments"}))
+        self.assertFalse(rs._field_path_matches(["segments_alt", "[]", "reply"], {"segments[]"}))
+
+    def test_optional_mixed_object_allows_whitespace_before_comma(self) -> None:
+        self._compile_and_check(
+            "opt_mix",
+            {
+                "type": "object",
+                "properties": {
+                    "payload": {
+                        "type": "object",
+                        "properties": {
+                            "opt_a": {"type": "string"},
+                            "reply": {"type": "string"},
+                            "opt_b": {"type": "integer"},
+                        },
+                        "required": ["reply"],
+                    }
+                },
+                "required": ["payload"],
+            },
+            ban=["[cues"],
+            fields=["reply"],
+            ok_samples=[
+                '<tool_call>\n<function=opt_mix>\n<parameter=payload>\n{"reply": "hi"}\n</parameter>\n</function>\n</tool_call>',
+                '<tool_call>\n<function=opt_mix>\n<parameter=payload>\n{"opt_a": "x" , "reply": "hi" , "opt_b": 2}\n</parameter>\n</function>\n</tool_call>',
+                '<tool_call>\n<function=opt_mix>\n<parameter=payload>\n{"opt_a": "[cues ok here", "reply": "clean"}\n</parameter>\n</function>\n</tool_call>',
+            ],
+            bad_samples=[
+                '<tool_call>\n<function=opt_mix>\n<parameter=payload>\n{"reply": "[cues:bad]"}\n</parameter>\n</function>\n</tool_call>',
+            ],
+        )
+
+    def test_string_array_ban_enforced(self) -> None:
+        self._compile_and_check(
+            "arr_str",
+            {
+                "type": "object",
+                "properties": {
+                    "replies": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 2}
+                },
+                "required": ["replies"],
+            },
+            ban=["[cues"],
+            fields=["replies"],
+            ok_samples=[
+                '<tool_call>\n<function=arr_str>\n<parameter=replies>\n["hello" , "world"]\n</parameter>\n</function>\n</tool_call>',
+            ],
+            bad_samples=[
+                '<tool_call>\n<function=arr_str>\n<parameter=replies>\n["[cues:1"]\n</parameter>\n</function>\n</tool_call>',
+                '<tool_call>\n<function=arr_str>\n<parameter=replies>\n["ok", "[cues:2"]\n</parameter>\n</function>\n</tool_call>',
+            ],
+        )
+
+    def test_anyof_nullable_and_top_level_ref_ban(self) -> None:
+        self._compile_and_check(
+            "anyof_obj",
+            {
+                "type": "object",
+                "properties": {
+                    "seg": {
+                        "anyOf": [
+                            {"type": "object", "properties": {"reply": {"type": "string"}}, "required": ["reply"]},
+                            {"type": "null"},
+                        ]
+                    }
+                },
+                "required": ["seg"],
+            },
+            ban=["[cues"],
+            fields=["reply"],
+            ok_samples=[
+                '<tool_call>\n<function=anyof_obj>\n<parameter=seg>\n{"reply": "ok"}\n</parameter>\n</function>\n</tool_call>',
+                '<tool_call>\n<function=anyof_obj>\n<parameter=seg>\nnull\n</parameter>\n</function>\n</tool_call>',
+            ],
+            bad_samples=[
+                '<tool_call>\n<function=anyof_obj>\n<parameter=seg>\n{"reply": "[cues"}\n</parameter>\n</function>\n</tool_call>',
+            ],
+        )
+
+        self._compile_and_check(
+            "ref_param",
+            {
+                "type": "object",
+                "$defs": {
+                    "Seg": {"type": "object", "properties": {"reply": {"type": "string"}}, "required": ["reply"]}
+                },
+                "properties": {"seg": {"$ref": "#/$defs/Seg"}},
+                "required": ["seg"],
+            },
+            ban=["[cues"],
+            fields=["reply"],
+            ok_samples=[
+                '<tool_call>\n<function=ref_param>\n<parameter=seg>\n{"reply": "ok"}\n</parameter>\n</function>\n</tool_call>',
+            ],
+            bad_samples=[
+                '<tool_call>\n<function=ref_param>\n<parameter=seg>\n{"reply": "[cues"}\n</parameter>\n</function>\n</tool_call>',
+            ],
+        )
+
+    def test_array_cardinality_matrix_and_invalid_bounds(self) -> None:
+        for min_i, max_i in [
+            (0, 0), (0, 1), (0, 2), (0, None),
+            (1, 1), (1, 2), (1, 3), (1, None),
+            (2, 2), (2, 3), (2, None),
+        ]:
+            arr_schema: Dict[str, Any] = {
+                "type": "array",
+                "minItems": min_i,
+                "items": {"type": "object", "properties": {"reply": {"type": "string"}}, "required": ["reply"]},
+            }
+            if max_i is not None:
+                arr_schema["maxItems"] = max_i
+            params = {"type": "object", "properties": {"segments": arr_schema}, "required": ["segments"]}
+            ok_s: List[str] = []
+            bad_s: List[str] = []
+            for cnt in (0, 1, 2, 3):
+                body = "[" + ", ".join('{"reply": "ok"}' for _ in range(cnt)) + "]"
+                full = f"<tool_call>\n<function=mat>\n<parameter=segments>\n{body}\n</parameter>\n</function>\n</tool_call>"
+                if cnt >= min_i and (max_i is None or cnt <= max_i):
+                    ok_s.append(full)
+                else:
+                    bad_s.append(full)
+            if max_i is None or max_i >= 1:
+                cnt_ban = max(1, min_i)
+                body_b = "[" + ", ".join('{"reply": "[cues"}' for _ in range(cnt_ban)) + "]"
+                bad_s.append(f"<tool_call>\n<function=mat>\n<parameter=segments>\n{body_b}\n</parameter>\n</function>\n</tool_call>")
+            with self.subTest(min_i=min_i, max_i=max_i):
+                self._compile_and_check("mat", params, ban=["[cues"], fields=["reply"], ok_samples=ok_s, bad_samples=bad_s)
+
+        # Invalid minItems > maxItems must raise ValueError rather than silently widening maxItems
+        with self.assertRaises(ValueError):
+            rs.build_tool_call_lark(
+                [{
+                    "type": "function",
+                    "function": {
+                        "name": "bad_bounds",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "segments": {
+                                    "type": "array",
+                                    "minItems": 3,
+                                    "maxItems": 1,
+                                    "items": {"type": "object", "properties": {"reply": {"type": "string"}}},
+                                }
+                            },
+                            "required": ["segments"],
+                        },
+                    },
+                }],
+                "required",
+                ban_phrases=["[cues"],
+                ban_fields=["reply"],
+            )
+
+    def test_string_length_bounds_and_implicit_object_type_and_json_schema_ban(self) -> None:
+        # 1. Implicit object schema (properties without explicit "type": "object") + minLength/maxLength preserved under ban!
+        self._compile_and_check(
+            "len_and_implicit",
+            {
+                "type": "object",
+                "properties": {
+                    "payload": {
+                        "properties": {
+                            "reply": {"type": "string", "minLength": 5, "maxLength": 8},
+                        },
+                        "required": ["reply"],
+                    }
+                },
+                "required": ["payload"],
+            },
+            ban=["[cues"],
+            fields=["reply"],
+            ok_samples=[
+                '<tool_call>\n<function=len_and_implicit>\n<parameter=payload>\n{"reply": "hello"}\n</parameter>\n</function>\n</tool_call>',
+                '<tool_call>\n<function=len_and_implicit>\n<parameter=payload>\n{"reply": "12345678"}\n</parameter>\n</function>\n</tool_call>',
+            ],
+            bad_samples=[
+                '<tool_call>\n<function=len_and_implicit>\n<parameter=payload>\n{"reply": "hi"}\n</parameter>\n</function>\n</tool_call>',
+                '<tool_call>\n<function=len_and_implicit>\n<parameter=payload>\n{"reply": "123456789"}\n</parameter>\n</function>\n</tool_call>',
+                '<tool_call>\n<function=len_and_implicit>\n<parameter=payload>\n{"reply": "[cues"}\n</parameter>\n</function>\n</tool_call>',
+            ],
+        )
+
+        # Invalid minLength > maxLength or negative/bool bounds must raise ValueError
+        for bad_s in (
+            {"type": "string", "minLength": 5, "maxLength": 2},
+            {"type": "string", "minLength": -1},
+            {"type": "string", "maxLength": True},
+        ):
+            with self.subTest(bad_s=bad_s):
+                with self.assertRaises(ValueError):
+                    rs.build_json_schema_ban_lark(
+                        {"type": "object", "properties": {"reply": bad_s}, "required": ["reply"]},
+                        ["[cues"],
+                        ["reply"],
+                    )
+
+        # 2. Standalone response_format: json_schema + ban
+        schema = {
+            "type": "object",
+            "properties": {
+                "reply": {"type": "string"},
+                "mood": {"type": "string"},
+            },
+            "required": ["reply", "mood"],
+        }
+        lark = rs.build_json_schema_ban_lark(schema, ["[cues"], ["reply"])
+        self.assertIsNotNone(lark)
+        ir = llguidance.LLMatcher.grammar_from_lark(lark)
+
+        def acc_js(txt: str) -> bool:
+            m = llguidance.LLMatcher(self.btok, ir)
+            for b in txt.encode("utf-8"):
+                if not m.consume_token(b):
+                    return False
+            return m.is_accepting()
+
+        self.assertTrue(acc_js('{"reply": "clean", "mood": "[cues allowed here"}'))
+        self.assertFalse(acc_js('{"reply": "[cues:bad", "mood": "ok"}'))
+
+        # 3. tool_choice="auto" with ban enforces ban on both plain text and target tool fields
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "speak",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"reply": {"type": "string"}, "mood": {"type": "string"}},
+                    "required": ["reply"],
+                },
+            },
+        }]
+        lark_auto = rs.build_tool_call_lark(tools, "auto", ban_phrases=["[cues"], ban_fields=["reply"], apply_to_plain_text=True)
+        ir_auto = llguidance.LLMatcher.grammar_from_lark(lark_auto)
+
+        def acc_auto(txt: str) -> bool:
+            m = llguidance.LLMatcher(self.btok, ir_auto)
+            for b in txt.encode("utf-8"):
+                if not m.consume_token(b):
+                    return False
+            return m.is_accepting()
+
+        self.assertTrue(acc_auto("Normal plain answer."))
+        self.assertFalse(acc_auto("Bad [cues plain answer."))
+        self.assertTrue(acc_auto("<tool_call>\n<function=speak>\n<parameter=reply>\nhello\n</parameter>\n<parameter=mood>\n[cues ok\n</parameter>\n</function>\n</tool_call>"))
+        self.assertFalse(acc_auto("<tool_call>\n<function=speak>\n<parameter=reply>\n[cues bad\n</parameter>\n</function>\n</tool_call>"))
+
+    def test_coerce_param_value_unwraps_ref_and_anyof_nullable(self) -> None:
+        params_schema = {
+            "type": "object",
+            "$defs": {"MyInt": {"type": "integer"}, "MyObj": {"type": "object", "properties": {"k": {"type": "string"}}}},
+            "properties": {
+                "opt_int": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                "opt_int_null": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                "ref_int": {"$ref": "#/$defs/MyInt"},
+                "opt_str": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "ref_obj": {"$ref": "#/$defs/MyObj"},
+            },
+        }
+        tc = rs._parse_single_tool_call_inner(
+            "<function=f>\n"
+            "<parameter=opt_int>\n5\n</parameter>\n"
+            "<parameter=opt_int_null>\nnull\n</parameter>\n"
+            "<parameter=ref_int>\n42\n</parameter>\n"
+            "<parameter=opt_str>\ntrue\n</parameter>\n"
+            '<parameter=ref_obj>\n{"k": "v"}\n</parameter>\n'
+            "</function>",
+            {"f": params_schema},
+        )
+        self.assertIsNotNone(tc)
+        args = json.loads(tc["function"]["arguments"])
+        self.assertEqual(args["opt_int"], 5)
+        self.assertIs(type(args["opt_int"]), int)
+        self.assertIsNone(args["opt_int_null"])
+        self.assertEqual(args["ref_int"], 42)
+        self.assertIs(type(args["ref_int"]), int)
+        self.assertEqual(args["opt_str"], "true")
+        self.assertIs(type(args["opt_str"]), str)
+        self.assertEqual(args["ref_obj"], {"k": "v"})
+
+
+class TestPhraseRedirectorStateMachine(unittest.TestCase):
+    def test_string_param_starting_with_bracket_not_misparsed_as_json(self) -> None:
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "speak",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"reply": {"type": "string"}, "mood": {"type": "string"}},
+                    "required": ["reply"],
+                },
+            },
+        }]
+        modes = rs._build_tool_param_modes(tools)
+        self.assertEqual(modes[("speak", "reply")], "raw")
+        r = rs._PhraseRedirector({"哈哈哈": "[laughs]"}, ["reply"], tools_active=True, param_modes=modes)
+        r.advance_text("<tool_call>\n<function=speak>\n<parameter=reply>\n")
+        spans = r.advance_text("[laughs] 哈哈哈\n</parameter>\n")
+        self.assertEqual(len(spans), 1)
+        self.assertEqual("[laughs] 哈哈哈\n</parameter>\n"[spans[0][0] : spans[0][1]], "[laughs] 哈哈哈\n")
+        self.assertFalse(spans[0][2])
+
+    def test_unclosed_bracket_in_untyped_param_recovers_on_close_tag(self) -> None:
+        r = rs._PhraseRedirector({"哈哈哈": "[laughs]"}, ["reply"], tools_active=True)
+        r.advance_text("<tool_call>\n<function=speak>\n<parameter=note>\n[unclosed tag\n</parameter>\n<parameter=reply>\n")
+        self.assertEqual(r.active_xml_param, "reply")
+        spans = r.advance_text("哈哈哈\n</parameter>\n")
+        self.assertTrue(len(spans) == 1)
+
+    def test_auto_mode_plain_text_and_tool_call_isolation(self) -> None:
+        r = rs._PhraseRedirector(
+            {"哈哈哈": "[laughs]"},
+            ["reply"],
+            tools_active=True,
+            apply_to_plain_text=True,
+            allow_plain_outside_tool_call=True,
+        )
+        sp_plain = r.advance_text("哈哈哈，早安！")
+        self.assertEqual(sp_plain, [(0, len("哈哈哈，早安！"), False)])
+        sp_tc = r.advance_text("<tool_call>\n<function=f>\n<parameter=expr>\n哈哈哈\n</parameter>\n</tool_call>")
+        self.assertEqual(sp_tc, [])
+
+    def test_utf8_lead_byte_filter_blocks_false_holds(self) -> None:
+        r = rs._PhraseRedirector({"嗚嗚嗚": "[sighs]", "嘆了口氣": "[sighs]"}, ["reply"], tools_active=False)
+        wu_bytes = "嗚".encode("utf-8")
+        cat_bytes = "貓".encode("utf-8")
+        self.assertIn(wu_bytes[:2], r.lead_utf8_prefixes)
+        self.assertNotIn(cat_bytes[:2], r.lead_utf8_prefixes)
+
+    def test_replace_all_in_span_multi_match_and_budget(self) -> None:
+        r = rs._PhraseRedirector({"哈哈哈": "[laughs]", "哈哈哈哈": "[laughs]", "呵呵呵": "[chuckles]"}, [], tools_active=False)
+        out, cnt, lsrc, ltgt, after = r.replace_all_in_span("哈哈哈，呵呵呵，哈哈哈哈！", in_json=False, max_count=10)
+        self.assertEqual(out, "[laughs]，[chuckles]，[laughs]！")
+        self.assertEqual(cnt, 3)
+        self.assertEqual((lsrc, ltgt, after), ("哈哈哈哈", "[laughs]", "！"))
+
+        # Budget cap of 1 stops after first replacement
+        out1, cnt1, _, _, _ = r.replace_all_in_span("哈哈哈，呵呵呵", in_json=False, max_count=1)
+        self.assertEqual(out1, "[laughs]，呵呵呵")
+        self.assertEqual(cnt1, 1)
+
+    def test_inspect_text_holds_extendable_trailing_match_and_partial_prefix(self) -> None:
+        r = rs._PhraseRedirector({"咳咳": "[coughs]", "咳咳咳": "[coughs]", "哈哈哈": "[laughs]"}, [], tools_active=False)
+        # Trailing "咳咳" could still become "咳咳咳" -> MUST hold when allow_longer_hold=True!
+        self.assertEqual(r.inspect_text("咳咳，咳咳", allow_longer_hold=True)[0], "HOLD")
+        self.assertEqual(r.inspect_text("咳咳，咳咳咳", allow_longer_hold=True)[0], "MATCH")
+        # Trailing "哈哈" after "哈哈哈，" could become second "哈哈哈" -> MUST hold!
+        self.assertEqual(r.inspect_text("哈哈哈，哈哈", allow_longer_hold=True)[0], "HOLD")
+        self.assertEqual(r.inspect_text("哈哈哈，哈哈哈", allow_longer_hold=True)[0], "MATCH")
+        self.assertEqual(r.inspect_text("哈哈哈，哈囉", allow_longer_hold=True)[0], "MATCH")
+        # When allow_longer_hold=False (EOF/budget), commits immediately
+        self.assertEqual(r.inspect_text("咳咳，咳咳", allow_longer_hold=False)[0], "MATCH")
+
+    def test_split_closing_xml_tag_cross_trims_previous_chunk(self) -> None:
+        r = rs._PhraseRedirector({"哈哈哈": "[laughs]"}, ["reply"], tools_active=True, param_modes={("f", "reply"): "raw"})
+        r.advance_text("<tool_call>\n<function=f>\n<parameter=reply>\n")
+        sp1 = r.advance_text("哈哈哈\n</")
+        self.assertEqual(sp1, [(0, 6, False)])
+        sp2 = r.advance_text("parameter>\n")
+        self.assertEqual(sp2, [])
+        self.assertEqual(r.last_cross_trim, 2)
+        self.assertIsNone(r.active_xml_param)
+
+    def test_root_json_mode_scopes_fields_and_escapes(self) -> None:
+        r = rs._PhraseRedirector({"哈哈哈": "[laughs]"}, ["reply"], tools_active=False, root_json_mode=True)
+        txt = '{"mood": "哈哈哈", "reply": "哈哈哈！"}'
+        spans = r.advance_text(txt)
+        self.assertEqual(len(spans), 1)
+        s, e, is_js = spans[0]
+        self.assertEqual(txt[s:e], "哈哈哈！")
+        self.assertTrue(is_js)
+
+
+class _DummyProc:
+    def __init__(self, rc: Optional[int] = None) -> None:
+        self._rc = rc
+
+    def poll(self) -> Optional[int]:
+        return self._rc
+
+
+class _DummyDaemon:
+    def __init__(self, rc: Optional[int] = None) -> None:
+        self.proc = _DummyProc(rc)
+        self.lock = threading.Lock()
+        self.has_mtp = False
+        self.mtp_k = 1
+        self.use_fr_spec = False
+        self.has_trunk_k3 = True
+        self.has_full_kv_ckpt = True
+        self.kv_mode = "q8_0"
+        self.pp_mode = "auto"
+        self.max_ctx_toks = 4096
+        self.n_vocab = 248320
+        self.eos_id = 248046
+        self.eot_id = 248044
+        self.prefill_calls = 0
+
+    def cmd_reset(self, clear_ckpts: bool = True) -> None:
+        pass
+
+    def cmd_prefill(self, *args: Any, **kwargs: Any) -> float:
+        self.prefill_calls += 1
+        return 0.1
+
+
+class _DummyTok:
+    def __init__(self) -> None:
+        self.special = {}
+        self.eos_id = 248046
+        self.eot_id = 248044
+        self.id2tok = []
+        self.u2b = {}
+
+    def encode(self, text: str) -> List[int]:
+        return [1] * max(1, len(text) // 4)
+
+
+class TestAPIHealthHotReloadAndCancel(unittest.TestCase):
+    def _make_stub_engine(self, rules_path: Optional[Path] = None, daemon_rc: Optional[int] = None) -> rs.RDNAInferenceEngine:
+        eng = object.__new__(rs.RDNAInferenceEngine)
+        eng.daemon = _DummyDaemon(rc=daemon_rc)
+        eng.model_id = "stub-model"
+        eng.tok = _DummyTok()
+        eng.special_set = set()
+        eng.tool_call_start_id = None
+        eng.tool_call_end_id = None
+        eng.think_start_id = None
+        eng.think_end_id = None
+        eng.id_to_bytes = []
+        eng.default_stop_ids = {248046, 248044}
+        eng._grammar_cache_lock = threading.Lock()
+        eng._grammar_cache = rs.collections.OrderedDict()
+        eng._phrase_rules_lock = threading.Lock()
+        eng._phrase_rules_path = rules_path
+        eng._phrase_rules_sig = None
+        eng._phrase_rules_fail_sig = None
+        eng._phrase_rules_last_error = None
+        eng._phrase_rules = rs.normalize_phrase_rules(None)
+        eng._phrase_anti_echo_cache = rs.collections.OrderedDict()
+        eng._lead_char_to_tids = {}
+        eng._fr_profiles = {}
+        eng._active_draft_tiles_sig = None
+        if rules_path is not None:
+            eng._reload_phrase_rules_if_changed(force=True)
+        return eng
+
+    def test_health_returns_503_when_daemon_exited(self) -> None:
+        eng = self._make_stub_engine(daemon_rc=1)
+        client = TestClient(rs.create_app(eng))
+        resp = client.get("/health")
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()["detail"], "daemon_exited")
+        self.assertEqual(resp.json()["returncode"], 1)
+
+    def test_put_phrase_rules_atomic_save_and_hot_reload_and_error_handling(self) -> None:
+        # 1. Without --phrase-rules, save=True must return 400 (no silent no-op!)
+        eng0 = self._make_stub_engine(rules_path=None)
+        c0 = TestClient(rs.create_app(eng0))
+        r_nosave = c0.put("/v1/phrase-rules", json={"enabled": True, "ban": ["x"], "save": True})
+        self.assertEqual(r_nosave.status_code, 400)
+        r_bad_save_type = c0.put("/v1/phrase-rules", json={"enabled": True, "ban": ["x"], "save": "yes"})
+        self.assertEqual(r_bad_save_type.status_code, 400)
+
+        # 2. With --phrase-rules file: atomic save, invalid JSON keeps previous rules + exposes last_error, delete resets
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sub" / "rules.json"
+            eng = self._make_stub_engine(rules_path=p)
+            c = TestClient(rs.create_app(eng))
+            r_ok = c.put("/v1/phrase-rules", json={
+                "enabled": True, "ban": ["[cues"], "replace": {"哈哈哈": "[laughs]"}, "fields": ["reply"], "save": True
+            })
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertTrue(p.exists())
+            saved = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(saved["ban"], ["[cues"])
+            self.assertEqual(saved["replace"], {"哈哈哈": "[laughs]"})
+
+            # Write broken JSON -> keeps previous good rules + reports last_error in /health
+            p.write_text("{broken json", encoding="utf-8")
+            got = c.get("/v1/phrase-rules").json()
+            self.assertTrue(got["enabled"])
+            self.assertEqual(got["ban"], ["[cues"])
+            h = c.get("/health").json()
+            self.assertIn("JSONDecodeError", h["phrase_rules"].get("last_error", ""))
+
+            # Delete file -> resets cleanly to disabled
+            p.unlink()
+            got2 = c.get("/v1/phrase-rules").json()
+            self.assertFalse(got2["enabled"])
+            self.assertEqual(got2["ban"], [])
+
+    def test_pre_cancelled_request_never_prefills(self) -> None:
+        eng = self._make_stub_engine()
+        ev = threading.Event()
+        ev.set()
+        items = list(eng.generate_stream("hello world", cancel_ev=ev))
+        self.assertEqual(items, [])
+        self.assertEqual(eng.daemon.prefill_calls, 0)
+
+    def test_invalid_messages_and_response_format_return_400(self) -> None:
+        eng = self._make_stub_engine()
+        c = TestClient(rs.create_app(eng))
+        for body in [
+            {"messages": ["not-an-object"]},
+            {"messages": [{"role": 123, "content": "hi"}]},
+            {"messages": [{"role": "user\nbad", "content": "hi"}]},
+            {"messages": [{"role": "user", "content": "hi"}], "n": 1.5},
+            {"messages": [{"role": "user", "content": "hi"}], "stream": "false"},
+            {"messages": [{"role": "user", "content": "hi"}], "enable_thinking": "false"},
+            {"messages": [{"role": "user", "content": "hi"}], "use_mtp": "false"},
+            {"messages": [{"role": "user", "content": "hi"}], "parallel_tool_calls": "false"},
+            {"messages": [{"role": "user", "content": "hi"}], "grammar": 123},
+            {"messages": [{"role": "user", "content": "hi"}], "response_format": "json_object"},
+            {"messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "bogus"}},
+            {"messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "json_schema", "json_schema": None}},
+            {"messages": [{"role": "user", "content": "hi"}], "tools": ["not-a-dict"]},
+            {"messages": [{"role": "user", "content": "hi"}], "tools": [{}]},
+            {"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "bad name"}}]},
+            {"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f", "parameters": "not-an-object"}}]},
+            {"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a>\n</function>": {"type": "string"}}}}}]},
+            {"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"bad name": {"type": "string"}}}}}]},
+            {"messages": [{"role": "user", "content": "hi"}], "top_k": 3_000_000_000},
+            {"messages": [{"role": "user", "content": "hi"}], "temperature": 1e40},
+            {"messages": [{"role": "user", "content": "hi"}], "repeat_penalty": 1e40},
+            {"messages": [{"role": "user", "content": "hi"}], "frequency_penalty": 1e40},
+            {"messages": [{"role": "user", "content": "hi"}], "presence_penalty": -1e40},
+        ]:
+            with self.subTest(body=body):
+                r = c.post("/v1/chat/completions", json=body)
+                self.assertEqual(r.status_code, 400, f"Expected 400, got {r.status_code}: {r.text}")
+
+    def test_dead_daemon_and_mid_rpc_broken_pipe_return_503(self) -> None:
+        # 1. Already exited daemon fails fast with 503 for BOTH non-streaming and streaming
+        eng_dead = self._make_stub_engine(daemon_rc=1)
+        c_dead = TestClient(rs.create_app(eng_dead), raise_server_exceptions=False)
+        for is_st in (False, True):
+            r = c_dead.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}], "stream": is_st})
+            self.assertEqual(r.status_code, 503, f"stream={is_st}: {r.status_code} {r.text}")
+            self.assertEqual(r.json()["error"]["type"], "daemon_error")
+
+        # 2. Alive at check time, then BrokenPipeError mid-RPC -> clean 503 JSON (NOT 500!)
+        eng_crash = self._make_stub_engine(daemon_rc=None)
+        eng_crash.daemon.active_tokens = []
+        eng_crash.daemon.checkpoints = {}
+        eng_crash.daemon._slot_lru = rs.collections.OrderedDict()
+
+        def _boom(*args: Any, **kwargs: Any) -> Any:
+            raise BrokenPipeError(32, "Broken pipe")
+
+        eng_crash.daemon.cmd_reset = _boom  # type: ignore[method-assign]
+        c_crash = TestClient(rs.create_app(eng_crash), raise_server_exceptions=False)
+        r_crash = c_crash.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(r_crash.status_code, 503, f"Expected 503 on mid-RPC BrokenPipeError, got {r_crash.status_code}: {r_crash.text}")
+        self.assertEqual(r_crash.json()["error"]["type"], "daemon_error")
+
+    def test_scratch_snapshot_failure_flushes_without_corrupting_gpu_pos(self) -> None:
+        # Mock daemon where scratch snapshot fails while redir is holding "哈哈", followed by "哈"
+        eng = self._make_stub_engine(daemon_rc=None)
+        eng.tok.id2tok = ["", "哈哈", "哈", "<|im_end|>"]
+        eng.tok.eos_id = 3
+        eng.tok.eot_id = 3
+        eng.default_stop_ids = {3}
+        eng.id_to_bytes = [b"", "哈哈".encode("utf-8"), "哈".encode("utf-8"), b"<|im_end|>"]
+        eng.special_set = {3}
+        eng._gtok = lambda s: [1, 2]  # type: ignore[assignment]
+        d = eng.daemon
+        d.has_trunk_k3 = False
+        d.active_tokens = []
+        d.checkpoints = {}
+        d._slot_lru = rs.collections.OrderedDict()
+        d.prefill_positions: List[int] = []
+        d.cmd_scratch_ckpt_save = lambda slot, pos: False  # type: ignore[attr-defined]
+        d.cmd_scratch_ckpt_restore = lambda slot, pos: False  # type: ignore[attr-defined]
+        d.cmd_scratch_ckpt_drop = lambda slot: None  # type: ignore[attr-defined]
+        d.cmd_ckpt_save = lambda slot, toks: None  # type: ignore[attr-defined]
+        d.cmd_sample_last = lambda *a, **kw: 1  # "哈哈" -> enters hold at save_pos=len(prompt)
+        step_seq = iter([2, 3])  # "哈", then EOS
+        d.cmd_step_k1 = lambda *a, **kw: next(step_seq)  # type: ignore[attr-defined]
+
+        def _rec_prefill(pos0: int, toks: List[int], **kw: Any) -> float:
+            d.prefill_positions.append(pos0)
+            return 0.1
+
+        d.cmd_prefill = _rec_prefill  # type: ignore[method-assign]
+        evs = list(eng.generate_stream(
+            "hello",
+            phrase_rules=rs.normalize_phrase_rules({"enabled": True, "replace": {"哈哈哈": "[laughs]"}}),
+        ))
+        text = "".join(e["text"] for e in evs if e["type"] == "delta")
+        # Snapshot failed -> flushed "哈哈" safely before step_k1, then emitted "哈"; NO bogus rewind prefill!
+        self.assertEqual(text, "哈哈哈")
+        self.assertEqual(d.prefill_positions, [0])
+
+
+class TestTokenizerConsistency(unittest.TestCase):
+    def test_cached_bpe_matches_roundtrip_on_9b_gguf(self) -> None:
+        m9 = KIT_DIR / "models_9b" / "Ornith-1.5-9B-uncensored-RDNA-Q4_M.gguf"
+        if not m9.exists():
+            self.skipTest("9B GGUF not present")
+        tok = Qwen35GGUFTokenizer(m9)
+        sample = (
+            "<|im_start|>system\n你是桌面夥伴。<|im_end|>\n"
+            "<|im_start|>user\n哈哈哈！Test JSON {\"reply\": \"嗚嗚嗚，你好！\"} 12345<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n</tool_call>"
+        )
+        ids1 = tok.encode(sample)
+        ids2 = tok.encode(sample)
+        self.assertEqual(ids1, ids2)
+        self.assertEqual(tok.decode(ids1), sample)
+
+        # Concurrent multi-thread encode stress test (verifies thread-safe LRU BPE cache)
+        def _worker(idx: int) -> List[int]:
+            return tok.encode(f"{sample} worker_{idx}_測試")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(_worker, range(64)))
+        for idx, ids in enumerate(results):
+            self.assertEqual(tok.decode(ids), f"{sample} worker_{idx}_測試")
+
+
+class TestPortabilityAndHygiene(unittest.TestCase):
+    def test_no_hardcoded_local_paths_in_deliverables(self) -> None:
+        deliverables = [
+            "rdna_server.py",
+            "smoke_chat_27b.py",
+            "start_rdna_server.ps1",
+            "check_engine_health.py",
+            "test_rdna_server.py",
+        ]
+        # Match Windows drive paths (e.g. C:\..., D:/..., excluding regex/URLs) and personal/local machine markers
+        drive_re = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/(?!/))")
+        forbidden_re = re.compile(
+            r"AiTable-v0\.2|Qwen35-08B-QuantLab|aitable-train-rocm|_rocm_sdk_devel|"
+            r"Development[\\/]+NativeBuild|[\\/]Users[\\/][A-Za-z0-9_.-]+|/home/[A-Za-z0-9_.-]+",
+            re.IGNORECASE,
+        )
+        for name in deliverables:
+            p = KIT_DIR / name
+            self.assertTrue(p.is_file(), f"Missing deliverable: {name}")
+            text = p.read_text(encoding="utf-8")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                with self.subTest(file=name, line=lineno):
+                    self.assertIsNone(
+                        forbidden_re.search(line),
+                        f"Hardcoded local/personal path marker in {name}:{lineno}: {line.strip()}",
+                    )
+                    self.assertIsNone(
+                        drive_re.search(line),
+                        f"Hardcoded drive path in {name}:{lineno}: {line.strip()}",
+                    )
+
+        # Self-check the guard regex catches tricky drive paths (e.g. \n, \t, \r, forward slash) and POSIX home paths
+        for sample in (r"C:\ExampleApp\Runtimes", r"C:\temp\foo", r"D:\new\bar", "E:/rocm/bin"):
+            self.assertIsNotNone(drive_re.search(sample), f"Guard regex failed to catch {sample!r}")
+        for sample in ("/Users/dev/project", "/home/alice/rocm", r"\Users\alice\kit"):
+            self.assertIsNotNone(forbidden_re.search(sample), f"Forbidden regex failed to catch {sample!r}")
+
+    def test_discover_rocm_dirs_portable_and_isolated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "AiTableProj"
+            mod_dir = proj / "Modules" / "RDNA_HIP"
+            exe_dir = proj / "Runtimes" / "rdna_hip"
+            fpx_dir = proj / "Runtimes" / "llama.cpp" / "FPX_CHECKPOINT"
+            explicit_dir = root / "explicit_rocm"
+            env_rocm_bin = root / "env_rocm_bin"
+            aitable_env_root = root / "env_aitable"
+            aitable_env_fpx = aitable_env_root / "Runtimes" / "llama.cpp" / "FPX_CHECKPOINT"
+            rocm_root = root / "rocm_sdk"
+            rocm_bin = rocm_root / "bin"
+            hip_root = root / "hip_sdk"
+            hip_bin = hip_root / "bin"
+            isolated_dir = root / "standalone_only"
+
+            for d in (
+                mod_dir, exe_dir, fpx_dir, explicit_dir, env_rocm_bin,
+                aitable_env_fpx, rocm_bin, hip_bin, isolated_dir,
+            ):
+                d.mkdir(parents=True, exist_ok=True)
+            # Even if exe_dir has amdhip64_7.dll alone, AITABLE_ROOT must still be discovered for rocblas/libhipblaslt
+            (exe_dir / "amdhip64_7.dll").write_bytes(b"")
+
+            exe_proj = exe_dir / "rdna9070.exe"
+            exe_iso = isolated_dir / "rdna9070.exe"
+
+            for mod_name, mod_obj, fn in (
+                ("rdna_server", rs, rs._discover_rocm_dirs),
+                ("check_engine_health", ceh, ceh._discover_rocm_dirs),
+            ):
+                with self.subTest(module=mod_name):
+                    # Isolate KIT_DIR so test stays deterministic even if run inside an AiTable checkout!
+                    with mock.patch.object(mod_obj, "KIT_DIR", isolated_dir):
+                        # 1. Completely isolated standalone dir + clean env -> ONLY exe.parent (zero leaked local paths!)
+                        with mock.patch.dict(os.environ, {}, clear=True):
+                            dirs_iso = fn(exe_iso, None)
+                        self.assertEqual([p.resolve() for p in dirs_iso], [isolated_dir.resolve()])
+
+                        # 2. Project layout with clean env -> auto-discovers co-located Runtimes/rdna_hip + sibling FPX_CHECKPOINT
+                        with mock.patch.dict(os.environ, {}, clear=True):
+                            dirs_proj = fn(exe_proj, None)
+                        self.assertEqual(
+                            [p.resolve() for p in dirs_proj],
+                            [exe_dir.resolve(), fpx_dir.resolve()],
+                        )
+
+                        # 3. Full priority order + deduplication + ignoring nonexistent paths
+                        env_map = {
+                            "RDNA_ROCM_BIN": f'"{env_rocm_bin}"{os.pathsep}{root / "does_not_exist"}{os.pathsep}{root}{os.sep}bad|path',
+                            "AITABLE_ROOT": f'"{aitable_env_root}"',
+                            "ROCM_PATH": str(rocm_root),
+                            "HIP_PATH": str(hip_root),
+                        }
+                        with mock.patch.dict(os.environ, env_map, clear=True):
+                            dirs_full = fn(exe_proj, [f"{explicit_dir}{os.pathsep}{explicit_dir}"])
+                        resolved = [p.resolve() for p in dirs_full]
+                        expected_prefix = [
+                            explicit_dir.resolve(),
+                            env_rocm_bin.resolve(),
+                            exe_dir.resolve(),
+                            fpx_dir.resolve(),
+                            aitable_env_fpx.resolve(),
+                            rocm_bin.resolve(),
+                            rocm_root.resolve(),
+                            hip_bin.resolve(),
+                            hip_root.resolve(),
+                        ]
+                        self.assertEqual(resolved, expected_prefix)
+
+                        # 4. Relative path deduplication (explicit '.' matching exe_dir must NOT create duplicates)
+                        old_cwd = os.getcwd()
+                        try:
+                            os.chdir(isolated_dir)
+                            with mock.patch.dict(os.environ, {}, clear=True):
+                                dirs_rel = fn(exe_iso, ["."])
+                            self.assertEqual(dirs_rel, [isolated_dir.resolve()])
+                        finally:
+                            os.chdir(old_cwd)
+
+                    # 5. KIT_DIR inside Modules/RDNA_HIP discovers project Runtimes even with external exe_iso
+                    with mock.patch.object(mod_obj, "KIT_DIR", mod_dir):
+                        with mock.patch.dict(os.environ, {}, clear=True):
+                            dirs_mod = fn(exe_iso, None)
+                        self.assertEqual(
+                            [p.resolve() for p in dirs_mod],
+                            [isolated_dir.resolve(), exe_dir.resolve(), fpx_dir.resolve()],
+                        )
+
+            # 6. _rocm_env sets Tensile libpaths from discovered dirs (incl. empty env override) without clobbering non-empty overrides
+            rb_lib = fpx_dir / "rocblas" / "library"
+            lt_gfx = fpx_dir / "hipblaslt" / "library" / "gfx1201"
+            rb_lib.mkdir(parents=True, exist_ok=True)
+            lt_gfx.mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(ceh, "KIT_DIR", isolated_dir):
+                with mock.patch.dict(os.environ, {"PATH": "", "ROCBLAS_TENSILE_LIBPATH": "", "HIPBLASLT_TENSILE_LIBPATH": ""}, clear=True):
+                    env_out = ceh._rocm_env(exe_proj, None)
+                self.assertEqual(Path(env_out["ROCBLAS_TENSILE_LIBPATH"]).resolve(), rb_lib.resolve())
+                self.assertEqual(Path(env_out["HIPBLASLT_TENSILE_LIBPATH"]).resolve(), lt_gfx.resolve())
+
+                with mock.patch.dict(os.environ, {"PATH": "", "ROCBLAS_TENSILE_LIBPATH": "custom_rb", "HIPBLASLT_TENSILE_LIBPATH": "custom_lt"}, clear=True):
+                    env_keep = ceh._rocm_env(exe_proj, None)
+                self.assertEqual(env_keep["ROCBLAS_TENSILE_LIBPATH"], "custom_rb")
+                self.assertEqual(env_keep["HIPBLASLT_TENSILE_LIBPATH"], "custom_lt")
+
+    def test_dll_not_found_diagnostics(self) -> None:
+        self.assertIn("STATUS_DLL_NOT_FOUND", ceh._dll_hint(3221225781))
+        self.assertIn("STATUS_DLL_NOT_FOUND", ceh._dll_hint(-1073741515))
+        self.assertEqual(ceh._dll_hint(0), "")
+
+        # 1. Verify RDNADaemonClient._read_exact surfaces STATUS_DLL_NOT_FOUND hint on rc=0xC0000135
+        client = object.__new__(rs.RDNADaemonClient)
+        client.proc = _DummyProc(rc=3221225781)  # type: ignore[assignment]
+
+        class _EOFStream:
+            def read(self, _n: int) -> bytes:
+                return b""
+
+        client._out = _EOFStream()  # type: ignore[assignment]
+        with self.assertRaises(RuntimeError) as ctx:
+            client._read_exact(8)
+        self.assertIn("STATUS_DLL_NOT_FOUND", str(ctx.exception))
+        self.assertIn("libhipblaslt.dll", str(ctx.exception))
+
+        # 2. Verify RDNADaemonClient._rpc BrokenPipeError path ALSO waits & surfaces STATUS_DLL_NOT_FOUND hint
+        class _WaitProc:
+            def poll(self) -> Optional[int]:
+                return None
+
+            def wait(self, timeout: Optional[float] = None) -> int:
+                return 3221225781
+
+        class _BrokenInStream:
+            def write(self, _b: bytes) -> int:
+                raise BrokenPipeError(32, "Broken pipe")
+
+            def flush(self) -> None:
+                pass
+
+        client2 = object.__new__(rs.RDNADaemonClient)
+        client2.proc = _WaitProc()  # type: ignore[assignment]
+        client2._in = _BrokenInStream()  # type: ignore[assignment]
+        with self.assertRaises(RuntimeError) as ctx2:
+            client2._rpc(rs.D_CMD_INFO)
+        self.assertIn("rc=3221225781", str(ctx2.exception))
+        self.assertIn("STATUS_DLL_NOT_FOUND", str(ctx2.exception))
+        self.assertIn("libhipblaslt.dll", str(ctx2.exception))
+
+    def test_check_engine_health_cli_fail_fast_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_exe = root / "rdna9070.exe"
+            fake_model = root / "model.gguf"
+            fake_exe.write_bytes(b"")
+            fake_model.write_bytes(b"")
+
+            # 1. --skip-unit without --model must fail (never fake ALL PASS!)
+            with mock.patch.object(sys, "argv", ["check_engine_health.py", "--exe", str(fake_exe), "--skip-unit"]):
+                self.assertEqual(ceh.main(), 1)
+
+            # 2. --bf16-ref without --model/--prompts-json must fail (never silently skip!)
+            with mock.patch.object(sys, "argv", ["check_engine_health.py", "--exe", str(fake_exe), "--bf16-ref", "ref.npz"]):
+                self.assertEqual(ceh.main(), 1)
+            with mock.patch.object(sys, "argv", ["check_engine_health.py", "--exe", str(fake_exe), "--model", str(fake_model), "--bf16-ref", "ref.npz"]):
+                self.assertEqual(ceh.main(), 1)
+
+            # 3. Missing --exe or --model returns rc=1 cleanly (no FileNotFoundError traceback)
+            with mock.patch.object(sys, "argv", ["check_engine_health.py", "--exe", str(root / "missing.exe")]):
+                self.assertEqual(ceh.main(), 1)
+            with mock.patch.object(sys, "argv", ["check_engine_health.py", "--exe", str(fake_exe), "--skip-unit", "--model", str(root / "missing.gguf")]):
+                self.assertEqual(ceh.main(), 1)
+
+            # 4. --model without numpy fails fast BEFORE running any GPU subprocess!
+            with mock.patch.object(ceh, "np", None):
+                with mock.patch.object(ceh.subprocess, "run") as m_run:
+                    with mock.patch.object(sys, "argv", ["check_engine_health.py", "--exe", str(fake_exe), "--model", str(fake_model)]):
+                        self.assertEqual(ceh.main(), 1)
+                    m_run.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

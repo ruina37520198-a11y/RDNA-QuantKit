@@ -1,0 +1,26 @@
+# Python / virtualenvs
+__pycache__/
+*.py[cod]
+server_venv/
+.venv/
+
+# Compiled binaries & build intermediates (distributed via GitHub Releases)
+*.exe
+*.obj
+*.pdb
+*.exp
+*.lib
+*.dll
+
+# Model weights (distributed via Hugging Face)
+*.gguf
+*.safetensors
+*.bin
+*.npz
+models*/
+
+# Local runtime overrides & release archives
+phrase_rules.json
+dist/
+*.zip
+*.log

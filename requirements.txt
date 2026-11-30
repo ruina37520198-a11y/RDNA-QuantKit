@@ -1,0 +1,6 @@
+# RDNA-QuantKit Resident OpenAI Server dependencies
+fastapi>=0.115.0
+uvicorn>=0.30.0
+llguidance>=1.9.1
+httpx>=0.27.0
+pydantic>=2.0.0

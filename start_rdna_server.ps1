@@ -1,0 +1,72 @@
+param(
+    [string]$Model       = "",
+    [string]$Mtp         = "",
+    [string]$Kv          = "q8_0",
+    [string]$PpMode      = "auto",
+    [int]$MaxCtx         = 16384,
+    [string]$HostAddr    = "127.0.0.1",
+    [int]$Port           = 8090,
+    [string]$PhraseRules = "",
+    [string]$RocmBin     = "",
+    [string]$Python      = "",
+    [switch]$NoMtp
+)
+$kit = Split-Path -Parent $MyInvocation.MyCommand.Path
+$py  = if ($Python -ne "") { $Python } else { Join-Path $kit "server_venv\Scripts\python.exe" }
+$srv = Join-Path $kit "rdna_server.py"
+$exe = Join-Path $kit "rdna9070_engine\rdna9070.exe"
+
+if (-not (Test-Path $py)) {
+    [Console]::Error.WriteLine("[RDNA-SERVER] ERROR: Python runtime not found: $py")
+    exit 1
+}
+if (-not (Test-Path $exe)) {
+    [Console]::Error.WriteLine("[RDNA-SERVER] ERROR: Engine binary not found: $exe")
+    exit 1
+}
+
+if ($Model -eq "") {
+    $m9 = Join-Path $kit "models_9b\Ornith-1.5-9B-uncensored-RDNA-Q4_M.gguf"
+    $m27 = Join-Path $kit "models_27b\Huihui-Qwen3.8-27B-abliterated-RDNA-Q3G-PERM.gguf"
+    $Model = if (Test-Path $m9) { $m9 } else { $m27 }
+}
+if (-not (Test-Path $Model)) {
+    [Console]::Error.WriteLine("[RDNA-SERVER] ERROR: Model GGUF not found: $Model")
+    exit 1
+}
+
+$mtpExplicit = $PSBoundParameters.ContainsKey("Mtp")
+if (-not $mtpExplicit -and $Mtp -eq "") {
+    $Mtp = Join-Path $kit "models_27b\Huihui-Qwen3.8-27B-abliterated-MTP-Q4I.gguf"
+}
+if ($mtpExplicit -and (-not $NoMtp) -and ($Mtp -ne "") -and (-not (Test-Path $Mtp))) {
+    [Console]::Error.WriteLine("[RDNA-SERVER] ERROR: Explicit -Mtp sidecar not found: $Mtp")
+    exit 1
+}
+
+$argsList = @(
+    $srv,
+    "--exe", $exe,
+    "--model", $Model,
+    "--kv", $Kv,
+    "--pp-mode", $PpMode,
+    "--max-ctx", "$MaxCtx",
+    "--host", $HostAddr,
+    "--port", "$Port"
+)
+if ($PhraseRules -ne "") {
+    $argsList += @("--phrase-rules", $PhraseRules)
+}
+if ($RocmBin -ne "") {
+    $argsList += @("--rocm-bin", $RocmBin)
+}
+$useMtp = (-not $NoMtp) -and ($Mtp -ne "") -and (Test-Path $Mtp)
+if ($useMtp -and -not $mtpExplicit -and ($Model -notmatch "27B")) {
+    # Guard against accidentally attaching the default 27B MTP sidecar to a non-27B model (e.g. 9B/0.8B)
+    $useMtp = $false
+}
+if ($useMtp) {
+    $argsList += @("--mtp", $Mtp)
+}
+& $py @argsList
+exit $LASTEXITCODE

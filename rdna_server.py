@@ -1,0 +1,5088 @@
+#!/usr/bin/env python3
+"""
+RDNA-QuantKit Resident OpenAI-Compatible Server (v2.14.6)
+  - Persistent rdna9070.exe --daemon (0 model reload, 0 per-request hipMalloc!)
+  - Real-time Token-by-Token SSE Streaming (UTF-8 multi-byte safe + stop strings + delta.tool_calls)
+  - Native OpenAI Tool Calling (tools, tool_choice=auto/none/required/named, role=tool, parallel_tool_calls)
+    using Qwen3.5/3.8 native XML <tool_call><function=...><parameter=...> + llguidance enforcement
+  - Full GPU Sampler (temperature, top_p, top_k, min_p, repeat/freq/pres penalties, seed)
+  - Lossless MTP3 (K=3 unconstrained + grammar/tool-calling + Direct FF Injection) — exact greedy & Leviathan stochastic!
+  - Zero-VRAM No-MTP Lossless K=3 N-gram + Direct-FF Speculative Decoding (greedy & Leviathan stochastic!)
+  - FR-Spec 65K Tile-Subset Draft LM Head (+0.00 MiB weight VRAM, script/prompt/grammar-aware + automatic full-vocab fallback)
+  - Native RDNA 4 Fused FP8 & INT8 WMMA Prefill (Fused SwiGLU + 0-Bank-Conflict XOR LDS + Single-X GDN AB) + Batched WMMA MTP KV Warmup
+  - 0-ULP Unified Single-KV-Read Multi-Token Split-KV FlashAttention (K=1/K=2/K=3 bit-exact!)
+  - llguidance Constrained Grammar (JSON Schema, json_object, GBNF, Lark, Regex)
+    with 31 KB GPU bitmask, grammar IR cache, and compute_ff_tokens() fast-forward!
+  - Multi-Slot (8-Slot LRU) Self-Contained Host-RAM Full Prefix Cache (GDN + FA KV + MTP KV, 0.00 MiB extra GPU VRAM!)
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import codecs
+import collections
+import json
+import math
+import os
+import re
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+
+import llguidance
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+
+KIT_DIR = Path(__file__).resolve().parent
+if str(KIT_DIR) not in sys.path:
+    sys.path.insert(0, str(KIT_DIR))
+from smoke_chat_27b import Qwen35GGUFTokenizer, qwen35_pretokenize
+
+# Binary RPC opcodes (must match rdna_daemon.cuh!)
+D_CMD_INFO             = 1
+D_CMD_RESET            = 2
+D_CMD_CKPT_SAVE        = 3
+D_CMD_CKPT_RESTORE     = 4
+D_CMD_PREFILL          = 5
+D_CMD_SAMPLE_LAST      = 6
+D_CMD_STEP_K1          = 7
+D_CMD_MTP_INIT_DRAFT   = 8
+D_CMD_MTP_VERIFY_STEP  = 9
+D_CMD_MTP_COMMIT_DRAFT = 10
+D_CMD_SHUTDOWN         = 11
+D_CMD_MTP3_INIT_DRAFT   = 12
+D_CMD_MTP3_VERIFY_STEP  = 13
+D_CMD_MTP3_COMMIT_DRAFT = 14
+D_CMD_SET_DRAFT_TILES   = 15
+D_CMD_TRUNK_VERIFY_K3   = 16
+D_CMD_CKPT_DROP         = 17
+DRAFT_SUB_TILES         = 2048
+MAX_HOST_CKPT_BYTES     = int(2.5 * 1024 * 1024 * 1024)  # 2.5 GiB soft Host-RAM prefix-cache cap
+
+
+def _pack_sampler(
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    min_p: float = 0.0,
+    top_k: int = 0,
+    rep_penalty: float = 1.0,
+    freq_penalty: float = 0.0,
+    pres_penalty: float = 0.0,
+    seed: int = 42,
+) -> bytes:
+    return struct.pack(
+        "<fffifffQ",
+        float(temperature),
+        float(top_p),
+        float(min_p),
+        int(top_k),
+        float(rep_penalty),
+        float(freq_penalty),
+        float(pres_penalty),
+        int(seed) & 0xFFFFFFFFFFFFFFFF,
+    )
+
+
+def _hist_arrays(recent_tokens: collections.deque) -> Tuple[bytes, bytes, int]:
+    if not recent_tokens:
+        return b"", b"", 0
+    cnt = collections.Counter(recent_tokens)
+    ids = list(cnt.keys())
+    cnts = [cnt[k] for k in ids]
+    n = len(ids)
+    return struct.pack(f"<{n}i", *ids), struct.pack(f"<{n}i", *cnts), n
+
+
+def _mask_to_u32_bytes(bm: Optional[bytes], max_words: int = 0) -> Tuple[bytes, int]:
+    if not bm:
+        return b"", 0
+    rem = len(bm) & 3
+    if rem:
+        bm = bm + (b"\x00" * (4 - rem))
+    n_words = len(bm) // 4
+    if max_words > 0 and n_words > max_words:
+        bm = bm[: max_words * 4]
+        n_words = max_words
+    return bm, n_words
+
+
+def _mask_allows(bm: Optional[bytes], tok: int) -> bool:
+    """Check if tok is permitted by llguidance little-endian bitmask BEFORE calling consume_token()."""
+    if bm is None:
+        return True
+    if tok < 0:
+        return False
+    bi = tok >> 3
+    return bi < len(bm) and bool(bm[bi] & (1 << (tok & 7)))
+
+
+def _mask_ban_tokens(bm: Optional[bytes], n_vocab: int, ban_ids: Set[int]) -> Optional[bytes]:
+    """Return a little-endian bitmask with ban_ids cleared (preserving bm if clearing would empty it)."""
+    if not ban_ids or n_vocab <= 0:
+        return bm
+    n_words = (n_vocab + 31) // 32
+    ba = bytearray(b"\xff" * (n_words * 4)) if bm is None else bytearray(bm)
+    n_bytes = len(ba)
+    for tid in ban_ids:
+        if 0 <= tid < n_vocab:
+            bi = tid >> 3
+            if bi < n_bytes:
+                ba[bi] &= ~(1 << (tid & 7))
+    if not any(ba):
+        return bm
+    return bytes(ba)
+
+
+# ============================================================================
+# Native OpenAI Tool Calling Helpers (Qwen3.5/3.8 XML + llguidance Lark)
+# ============================================================================
+
+_QWEN_TOOL_INSTRUCTIONS = (
+    "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+    "<tool_call>\n"
+    "<function=example_function_name>\n"
+    "<parameter=example_parameter_1>\n"
+    "value_1\n"
+    "</parameter>\n"
+    "<parameter=example_parameter_2>\n"
+    "This is the value for the second parameter\n"
+    "that can span\n"
+    "multiple lines\n"
+    "</parameter>\n"
+    "</function>\n"
+    "</tool_call>\n\n"
+    "<IMPORTANT>\n"
+    "Reminder:\n"
+    "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+    "- Required parameters MUST be specified\n"
+    "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+    "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+    "</IMPORTANT>"
+)
+
+
+def _render_msg_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, dict) and "text" in item:
+                parts.append(str(item["text"]))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "".join(parts)
+    return str(content)
+
+
+def _normalize_tools(tools_raw: Any) -> List[Dict[str, Any]]:
+    if tools_raw is None:
+        return []
+    if not isinstance(tools_raw, list):
+        raise ValueError("tools must be a list of tool definitions")
+    out: List[Dict[str, Any]] = []
+    for item in tools_raw:
+        if not isinstance(item, dict):
+            raise ValueError("Each item in 'tools' must be a JSON object")
+        if "function" in item:
+            fn_raw = item["function"]
+            if not isinstance(fn_raw, dict):
+                raise ValueError("Each tool.function must be a JSON object")
+            fn = dict(fn_raw)
+            fn_name = fn.get("name")
+            if not isinstance(fn_name, str) or not fn_name.strip() or any(c.isspace() or c in "<>" for c in fn_name):
+                raise ValueError("Each tool.function must specify a non-empty valid string 'name'")
+            params_obj = fn.get("parameters")
+            if params_obj is not None and not isinstance(params_obj, dict):
+                raise ValueError("Each tool.function.parameters must be a JSON object")
+            if isinstance(params_obj, dict) and isinstance(params_obj.get("properties"), dict):
+                for p_name in params_obj["properties"].keys():
+                    if not isinstance(p_name, str) or not p_name.strip() or any(c.isspace() or c in "<>" for c in p_name):
+                        raise ValueError("Each tool parameter name must be a non-empty string without whitespace or angle brackets")
+            out.append({"type": "function", "function": fn})
+        elif isinstance(item.get("name"), str) and item["name"].strip():
+            fn_name = item["name"]
+            if any(c.isspace() or c in "<>" for c in fn_name):
+                raise ValueError("Each tool definition must specify a valid string 'name'")
+            params_obj = item.get("parameters", {"type": "object", "properties": {}})
+            if params_obj is not None and not isinstance(params_obj, dict):
+                raise ValueError("Each tool definition 'parameters' must be a JSON object")
+            if isinstance(params_obj, dict) and isinstance(params_obj.get("properties"), dict):
+                for p_name in params_obj["properties"].keys():
+                    if not isinstance(p_name, str) or not p_name.strip() or any(c.isspace() or c in "<>" for c in p_name):
+                        raise ValueError("Each tool parameter name must be a non-empty string without whitespace or angle brackets")
+            fn = {
+                "name": fn_name,
+                "description": item.get("description", ""),
+                "parameters": params_obj if params_obj is not None else {"type": "object", "properties": {}},
+            }
+            out.append({"type": "function", "function": fn})
+        else:
+            raise ValueError("Each tool definition must specify a non-empty 'function.name'")
+    return out
+
+
+def _resolve_tool_choice(tools: List[Dict[str, Any]], tool_choice_raw: Any) -> Tuple[str, Optional[str]]:
+    tool_names = {t["function"]["name"] for t in tools}
+    if not tools:
+        if tool_choice_raw in (None, "none", "auto"):
+            return "none", None
+        raise ValueError("tool_choice cannot force a tool when 'tools' is empty")
+    if tool_choice_raw is None or tool_choice_raw == "auto":
+        return "auto", None
+    if tool_choice_raw == "none":
+        return "none", None
+    if tool_choice_raw == "required":
+        return "required", None
+    if isinstance(tool_choice_raw, dict):
+        fn_obj = tool_choice_raw.get("function")
+        name = fn_obj.get("name") if isinstance(fn_obj, dict) else tool_choice_raw.get("name")
+        if not name or not isinstance(name, str):
+            raise ValueError(f"Invalid tool_choice object: {tool_choice_raw!r}")
+        if name not in tool_names:
+            raise ValueError(f"tool_choice function {name!r} is not present in 'tools'")
+        return "function", name
+    if isinstance(tool_choice_raw, str) and tool_choice_raw in tool_names:
+        return "function", tool_choice_raw
+    raise ValueError(f"Unsupported tool_choice: {tool_choice_raw!r}")
+
+
+def _format_xml_param_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if val is None:
+        return "null"
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, ensure_ascii=False)
+    return str(val)
+
+
+def _coerce_param_value(
+    raw_val: str, schema: Optional[Dict[str, Any]], root_defs: Optional[Dict[str, Any]] = None
+) -> Any:
+    if not isinstance(schema, dict):
+        schema = {}
+    s_strip = raw_val.strip()
+    _, non_null, nullable = _unwrap_nullable_schema(schema, root_defs or {})
+    if nullable and s_strip == "null":
+        return None
+    t: Optional[str] = non_null[0] if len(non_null) == 1 else ("null" if (nullable and not non_null) else None)
+    if t == "string":
+        return raw_val
+    if t == "integer":
+        try:
+            return int(s_strip)
+        except ValueError:
+            try:
+                f = float(s_strip)
+                return int(f) if f.is_integer() else raw_val
+            except ValueError:
+                return raw_val
+    if t == "number":
+        try:
+            v = json.loads(s_strip)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return v
+        except Exception:
+            pass
+        try:
+            return float(s_strip)
+        except ValueError:
+            return raw_val
+    if t == "boolean":
+        low = s_strip.lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+        return raw_val
+    if t == "null":
+        return None if s_strip.lower() == "null" else raw_val
+    if t in ("object", "array"):
+        try:
+            return json.loads(s_strip)
+        except Exception:
+            return raw_val
+    # Untyped schema: parse obvious JSON containers/scalars, otherwise keep string
+    if s_strip in ("true", "false", "null") or (
+        len(s_strip) >= 2 and ((s_strip[0] == "{" and s_strip[-1] == "}") or (s_strip[0] == "[" and s_strip[-1] == "]"))
+    ):
+        try:
+            return json.loads(s_strip)
+        except Exception:
+            pass
+    return raw_val
+
+
+def _strip_single_edge_newline(s: str) -> str:
+    if s.startswith("\r\n"):
+        s = s[2:]
+    elif s.startswith("\n"):
+        s = s[1:]
+    if s.endswith("\r\n"):
+        s = s[:-2]
+    elif s.endswith("\n"):
+        s = s[:-1]
+    return s
+
+
+_RE_TOOL_CALL_BLOCK = re.compile(r"<tool_call>([\s\S]*?)</tool_call>")
+_RE_FUNC_BLOCK = re.compile(r"<function=([^\s>]+)>([\s\S]*?)</function>")
+_RE_PARAM_BLOCK = re.compile(r"<parameter=([^\s>]+)>([\s\S]*?)</parameter>")
+
+
+def _parse_single_tool_call_inner(
+    inner: str, tool_schemas: Dict[str, Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    fm = _RE_FUNC_BLOCK.search(inner)
+    if fm:
+        fn_name = fm.group(1).strip()
+        fn_body = fm.group(2)
+        params_schema = tool_schemas.get(fn_name) or {}
+        props = params_schema.get("properties") if isinstance(params_schema, dict) else None
+        props = props if isinstance(props, dict) else {}
+        root_defs: Dict[str, Any] = {}
+        if isinstance(params_schema, dict):
+            if isinstance(params_schema.get("$defs"), dict):
+                root_defs["$defs"] = params_schema["$defs"]
+            if isinstance(params_schema.get("definitions"), dict):
+                root_defs["definitions"] = params_schema["definitions"]
+        args: Dict[str, Any] = {}
+        for pm in _RE_PARAM_BLOCK.finditer(fn_body):
+            p_name = pm.group(1).strip()
+            raw_val = _strip_single_edge_newline(pm.group(2))
+            args[p_name] = _coerce_param_value(raw_val, props.get(p_name), root_defs=root_defs)
+        return {
+            "id": f"call_{uuid.uuid4().hex[:12]}",
+            "type": "function",
+            "function": {
+                "name": fn_name,
+                "arguments": json.dumps(args, ensure_ascii=False),
+            },
+        }
+    # Fallback: Qwen2.5-style JSON object inside <tool_call>...</tool_call>
+    s = inner.strip()
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                raw_args = obj.get("arguments", {})
+                if isinstance(raw_args, str):
+                    try:
+                        raw_args = json.loads(raw_args)
+                    except Exception:
+                        pass
+                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+                return {
+                    "id": f"call_{uuid.uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {"name": obj["name"], "arguments": args_str},
+                }
+        except Exception:
+            pass
+    return None
+
+
+def parse_qwen35_tool_calls(
+    raw_text: str, tools: List[Dict[str, Any]]
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Parse Qwen3.5 <tool_call> XML blocks into OpenAI tool_calls, stripping them from content."""
+    tool_schemas = {
+        t["function"]["name"]: (t["function"].get("parameters") or {})
+        for t in tools
+        if isinstance(t, dict) and isinstance(t.get("function"), dict)
+    }
+    calls: List[Dict[str, Any]] = []
+    out_parts: List[str] = []
+    last_end = 0
+    for m in _RE_TOOL_CALL_BLOCK.finditer(raw_text):
+        tc = _parse_single_tool_call_inner(m.group(1), tool_schemas)
+        if tc is not None:
+            out_parts.append(raw_text[last_end : m.start()])
+            calls.append(tc)
+            last_end = m.end()
+    rem = raw_text[last_end:]
+    # Recover a complete <function=...>...</function> inside an unclosed trailing <tool_call>
+    if "<tool_call>" in rem and "</tool_call>" not in rem:
+        idx = rem.find("<tool_call>")
+        tc = _parse_single_tool_call_inner(rem[idx + len("<tool_call>") :], tool_schemas)
+        if tc is not None:
+            out_parts.append(rem[:idx])
+            calls.append(tc)
+            rem = ""
+    out_parts.append(rem)
+    clean_content = "".join(out_parts)
+    if calls:
+        clean_content = clean_content.strip()
+    return clean_content, calls
+
+
+class ToolCallStreamRouter:
+    """Real-time SSE router: streams normal text live, intercepts <tool_call> XML into delta.tool_calls."""
+
+    OPEN_TAG = "<tool_call>"
+    CLOSE_TAG = "</tool_call>"
+
+    def __init__(self, tools: List[Dict[str, Any]]) -> None:
+        self.tool_schemas = {
+            t["function"]["name"]: (t["function"].get("parameters") or {})
+            for t in tools
+            if isinstance(t, dict) and isinstance(t.get("function"), dict)
+        }
+        self._buf = ""
+        self._in_call = False
+        self._call_idx = 0
+        self.has_tool_calls = False
+
+    def feed(self, piece: str) -> List[Tuple[str, Any]]:
+        if not piece:
+            return []
+        self._buf += piece
+        events: List[Tuple[str, Any]] = []
+        while self._buf:
+            if not self._in_call:
+                pos = self._buf.find(self.OPEN_TAG)
+                if pos >= 0:
+                    before = self._buf[:pos]
+                    if before:
+                        # Avoid emitting stray whitespace-only separator between consecutive tool calls
+                        if not (self.has_tool_calls and before.strip() == ""):
+                            events.append(("content", before))
+                    self._buf = self._buf[pos + len(self.OPEN_TAG) :]
+                    self._in_call = True
+                    continue
+                # Hold back ONLY if the tail is a literal prefix of "<tool_call>"
+                hold = 0
+                max_k = min(len(self._buf), len(self.OPEN_TAG) - 1)
+                for k in range(max_k, 0, -1):
+                    if self._buf.endswith(self.OPEN_TAG[:k]):
+                        hold = k
+                        break
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    chunk = self._buf[:emit_len]
+                    self._buf = self._buf[emit_len:]
+                    if not (self.has_tool_calls and chunk.strip() == ""):
+                        events.append(("content", chunk))
+                break
+            else:
+                end_pos = self._buf.find(self.CLOSE_TAG)
+                if end_pos < 0:
+                    break
+                inner = self._buf[:end_pos]
+                self._buf = self._buf[end_pos + len(self.CLOSE_TAG) :]
+                self._in_call = False
+                tc = _parse_single_tool_call_inner(inner, self.tool_schemas)
+                if tc is not None:
+                    idx = self._call_idx
+                    self._call_idx += 1
+                    self.has_tool_calls = True
+                    events.append((
+                        "tool_call_delta",
+                        {
+                            "index": idx,
+                            "id": tc["id"],
+                            "type": "function",
+                            "function": {"name": tc["function"]["name"], "arguments": ""},
+                        },
+                    ))
+                    events.append((
+                        "tool_call_delta",
+                        {
+                            "index": idx,
+                            "function": {"arguments": tc["function"]["arguments"]},
+                        },
+                    ))
+                else:
+                    # Malformed block: emit raw text rather than silently dropping
+                    events.append(("content", self.OPEN_TAG + inner + self.CLOSE_TAG))
+        return events
+
+    def finish(self) -> List[Tuple[str, Any]]:
+        events: List[Tuple[str, Any]] = []
+        if self._in_call:
+            tc = _parse_single_tool_call_inner(self._buf, self.tool_schemas)
+            if tc is not None:
+                idx = self._call_idx
+                self._call_idx += 1
+                self.has_tool_calls = True
+                events.append((
+                    "tool_call_delta",
+                    {
+                        "index": idx,
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {"name": tc["function"]["name"], "arguments": ""},
+                    },
+                ))
+                events.append((
+                    "tool_call_delta",
+                    {
+                        "index": idx,
+                        "function": {"arguments": tc["function"]["arguments"]},
+                    },
+                ))
+            elif self._buf:
+                events.append(("content", self.OPEN_TAG + self._buf))
+            self._buf = ""
+            self._in_call = False
+        elif self._buf:
+            if not (self.has_tool_calls and self._buf.strip() == ""):
+                events.append(("content", self._buf))
+            self._buf = ""
+        return events
+
+
+_JSON_WS_GUARD_REGEX = r"(?:[ \t]{0,12}|\r?\n[ \t]{0,12})"
+PHRASE_ROLLBACK_SLOT = 0x7FFF0001
+_LARK_REGEX_SPECIAL = set(r"\.+*?()|[]{}^$/")
+_MAX_PHRASE_BAN_ITEMS = 128
+_MAX_PHRASE_REPLACE_ITEMS = 256
+_MAX_PHRASE_ITEM_LEN = 128
+
+
+def _escape_lark_regex(s: str) -> str:
+    """Escape literal text safely for Rust regex-automata inside Lark /.../ literals."""
+    out: List[str] = []
+    for ch in s:
+        if ch == "\n":
+            out.append(r"\n")
+        elif ch == "\r":
+            out.append(r"\r")
+        elif ch == "\t":
+            out.append(r"\t")
+        elif ord(ch) < 0x20:
+            out.append(f"\\x{ord(ch):02x}")
+        elif ch in _LARK_REGEX_SPECIAL:
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _is_int_not_bool(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def normalize_phrase_rules(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Validate and normalize customizable decoding-time phrase ban / tag-replacement rules."""
+    if raw is None:
+        return {
+            "enabled": False,
+            "ban": [],
+            "replace": {},
+            "fields": [],
+            "apply_to_plain_text": True,
+            "max_replacements": 16,
+        }
+    if not isinstance(raw, dict):
+        raise ValueError("phrase_rules must be a JSON object or null")
+
+    enabled_raw = raw.get("enabled", True)
+    if not isinstance(enabled_raw, bool):
+        raise ValueError("phrase_rules.enabled must be a boolean")
+    enabled = enabled_raw
+
+    ban_raw = raw.get("ban")
+    if ban_raw is None:
+        ban_raw = []
+    if not isinstance(ban_raw, list) or not all(isinstance(x, str) for x in ban_raw):
+        raise ValueError("phrase_rules.ban must be an array of strings")
+    ban_clean = sorted({x for x in ban_raw if x})
+    if len(ban_clean) > _MAX_PHRASE_BAN_ITEMS:
+        raise ValueError(f"phrase_rules.ban exceeds limit of {_MAX_PHRASE_BAN_ITEMS} entries")
+    if any(len(x) > _MAX_PHRASE_ITEM_LEN for x in ban_clean):
+        raise ValueError(f"phrase_rules.ban entries must be <= {_MAX_PHRASE_ITEM_LEN} chars")
+
+    rep_raw = raw.get("replace")
+    if rep_raw is None:
+        rep_raw = {}
+    if not isinstance(rep_raw, dict):
+        raise ValueError("phrase_rules.replace must be an object mapping source phrase -> target text")
+    rep_clean: Dict[str, str] = {}
+    for k, v in rep_raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise ValueError("phrase_rules.replace keys and values must be strings")
+        if len(k) > _MAX_PHRASE_ITEM_LEN or len(v) > _MAX_PHRASE_ITEM_LEN:
+            raise ValueError(f"phrase_rules.replace keys/values must be <= {_MAX_PHRASE_ITEM_LEN} chars")
+        if k and v and v != k:
+            rep_clean[k] = v
+    if len(rep_clean) > _MAX_PHRASE_REPLACE_ITEMS:
+        raise ValueError(f"phrase_rules.replace exceeds limit of {_MAX_PHRASE_REPLACE_ITEMS} entries")
+
+    fields_raw = raw.get("fields")
+    if fields_raw is None:
+        fields_raw = []
+    if not isinstance(fields_raw, list) or not all(isinstance(x, str) for x in fields_raw):
+        raise ValueError("phrase_rules.fields must be an array of strings")
+    fields_clean = sorted({x.strip() for x in fields_raw if x.strip()})
+
+    apply_plain_raw = raw.get("apply_to_plain_text", True)
+    if not isinstance(apply_plain_raw, bool):
+        raise ValueError("phrase_rules.apply_to_plain_text must be a boolean")
+    apply_plain = apply_plain_raw
+
+    max_rep_raw = raw.get("max_replacements", 16)
+    if isinstance(max_rep_raw, bool) or not isinstance(max_rep_raw, (int, float)):
+        raise ValueError("phrase_rules.max_replacements must be an integer")
+    if isinstance(max_rep_raw, float) and (not math.isfinite(max_rep_raw) or not max_rep_raw.is_integer()):
+        raise ValueError("phrase_rules.max_replacements must be a finite integer")
+    max_rep = int(max_rep_raw)
+    if not (1 <= max_rep <= 64):
+        raise ValueError("phrase_rules.max_replacements must be between 1 and 64")
+
+    return {
+        "enabled": enabled and (bool(ban_clean) or bool(rep_clean)),
+        "ban": ban_clean,
+        "replace": rep_clean,
+        "fields": fields_clean,
+        "apply_to_plain_text": apply_plain,
+        "max_replacements": max_rep,
+    }
+
+
+def _ban_complement_expr(ban_phrases: List[str], json_string: bool = False) -> str:
+    if json_string:
+        alts = "|".join(_escape_lark_regex(json.dumps(p, ensure_ascii=False)[1:-1]) for p in ban_phrases if p)
+    else:
+        alts = "|".join(_escape_lark_regex(p) for p in ban_phrases if p)
+    return f"~(/[\\s\\S]*({alts})[\\s\\S]*/)"
+
+
+def _field_path_matches(path_parts: List[str], fields_spec: Set[str]) -> bool:
+    """Match a field path (e.g. ['segments', '[]', 'reply'], ['replies', '[]'], or ['reply']) against fields_spec."""
+    if not fields_spec:
+        return True
+    if not path_parts:
+        return False
+    non_arr = [p for p in path_parts if p != "[]"]
+    leaf = non_arr[-1] if non_arr else ""
+    bracket_parts: List[str] = []
+    for p in path_parts:
+        if p == "[]":
+            if bracket_parts:
+                bracket_parts[-1] = bracket_parts[-1] + "[]"
+            else:
+                bracket_parts.append("[]")
+        else:
+            bracket_parts.append(p)
+    bracket_path = ".".join(bracket_parts)
+    dot_path = ".".join(non_arr)
+    for spec in fields_spec:
+        if spec == "*":
+            return True
+        if "." in spec or "[" in spec:
+            if spec.endswith(".*"):
+                pfx = spec[:-2]
+                if bracket_path.startswith(pfx + ".") or dot_path.startswith(pfx + "."):
+                    return True
+            elif spec.endswith("[]"):
+                if bracket_path == spec or bracket_path.startswith(spec + ".") or bracket_path.startswith(spec + "[]"):
+                    return True
+            elif spec == bracket_path or spec == dot_path:
+                return True
+        else:
+            if leaf == spec:
+                return True
+    return False
+
+
+def _resolve_json_ref(schema: Dict[str, Any], root_defs: Dict[str, Any]) -> Dict[str, Any]:
+    cur = schema
+    seen: Set[str] = set()
+    for _ in range(8):
+        ref = cur.get("$ref")
+        if not (isinstance(ref, str) and ref.startswith("#/")) or ref in seen:
+            break
+        seen.add(ref)
+        parts = ref[2:].split("/")
+        if len(parts) == 2 and parts[0] in root_defs and isinstance(root_defs[parts[0]], dict):
+            target = root_defs[parts[0]].get(parts[1])
+            if isinstance(target, dict):
+                merged = dict(target)
+                for k, v in cur.items():
+                    if k != "$ref":
+                        merged[k] = v
+                cur = merged
+                continue
+        break
+    return cur
+
+
+def _schema_types(schema: Dict[str, Any]) -> Tuple[List[str], bool]:
+    t = schema.get("type")
+    if isinstance(t, str):
+        return ([t] if t != "null" else []), (t == "null")
+    if isinstance(t, list):
+        return [x for x in t if isinstance(x, str) and x != "null"], ("null" in t)
+    if isinstance(schema.get("properties"), dict):
+        return ["object"], False
+    if isinstance(schema.get("items"), dict):
+        return ["array"], False
+    return [], False
+
+
+def _unwrap_nullable_schema(
+    schema: Dict[str, Any], root_defs: Dict[str, Any]
+) -> Tuple[Dict[str, Any], List[str], bool]:
+    """Resolve $ref and unwrap 2-branch nullable anyOf/oneOf wrappers (e.g. Pydantic Optional[T])."""
+    s = _resolve_json_ref(schema, root_defs)
+    non_null, nullable = _schema_types(s)
+    if non_null or nullable:
+        return s, non_null, nullable
+    for comb_key in ("anyOf", "oneOf"):
+        variants = s.get(comb_key)
+        if isinstance(variants, list) and len(variants) == 2 and all(isinstance(v, dict) for v in variants):
+            resolved = [_resolve_json_ref(v, root_defs) for v in variants]
+            null_flags = [(_schema_types(v) == ([], True)) for v in resolved]
+            if sum(1 for f in null_flags if f) == 1:
+                inner = resolved[1] if null_flags[0] else resolved[0]
+                in_non_null, _ = _schema_types(inner)
+                return inner, in_non_null, True
+    return s, [], False
+
+
+def _schema_needs_json_ban(
+    schema: Dict[str, Any],
+    path_parts: List[str],
+    ban_fields_set: Set[str],
+    root_defs: Dict[str, Any],
+    depth: int = 0,
+) -> bool:
+    if depth >= 12 or not isinstance(schema, dict):
+        return False
+    s, non_null, _ = _unwrap_nullable_schema(schema, root_defs)
+    if "enum" in s or "const" in s:
+        return False
+    if non_null == ["string"]:
+        return _field_path_matches(path_parts, ban_fields_set)
+    if non_null == ["array"] and isinstance(s.get("items"), dict):
+        return _schema_needs_json_ban(s["items"], path_parts + ["[]"], ban_fields_set, root_defs, depth + 1)
+    if non_null == ["object"] and isinstance(s.get("properties"), dict):
+        for pk, ps in s["properties"].items():
+            if isinstance(ps, dict) and _schema_needs_json_ban(ps, path_parts + [pk], ban_fields_set, root_defs, depth + 1):
+                return True
+    return False
+
+
+def _emit_json_schema_rule_with_ban(
+    schema: Dict[str, Any],
+    rule_name: str,
+    path_parts: List[str],
+    ban_phrases: List[str],
+    ban_fields_set: Set[str],
+    root_defs: Dict[str, Any],
+    rules_out: List[str],
+    need_jws: List[bool],
+    depth: int = 0,
+) -> None:
+    """Emit Lark rules for a JSON schema parameter, enforcing ban complement on matching nested string fields."""
+    s, non_null, nullable = _unwrap_nullable_schema(schema, root_defs)
+    if depth >= 12 or not _schema_needs_json_ban(schema, path_parts, ban_fields_set, root_defs, depth):
+        sub = dict(schema)
+        for dk, dv in root_defs.items():
+            sub.setdefault(dk, dv)
+        xg = dict(sub.get("x-guidance")) if isinstance(sub.get("x-guidance"), dict) else {}
+        xg.setdefault("whitespace_pattern", _JSON_WS_GUARD_REGEX)
+        sub["x-guidance"] = xg
+        rules_out.append(f"{rule_name}: %json {json.dumps(sub, ensure_ascii=False)}")
+        return
+
+    if non_null == ["string"]:
+        min_l_raw = s.get("minLength")
+        max_l_raw = s.get("maxLength")
+        if min_l_raw is not None:
+            if not _is_int_not_bool(min_l_raw) or min_l_raw < 0:
+                raise ValueError(f"Invalid string schema bound: minLength={min_l_raw!r}")
+            min_l = int(min_l_raw)
+        else:
+            min_l = 0
+        if max_l_raw is not None:
+            if not _is_int_not_bool(max_l_raw) or max_l_raw < 0 or max_l_raw < min_l:
+                raise ValueError(f"Invalid string schema bounds: minLength={min_l}, maxLength={max_l_raw!r}")
+            max_l: Optional[int] = int(max_l_raw)
+        else:
+            max_l = None
+        if max_l == 0:
+            str_expr = '"\\"\\""'
+            rules_out.append(f'{rule_name}: {str_expr} | "null"' if nullable else f"{rule_name}: {str_expr}")
+            return
+        if max_l is not None:
+            q = f"{{{min_l},{max_l}}}" if min_l != max_l else f"{{{min_l}}}"
+        elif min_l > 1:
+            q = f"{{{min_l},}}"
+        elif min_l == 1:
+            q = "+"
+        else:
+            q = "*"
+        body_tok = f"{rule_name.upper()}_BODY"
+        json_char_re = r'([^"\\\x00-\x1F]|\\(["\\\/bfnrt]|u[0-9a-fA-F]{4}))'
+        str_expr = f'"\\"" {body_tok} "\\""'
+        if nullable:
+            rules_out.append(f'{rule_name}: {str_expr} | "null"')
+        else:
+            rules_out.append(f"{rule_name}: {str_expr}")
+        rules_out.append(f"{body_tok}: /{json_char_re}{q}/ & {_ban_complement_expr(ban_phrases, json_string=True)}")
+        return
+
+    need_jws[0] = True
+    if non_null == ["array"]:
+        item_r = f"{rule_name}_it"
+        _emit_json_schema_rule_with_ban(
+            s["items"], item_r, path_parts + ["[]"], ban_phrases, ban_fields_set, root_defs, rules_out, need_jws, depth + 1
+        )
+        min_i_raw = s.get("minItems")
+        if min_i_raw is not None:
+            if not _is_int_not_bool(min_i_raw) or min_i_raw < 0:
+                raise ValueError(f"Invalid array schema bound: minItems={min_i_raw!r}")
+            min_i = int(min_i_raw)
+        else:
+            min_i = 0
+        max_i_raw = s.get("maxItems")
+        if max_i_raw is not None:
+            if not _is_int_not_bool(max_i_raw) or max_i_raw < 0 or max_i_raw < min_i:
+                raise ValueError(f"Invalid array schema bounds: minItems={min_i}, maxItems={max_i_raw!r}")
+            max_i: Optional[int] = int(max_i_raw)
+        else:
+            max_i = None
+        if max_i == 0:
+            arr_expr = '"[" JWS? "]"'
+        elif min_i == 0:
+            if max_i == 1:
+                arr_expr = f'"[" JWS? {item_r}? JWS? "]"'
+            elif max_i is not None:
+                arr_expr = f'"[" JWS? ({item_r} (JWS? "," JWS? {item_r}){{0,{max_i - 1}}})? JWS? "]"'
+            else:
+                arr_expr = f'"[" JWS? ({item_r} (JWS? "," JWS? {item_r})*)? JWS? "]"'
+        else:
+            if max_i == 1:
+                arr_expr = f'"[" JWS? {item_r} JWS? "]"'
+            elif max_i is not None and max_i == min_i:
+                arr_expr = f'"[" JWS? {item_r} (JWS? "," JWS? {item_r}){{{min_i - 1}}} JWS? "]"'
+            elif max_i is not None:
+                arr_expr = f'"[" JWS? {item_r} (JWS? "," JWS? {item_r}){{{min_i - 1},{max_i - 1}}} JWS? "]"'
+            elif min_i > 1:
+                arr_expr = f'"[" JWS? {item_r} (JWS? "," JWS? {item_r}){{{min_i - 1},}} JWS? "]"'
+            else:
+                arr_expr = f'"[" JWS? {item_r} (JWS? "," JWS? {item_r})* JWS? "]"'
+        if nullable:
+            rules_out.append(f'{rule_name}: {arr_expr} | "null"')
+        else:
+            rules_out.append(f"{rule_name}: {arr_expr}")
+        return
+
+    # Object schema with at least one matching nested banned string property
+    props = s.get("properties") if isinstance(s.get("properties"), dict) else {}
+    req_set = set(s.get("required") or []) if isinstance(s.get("required"), list) else set()
+    prop_items = list(props.items())
+    kv_exprs: List[Tuple[str, bool]] = []
+    for k_idx, (pk, ps) in enumerate(prop_items):
+        val_r = f"{rule_name}_k{k_idx}"
+        _emit_json_schema_rule_with_ban(
+            ps if isinstance(ps, dict) else {},
+            val_r,
+            path_parts + [pk],
+            ban_phrases,
+            ban_fields_set,
+            root_defs,
+            rules_out,
+            need_jws,
+            depth + 1,
+        )
+        key_lit = json.dumps(json.dumps(pk, ensure_ascii=False))
+        kv_exprs.append((f'{key_lit} JWS? ":" JWS? {val_r}', pk in req_set))
+
+    if not kv_exprs:
+        obj_expr = '"{" JWS? "}"'
+    elif all(is_r for _, is_r in kv_exprs):
+        body = ' JWS? "," JWS? '.join(expr for expr, _ in kv_exprs)
+        obj_expr = f'"{{" JWS? {body} JWS? "}}"'
+    else:
+        n_k = len(kv_exprs)
+        for k_idx in range(n_k):
+            expr, is_r = kv_exprs[k_idx]
+            nxt0 = f"{rule_name}_s{k_idx + 1}_0"
+            nxt1 = f"{rule_name}_s{k_idx + 1}_1"
+            cur0 = f"{rule_name}_s{k_idx}_0"
+            cur1 = f"{rule_name}_s{k_idx}_1"
+            if k_idx + 1 == n_k:
+                if is_r:
+                    rules_out.append(f"{cur0}: {expr}")
+                    if k_idx > 0:
+                        rules_out.append(f'{cur1}: JWS? "," JWS? {expr}')
+                else:
+                    rules_out.append(f'{cur0}: {expr} | ""')
+                    if k_idx > 0:
+                        rules_out.append(f'{cur1}: (JWS? "," JWS? {expr})?')
+            else:
+                if is_r:
+                    rules_out.append(f"{cur0}: {expr} {nxt1}")
+                    if k_idx > 0:
+                        rules_out.append(f'{cur1}: JWS? "," JWS? {expr} {nxt1}')
+                else:
+                    rules_out.append(f"{cur0}: {expr} {nxt1} | {nxt0}")
+                    if k_idx > 0:
+                        rules_out.append(f'{cur1}: (JWS? "," JWS? {expr})? {nxt1}')
+        obj_expr = f'"{{" JWS? {rule_name}_s0_0 JWS? "}}"'
+
+    if nullable:
+        rules_out.append(f'{rule_name}: {obj_expr} | "null"')
+    else:
+        rules_out.append(f"{rule_name}: {obj_expr}")
+
+
+def build_plain_ban_lark(
+    ban_phrases: List[str],
+    enable_thinking: bool = False,
+    think_end_id: Optional[int] = None,
+) -> str:
+    """Build lightweight llguidance Lark grammar forbidding specific phrases in plain-text replies."""
+    comp = _ban_complement_expr(ban_phrases)
+    if enable_thinking and think_end_id is not None:
+        return (
+            f'start: (/[\\s\\S]*/ <[{think_end_id}]> "\\n\\n")? SAFE_TEXT\n'
+            f"SAFE_TEXT: /[\\s\\S]*/ & {comp}\n"
+        )
+    return f"start: SAFE_TEXT\nSAFE_TEXT: /[\\s\\S]*/ & {comp}\n"
+
+
+def build_json_schema_ban_lark(
+    schema: Dict[str, Any],
+    ban_phrases: List[str],
+    ban_fields: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Build Lark grammar enforcing JSON Schema + phrase ban on matching string fields (None if no field matches)."""
+    if not ban_phrases or not isinstance(schema, dict):
+        return None
+    root_defs: Dict[str, Any] = {}
+    if isinstance(schema.get("$defs"), dict):
+        root_defs["$defs"] = schema["$defs"]
+    if isinstance(schema.get("definitions"), dict):
+        root_defs["definitions"] = schema["definitions"]
+    ban_fields_set: Set[str] = set(ban_fields or [])
+    if not _schema_needs_json_ban(schema, [], ban_fields_set, root_defs):
+        return None
+    rules: List[str] = []
+    need_jws: List[bool] = [True]
+    _emit_json_schema_rule_with_ban(
+        schema, "root_val", [], ban_phrases, ban_fields_set, root_defs, rules, need_jws
+    )
+    lines = ["start: JWS? root_val JWS?", *rules, f"JWS: /{_JSON_WS_GUARD_REGEX}/"]
+    return "\n".join(lines) + "\n"
+
+
+def build_tool_call_lark(
+    tools: List[Dict[str, Any]],
+    tool_choice_mode: str,
+    forced_name: Optional[str] = None,
+    parallel_tool_calls: bool = True,
+    enable_thinking: bool = False,
+    tool_call_start_id: Optional[int] = None,
+    tool_call_end_id: Optional[int] = None,
+    think_end_id: Optional[int] = None,
+    ban_phrases: Optional[List[str]] = None,
+    ban_fields: Optional[List[str]] = None,
+    apply_to_plain_text: bool = True,
+) -> str:
+    """Build an llguidance Lark grammar enforcing Qwen3.5 native XML <tool_call> schema."""
+    selected = (
+        [t for t in tools if t["function"]["name"] == forced_name]
+        if tool_choice_mode == "function"
+        else list(tools)
+    )
+    if not selected:
+        raise ValueError(f"No matching tool found for tool_choice={forced_name!r}")
+
+    tc_open = f"<[{tool_call_start_id}]>" if tool_call_start_id is not None else '"<tool_call>"'
+    tc_close = f"<[{tool_call_end_id}]>" if tool_call_end_id is not None else '"</tool_call>"'
+    think_close = f"<[{think_end_id}]>" if think_end_id is not None else '"</think>"'
+
+    rules: List[str] = []
+    fn_refs: List[str] = []
+    need_int = False
+    need_num = False
+    need_bool = False
+    need_free = False
+    need_jws: List[bool] = [False]
+    ban_fields_set: Set[str] = set(ban_fields or [])
+
+    for i, tool in enumerate(selected):
+        fn = tool["function"]
+        fn_name = str(fn["name"])
+        params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+        props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+        req_set = set(params.get("required") or []) if isinstance(params.get("required"), list) else set()
+        root_defs: Dict[str, Any] = {}
+        if isinstance(params.get("$defs"), dict):
+            root_defs["$defs"] = params["$defs"]
+        if isinstance(params.get("definitions"), dict):
+            root_defs["definitions"] = params["definitions"]
+
+        fn_rule = f"fn_{i}"
+        fn_refs.append(fn_rule)
+        open_hdr = json.dumps(f"<function={fn_name}>\n")
+
+        if not props:
+            if params.get("type") == "object" and "properties" not in params and params.get("additionalProperties", True) is not False:
+                need_free = True
+                rules.append(f'{fn_rule}: {open_hdr} free_param* "</function>"')
+            else:
+                rules.append(f'{fn_rule}: {open_hdr} "</function>"')
+            continue
+
+        p_terms: List[str] = []
+        for j, (p_name, p_schema) in enumerate(props.items()):
+            ps_raw = p_schema if isinstance(p_schema, dict) else {}
+            ps, non_null, nullable = _unwrap_nullable_schema(ps_raw, root_defs)
+            is_req = p_name in req_set
+            pr = f"fn_{i}_p_{j}"
+            p_terms.append(pr if is_req else f"{pr}?")
+            p_open = json.dumps(f"<parameter={p_name}>\n")
+
+            if "const" in ps:
+                lit = json.dumps(_format_xml_param_value(ps["const"]))
+                val_expr = f'({lit} | "null")' if nullable and ps["const"] is not None else lit
+                rules.append(f'{pr}: {p_open} {val_expr} "\\n</parameter>\\n"')
+                continue
+
+            if isinstance(ps.get("enum"), list) and len(ps["enum"]) > 0:
+                alts_list = [json.dumps(_format_xml_param_value(v)) for v in ps["enum"]]
+                if nullable and '"null"' not in alts_list:
+                    alts_list.append('"null"')
+                alts = " | ".join(alts_list)
+                rules.append(f'{pr}: {p_open} ({alts}) "\\n</parameter>\\n"')
+                continue
+
+            ptype = non_null[0] if len(non_null) == 1 else ("null" if (nullable and not non_null) else None)
+
+            if ptype == "boolean":
+                need_bool = True
+                val_expr = '(BOOL_VAL | "null")' if nullable else "BOOL_VAL"
+                rules.append(f'{pr}: {p_open} {val_expr} "\\n</parameter>\\n"')
+            elif ptype in ("integer", "number"):
+                has_bounds = any(
+                    k in ps for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf")
+                )
+                if has_bounds:
+                    sub: Dict[str, Any] = {"type": [ptype, "null"] if nullable else ptype}
+                    for bk in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"):
+                        if bk in ps:
+                            sub[bk] = ps[bk]
+                    sub["x-guidance"] = {"whitespace_pattern": ""}
+                    vr = f"{pr}_num"
+                    rules.append(f'{pr}: {p_open} {vr} "\\n</parameter>\\n"')
+                    rules.append(f"{vr}: %json {json.dumps(sub, ensure_ascii=False)}")
+                elif ptype == "integer":
+                    need_int = True
+                    val_expr = '(INT_VAL | "null")' if nullable else "INT_VAL"
+                    rules.append(f'{pr}: {p_open} {val_expr} "\\n</parameter>\\n"')
+                else:
+                    need_num = True
+                    val_expr = '(NUM_VAL | "null")' if nullable else "NUM_VAL"
+                    rules.append(f'{pr}: {p_open} {val_expr} "\\n</parameter>\\n"')
+            elif ptype == "null":
+                rules.append(f'{pr}: {p_open} "null\\n</parameter>\\n"')
+            elif ptype in ("object", "array"):
+                vr = f"{pr}_json"
+                rules.append(f'{pr}: {p_open} {vr} "\\n</parameter>\\n"')
+                if ban_phrases and _schema_needs_json_ban(ps_raw, [p_name], ban_fields_set, root_defs):
+                    _emit_json_schema_rule_with_ban(
+                        ps_raw, vr, [p_name], ban_phrases, ban_fields_set, root_defs, rules, need_jws
+                    )
+                else:
+                    sub = dict(ps_raw)
+                    for dk, dv in root_defs.items():
+                        sub.setdefault(dk, dv)
+                    # Guard against infinite JSON whitespace loops (e.g. repeated \n\n\n after premature string close)
+                    xg = dict(sub.get("x-guidance")) if isinstance(sub.get("x-guidance"), dict) else {}
+                    xg.setdefault("whitespace_pattern", _JSON_WS_GUARD_REGEX)
+                    sub["x-guidance"] = xg
+                    rules.append(f"{vr}: %json {json.dumps(sub, ensure_ascii=False)}")
+            else:
+                vr = f"{pr}_str"
+                min_len = ps.get("minLength")
+                if _is_int_not_bool(min_len):
+                    require_nonempty = min_len > 0
+                else:
+                    require_nonempty = is_req
+                pat = r"/[\s\S]+/" if require_nonempty else r"/[\s\S]*/"
+                use_ban = bool(ban_phrases) and _field_path_matches([p_name], ban_fields_set)
+                rules.append(f'{pr}: {p_open} {vr} "\\n"')
+                if use_ban:
+                    btok = f"FN_{i}_P_{j}_BODY"
+                    rules.append(f'{vr}[suffix="\\n</parameter>"]: {btok}')
+                    rules.append(f"{btok}: {pat} & {_ban_complement_expr(ban_phrases or [])}")
+                else:
+                    rules.append(f'{vr}[suffix="\\n</parameter>"]: {pat}')
+
+        rules.append(f'{fn_rule}: {open_hdr} {" ".join(p_terms)} "</function>"')
+
+    allow_multi = (tool_choice_mode in ("required", "auto")) and bool(parallel_tool_calls)
+    call_seq = 'call ("\\n" call)*' if allow_multi else "call"
+    extra_rules: List[str] = []
+    if tool_choice_mode == "auto":
+        think_pfx = f'(/[\\s\\S]*/ {think_close} "\\n\\n")? ' if enable_thinking else ""
+        plain_bans: List[str] = list(ban_phrases or []) if apply_to_plain_text else []
+        if tool_call_start_id is None:
+            plain_bans.append("<tool_call>")
+        if plain_bans:
+            extra_rules.append(f"AUTO_PLAIN: /[\\s\\S]*/ & {_ban_complement_expr(plain_bans)}")
+        else:
+            extra_rules.append("AUTO_PLAIN: /[\\s\\S]*/")
+        start_body = f"AUTO_PLAIN ({call_seq})?"
+    else:
+        think_pfx = f'(/[\\s\\S]*/ {think_close} "\\n\\n") ' if enable_thinking else ""
+        start_body = call_seq
+
+    lines = [
+        f"start: {think_pfx}{start_body}",
+        f'call: {tc_open} "\\n" ({" | ".join(fn_refs)}) "\\n" {tc_close}',
+        *extra_rules,
+        *rules,
+    ]
+    if need_int:
+        lines.append(r"INT_VAL: /-?(0|[1-9][0-9]*)/")
+    if need_num:
+        lines.append(r"NUM_VAL: /-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/")
+    if need_bool:
+        lines.append('BOOL_VAL: "true" | "false"')
+    if need_jws[0]:
+        lines.append(f"JWS: /{_JSON_WS_GUARD_REGEX}/")
+    if need_free:
+        lines.append(r'free_param: "<parameter=" FREE_KEY ">\n" free_val "\n"')
+        lines.append(r"FREE_KEY: /[A-Za-z_][A-Za-z0-9_.-]*/")
+        lines.append(r'free_val[suffix="\n</parameter>"]: /[\s\S]*/')
+    return "\n".join(lines) + "\n"
+
+
+def _clean_dir_entry(raw_val: str) -> str:
+    s = str(raw_val).strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    return s
+
+
+def _discover_rocm_dirs(exe_path: Path, explicit_dirs: Optional[List[str]] = None) -> List[Path]:
+    """Discover ROCm runtime DLL directories portably (explicit args/env -> co-located -> ancestor Runtimes -> env roots -> PATH)."""
+    candidates: List[Path] = []
+    for raw in (explicit_dirs or []):
+        for part in str(raw).split(os.pathsep):
+            cleaned = _clean_dir_entry(part)
+            if cleaned:
+                candidates.append(Path(cleaned))
+    for part in os.environ.get("RDNA_ROCM_BIN", "").split(os.pathsep):
+        cleaned = _clean_dir_entry(part)
+        if cleaned:
+            candidates.append(Path(cleaned))
+    exe_dir = exe_path.resolve().parent
+    candidates.append(exe_dir)
+    for base in (exe_dir, KIT_DIR):
+        for anc in (base, *base.parents[:4]):
+            candidates.append(anc / "Runtimes" / "rdna_hip")
+            candidates.append(anc / "Runtimes" / "llama.cpp" / "FPX_CHECKPOINT")
+    aitable_root = _clean_dir_entry(os.environ.get("AITABLE_ROOT", ""))
+    if aitable_root:
+        root_p = Path(aitable_root)
+        candidates.append(root_p / "Runtimes" / "rdna_hip")
+        candidates.append(root_p / "Runtimes" / "llama.cpp" / "FPX_CHECKPOINT")
+    for env_var in ("ROCM_PATH", "HIP_PATH"):
+        raw_dir = _clean_dir_entry(os.environ.get(env_var, ""))
+        if raw_dir:
+            rp = Path(raw_dir)
+            candidates.append(rp / "bin")
+            candidates.append(rp)
+
+    seen: Set[str] = set()
+    out: List[Path] = []
+    for p in candidates:
+        try:
+            if not p.is_dir():
+                continue
+            rp = p.resolve()
+        except OSError:
+            continue
+        norm = os.path.normcase(os.path.normpath(str(rp)))
+        if norm not in seen:
+            seen.add(norm)
+            out.append(rp)
+    return out
+
+
+class RDNADaemonClient:
+    """Thread-safe binary stdio RPC client for persistent rdna9070.exe --daemon."""
+
+    def __init__(
+        self,
+        exe_path: Path,
+        model_path: Path,
+        mtp_path: Optional[Path] = None,
+        kv_mode: str = "rdna2_k4",
+        pp_mode: str = "auto",
+        max_ctx: int = 16384,
+        device: int = 0,
+        use_graph: bool = True,
+        mtp_k: int = 3,
+        use_fr_spec: bool = True,
+        rocm_bin_dirs: Optional[List[str]] = None,
+    ) -> None:
+        self.exe_path = exe_path
+        self.model_path = model_path
+        self.mtp_path = mtp_path
+        self.kv_mode = kv_mode
+        self.pp_mode = pp_mode
+        self.max_ctx = max_ctx
+        self.mtp_k = 3 if int(mtp_k) >= 3 else 2
+        self.use_fr_spec = bool(use_fr_spec)
+        self.lock = threading.Lock()
+
+        env = os.environ.copy()
+        rocm_dirs = _discover_rocm_dirs(exe_path, rocm_bin_dirs)
+        if rocm_dirs:
+            env["PATH"] = os.pathsep.join(str(p) for p in rocm_dirs) + os.pathsep + env.get("PATH", "")
+        if not env.get("ROCBLAS_TENSILE_LIBPATH", "").strip():
+            for d_p in rocm_dirs:
+                rb = d_p / "rocblas" / "library"
+                if rb.is_dir():
+                    env["ROCBLAS_TENSILE_LIBPATH"] = str(rb)
+                    break
+        if not env.get("HIPBLASLT_TENSILE_LIBPATH", "").strip():
+            for d_p in rocm_dirs:
+                lt_g = d_p / "hipblaslt" / "library" / "gfx1201"
+                lt_r = d_p / "hipblaslt" / "library"
+                if lt_g.is_dir():
+                    env["HIPBLASLT_TENSILE_LIBPATH"] = str(lt_g)
+                    break
+                if lt_r.is_dir():
+                    env["HIPBLASLT_TENSILE_LIBPATH"] = str(lt_r)
+                    break
+
+        cmd = [
+            str(exe_path),
+            "--daemon",
+            "--model", str(model_path),
+            "--kv", kv_mode,
+            "--pp-mode", pp_mode,
+            "--max-ctx", str(max_ctx),
+            "--device", str(device),
+            "--graph", "1" if use_graph else "0",
+            "--fr-spec", "1" if self.use_fr_spec else "0",
+        ]
+        if mtp_path is not None:
+            cmd.extend(["--mtp", str(mtp_path)])
+
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,  # stream daemon logs directly to server stderr
+            bufsize=0,
+            env=env,
+        )
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self._in = self.proc.stdin
+        self._out = self.proc.stdout
+
+        # Fetch model/engine info (blocks until model + hipGraphs finish loading)
+        try:
+            info = self.cmd_info()
+        except Exception:
+            self.shutdown()
+            raise
+        self.n_vocab = info["n_vocab"]
+        self.n_embd = info["n_embd"]
+        self.n_layer = info["n_layer"]
+        self.eos_id = info["eos_id"]
+        self.eot_id = info["eot_id"]
+        self.has_mtp = bool(info["has_mtp"])
+        self.kv_mode_id = int(info["kv_mode"])
+        self.max_ctx_toks = info["max_ctx_toks"]
+        self.gdn_snap_bytes = info["gdn_snap_bytes"]
+        self.has_full_kv_ckpt = bool(info["has_full_kv_ckpt"])
+        self.has_trunk_k3 = bool(info["has_trunk_k3"])
+        self.has_ckpt_drop = bool(info["has_ckpt_drop"])
+
+        # Prefix Cache bookkeeping:
+        #   slots 0..3 = 4-slot LRU system-prompt cache (multi-locale zh/en/ja/custom!)
+        #   slots 4..7 = 4-slot LRU multi-turn history cache (8 independent slots total!)
+        self.active_tokens: List[int] = []
+        self.checkpoints: Dict[int, Tuple[int, ...]] = {}
+        self._sys_slots: Tuple[int, ...] = (0, 1, 2, 3)
+        self._turn_slots: Tuple[int, ...] = (4, 5, 6, 7)
+        self._slot_lru: "collections.OrderedDict[int, int]" = collections.OrderedDict()  # slot -> est_bytes
+        self._next_turn_slot = 1  # legacy fallback when !has_full_kv_ckpt
+
+    def _daemon_exit_code_and_hint(self) -> Tuple[Optional[int], str]:
+        rc = self.proc.poll()
+        if rc is None:
+            wait_fn = getattr(self.proc, "wait", None)
+            if callable(wait_fn):
+                try:
+                    rc = wait_fn(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    rc = self.proc.poll()
+        hint = ""
+        if rc in (3221225781, -1073741515):
+            hint = (
+                " [STATUS_DLL_NOT_FOUND: ensure amdhip64_7.dll, rocblas.dll, and libhipblaslt.dll "
+                "are co-located with rdna9070.exe or provided via --rocm-bin / RDNA_ROCM_BIN / AITABLE_ROOT]"
+            )
+        return rc, hint
+
+    def _read_exact(self, n: int) -> bytes:
+        if n == 0:
+            return b""
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self._out.read(n - len(buf))
+            if not chunk:
+                rc, hint = self._daemon_exit_code_and_hint()
+                raise RuntimeError(f"rdna9070 daemon closed stdout unexpectedly (rc={rc}){hint}")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _rpc(self, op: int, payload: bytes = b"") -> bytes:
+        try:
+            self._in.write(struct.pack("<II", op, len(payload)))
+            if payload:
+                self._in.write(payload)
+            self._in.flush()
+            rop, rlen = struct.unpack("<II", self._read_exact(8))
+            if rop != op:
+                raise RuntimeError(f"RPC opcode mismatch: expected {op}, got {rop}")
+            return self._read_exact(rlen)
+        except RuntimeError:
+            raise
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            rc, hint = self._daemon_exit_code_and_hint()
+            raise RuntimeError(f"rdna9070 daemon pipe I/O failed ({type(exc).__name__}, rc={rc}){hint}") from exc
+
+    def cmd_info(self) -> Dict[str, Any]:
+        raw = self._rpc(D_CMD_INFO)
+        vals = struct.unpack("<8iQ", raw[:40])
+        caps = struct.unpack("<I", raw[40:44])[0] if len(raw) >= 44 else 0
+        return {
+            "n_vocab": vals[0], "n_embd": vals[1], "n_layer": vals[2],
+            "eos_id": vals[3], "eot_id": vals[4], "has_mtp": vals[5],
+            "kv_mode": vals[6], "max_ctx_toks": vals[7], "gdn_snap_bytes": vals[8],
+            "caps": caps,
+            "has_full_kv_ckpt": bool(caps & 1),
+            "has_trunk_k3": bool(caps & 2),
+            "has_ckpt_drop": bool(caps & 4),
+        }
+
+    def _est_ckpt_bytes(self, pos: int) -> int:
+        # Conservative estimate of Host-RAM footprint (GDN + FA KV + optional MTP KV)
+        n_pages = (pos + 15) // 16 if pos > 0 else 0
+        fa_layers = max(1, self.n_layer // 4) + (1 if self.has_mtp else 0)
+        b_per_ht = 544 if self.kv_mode_id == 0 else (208 if self.kv_mode_id == 2 else 144)
+        # n_head_kv <= 4 across 0.8B/9B/27B
+        kv_bytes = fa_layers * n_pages * 16 * 4 * b_per_ht
+        return int(self.gdn_snap_bytes) + kv_bytes + self.n_embd * 4
+
+    def cmd_reset(self, clear_ckpts: bool = True) -> None:
+        self._rpc(D_CMD_RESET)
+        self.active_tokens = []
+        if clear_ckpts or not self.has_full_kv_ckpt:
+            if self.has_ckpt_drop:
+                for sl in list(self.checkpoints.keys()):
+                    self._rpc(D_CMD_CKPT_DROP, struct.pack("<I", sl))
+            self.checkpoints.clear()
+            self._slot_lru.clear()
+
+    def cmd_ckpt_drop(self, slot: int) -> None:
+        if self.has_ckpt_drop:
+            self._rpc(D_CMD_CKPT_DROP, struct.pack("<I", slot))
+        self.checkpoints.pop(slot, None)
+        self._slot_lru.pop(slot, None)
+
+    def _evict_if_over_budget(self, incoming_bytes: int, protect_slot: int = -1) -> None:
+        if not self.has_ckpt_drop:
+            return
+        while len(self._slot_lru) > 2:
+            cur_total = sum(self._slot_lru.values()) - self._slot_lru.get(protect_slot, 0)
+            if (cur_total + incoming_bytes) <= MAX_HOST_CKPT_BYTES:
+                break
+            victim = next((s for s in self._slot_lru.keys() if s != protect_slot), None)
+            if victim is None:
+                break
+            self.cmd_ckpt_drop(victim)
+
+    def _pick_lru_slot(self, pool: Tuple[int, ...]) -> int:
+        for s in pool:
+            if s not in self.checkpoints:
+                return s
+        for s in self._slot_lru.keys():
+            if s in pool:
+                return s
+        return pool[0]
+
+    def cmd_ckpt_save(self, slot: int, tokens: List[int]) -> None:
+        est_b = self._est_ckpt_bytes(len(tokens))
+        self._evict_if_over_budget(est_b, protect_slot=slot)
+        ok = struct.unpack("<i", self._rpc(D_CMD_CKPT_SAVE, struct.pack("<Ii", slot, len(tokens))))[0]
+        if ok != 0:
+            raise RuntimeError(f"Daemon D_CMD_CKPT_SAVE rejected (code={ok}, slot={slot}, pos={len(tokens)})")
+        self.checkpoints[slot] = tuple(tokens)
+        self._slot_lru[slot] = est_b
+        self._slot_lru.move_to_end(slot)
+
+    def cmd_ckpt_restore(self, slot: int, pos: int) -> bool:
+        ok = struct.unpack("<i", self._rpc(D_CMD_CKPT_RESTORE, struct.pack("<Ii", slot, pos)))[0]
+        if ok == 0 and slot in self._slot_lru:
+            self._slot_lru.move_to_end(slot)
+        return ok == 0
+
+    def cmd_scratch_ckpt_save(self, slot: int, pos: int) -> bool:
+        if not self.has_full_kv_ckpt:
+            return False
+        ok = struct.unpack("<i", self._rpc(D_CMD_CKPT_SAVE, struct.pack("<Ii", slot, pos)))[0]
+        return ok == 0
+
+    def cmd_scratch_ckpt_restore(self, slot: int, pos: int) -> bool:
+        if not self.has_full_kv_ckpt:
+            return False
+        ok = struct.unpack("<i", self._rpc(D_CMD_CKPT_RESTORE, struct.pack("<Ii", slot, pos)))[0]
+        return ok == 0
+
+    def cmd_scratch_ckpt_drop(self, slot: int) -> None:
+        if self.has_ckpt_drop:
+            try:
+                self._rpc(D_CMD_CKPT_DROP, struct.pack("<I", slot))
+            except Exception:
+                pass
+
+    def cmd_prefill(
+        self, pos0: int, toks: List[int], compute_last_logits: bool = True,
+        warm_mtp: bool = True, has_prev_h: bool = False,
+    ) -> float:
+        n = len(toks)
+        hdr = struct.pack(
+            "<iiBBBB", pos0, n,
+            1 if compute_last_logits else 0,
+            1 if warm_mtp else 0,
+            1 if has_prev_h else 0,
+            0,
+        )
+        body = hdr + (struct.pack(f"<{n}i", *toks) if n > 0 else b"")
+        ok, ms = struct.unpack("<if", self._rpc(D_CMD_PREFILL, body))
+        if ok != 0:
+            raise RuntimeError(f"Daemon D_CMD_PREFILL rejected (code={ok}, pos0={pos0}, n={n})")
+        return ms
+
+    def cmd_sample_last(self, sp: bytes, mask: Optional[bytes], hist_ids: bytes, hist_cnts: bytes, nh: int) -> int:
+        mw = (self.n_vocab + 31) // 32
+        mb, nm = _mask_to_u32_bytes(mask, mw)
+        body = sp + struct.pack("<II", nm, nh) + mb + hist_ids + hist_cnts
+        tok = struct.unpack("<i", self._rpc(D_CMD_SAMPLE_LAST, body))[0]
+        if tok < 0:
+            raise RuntimeError(f"Daemon D_CMD_SAMPLE_LAST rejected (code={tok})")
+        return tok
+
+    def cmd_step_k1(
+        self, in_tok: int, pos: int, save_h: bool, sp: bytes,
+        mask: Optional[bytes], hist_ids: bytes, hist_cnts: bytes, nh: int,
+    ) -> int:
+        mw = (self.n_vocab + 31) // 32
+        mb, nm = _mask_to_u32_bytes(mask, mw)
+        body = struct.pack("<iiBBBB", in_tok, pos, 1 if save_h else 0, 0, 0, 0) + sp + struct.pack("<II", nm, nh) + mb + hist_ids + hist_cnts
+        tok = struct.unpack("<i", self._rpc(D_CMD_STEP_K1, body))[0]
+        if tok < 0:
+            raise RuntimeError(f"Daemon D_CMD_STEP_K1 rejected (code={tok}, pos={pos})")
+        return tok
+
+    def cmd_mtp_init_draft(
+        self, first_tok: int, mtp_pos: int, sp: bytes,
+        mask: Optional[bytes], hist_ids: bytes, hist_cnts: bytes, nh: int,
+    ) -> int:
+        mw = (self.n_vocab + 31) // 32
+        mb, nm = _mask_to_u32_bytes(mask, mw)
+        body = struct.pack("<ii", first_tok, mtp_pos) + sp + struct.pack("<II", nm, nh) + mb + hist_ids + hist_cnts
+        tok = struct.unpack("<i", self._rpc(D_CMD_MTP_INIT_DRAFT, body))[0]
+        if tok < 0:
+            raise RuntimeError(f"Daemon D_CMD_MTP_INIT_DRAFT rejected (code={tok}, pos={mtp_pos})")
+        return tok
+
+    def cmd_mtp_verify_step(
+        self, cur_tok: int, draft_tok: int, trunk_pos: int, auto_cd: bool, sp: bytes,
+        mask0: Optional[bytes], mask1: Optional[bytes], hist_ids: bytes, hist_cnts: bytes, nh: int,
+    ) -> Tuple[int, int, int, int]:
+        mw = (self.n_vocab + 31) // 32
+        m0b, nm0 = _mask_to_u32_bytes(mask0, mw)
+        m1b, nm1 = _mask_to_u32_bytes(mask1, mw)
+        body = (
+            struct.pack("<iiiBBBB", cur_tok, draft_tok, trunk_pos, 1 if auto_cd else 0, 0, 0, 0)
+            + sp
+            + struct.pack("<III", nm0, nm1, nh)
+            + m0b + m1b + hist_ids + hist_cnts
+        )
+        res = struct.unpack("<4i", self._rpc(D_CMD_MTP_VERIFY_STEP, body))
+        if res[0] < 0:
+            raise RuntimeError(f"Daemon D_CMD_MTP_VERIFY_STEP rejected (code={res[0]}, pos={trunk_pos})")
+        return res
+
+    def cmd_mtp_commit_draft(
+        self, accepted: int, tv: int, tb: int, trunk_pos: int, do_draft: bool, sp: bytes,
+        mask: Optional[bytes], hist_ids: bytes, hist_cnts: bytes, nh: int,
+    ) -> int:
+        mw = (self.n_vocab + 31) // 32
+        mb, nm = _mask_to_u32_bytes(mask, mw)
+        body = (
+            struct.pack("<iiiiBBBB", accepted, tv, tb, trunk_pos, 1 if do_draft else 0, 0, 0, 0)
+            + sp
+            + struct.pack("<II", nm, nh)
+            + mb + hist_ids + hist_cnts
+        )
+        res = struct.unpack("<i", self._rpc(D_CMD_MTP_COMMIT_DRAFT, body))[0]
+        if res == -2:
+            raise RuntimeError(f"Daemon D_CMD_MTP_COMMIT_DRAFT rejected (code={res}, pos={trunk_pos})")
+        return res
+
+    def cmd_mtp3_init_draft(
+        self, first_tok: int, mtp_pos: int, sp: bytes,
+        hist_ids: bytes, hist_cnts: bytes, nh: int,
+        forced_d1: int = 0, mode: int = 0, mask: Optional[bytes] = None,
+    ) -> Tuple[int, int]:
+        mw = (self.n_vocab + 31) // 32
+        mb, nm = _mask_to_u32_bytes(mask, mw)
+        body = (
+            struct.pack("<iiiBBBB", first_tok, mtp_pos, forced_d1, mode, 0, 0, 0)
+            + sp
+            + struct.pack("<II", nm, nh)
+            + mb + hist_ids + hist_cnts
+        )
+        res = struct.unpack("<2i", self._rpc(D_CMD_MTP3_INIT_DRAFT, body))
+        if res[0] == -2 or res[1] == -2:
+            raise RuntimeError(f"Daemon D_CMD_MTP3_INIT_DRAFT rejected (res={res}, pos={mtp_pos}, mode={mode})")
+        return res
+
+    def cmd_mtp3_verify_step(
+        self, cur_tok: int, d1: int, d2: int, trunk_pos: int, auto_cd: bool, sp: bytes,
+        hist_ids: bytes, hist_cnts: bytes, nh: int,
+        mask0: Optional[bytes] = None, mask1: Optional[bytes] = None, mask2: Optional[bytes] = None,
+        d1_forced: bool = False, d2_forced: bool = False,
+    ) -> Tuple[int, int, int, int, int, int]:
+        mw = (self.n_vocab + 31) // 32
+        m0b, nm0 = _mask_to_u32_bytes(mask0, mw)
+        m1b, nm1 = _mask_to_u32_bytes(mask1, mw)
+        m2b, nm2 = _mask_to_u32_bytes(mask2, mw)
+        flags = (1 if auto_cd else 0) | (2 if d1_forced else 0) | (4 if d2_forced else 0)
+        body = (
+            struct.pack("<iiiiBBBB", cur_tok, d1, d2, trunk_pos, flags, 0, 0, 0)
+            + sp
+            + struct.pack("<IIII", nm0, nm1, nm2, nh)
+            + m0b + m1b + m2b + hist_ids + hist_cnts
+        )
+        res = struct.unpack("<6i", self._rpc(D_CMD_MTP3_VERIFY_STEP, body))
+        if res[0] < 0:
+            raise RuntimeError(f"Daemon D_CMD_MTP3_VERIFY_STEP rejected (code={res[0]}, pos={trunk_pos})")
+        return res
+
+    def cmd_mtp3_commit_draft(
+        self, n_acc: int, t0: int, t1: int, t2: int, trunk_pos: int, forced_d1: int, mode: int,
+        sp: bytes, mask: Optional[bytes], hist_ids: bytes, hist_cnts: bytes, nh: int,
+    ) -> Tuple[int, int]:
+        mw = (self.n_vocab + 31) // 32
+        mb, nm = _mask_to_u32_bytes(mask, mw)
+        body = (
+            struct.pack("<iiiiiiBBBB", n_acc, t0, t1, t2, trunk_pos, forced_d1, mode, 0, 0, 0)
+            + sp
+            + struct.pack("<II", nm, nh)
+            + mb + hist_ids + hist_cnts
+        )
+        res = struct.unpack("<2i", self._rpc(D_CMD_MTP3_COMMIT_DRAFT, body))
+        if res[0] == -2 or res[1] == -2:
+            raise RuntimeError(f"Daemon D_CMD_MTP3_COMMIT_DRAFT rejected (res={res}, pos={trunk_pos}, mode={mode})")
+        return res
+
+    def cmd_set_draft_tiles(self, tiles: List[int]) -> int:
+        n = len(tiles)
+        body = struct.pack(f"<I{n}i", n, *tiles)
+        ok = struct.unpack("<i", self._rpc(D_CMD_SET_DRAFT_TILES, body))[0]
+        if ok < 0:
+            raise RuntimeError(f"Daemon D_CMD_SET_DRAFT_TILES rejected (code={ok}, n={n})")
+        return ok
+
+    def cmd_trunk_verify_k3(
+        self, cur_tok: int, d1: int, d2: int, trunk_pos: int, max_accept: int, save_h: bool, sp: bytes,
+        hist_ids: bytes, hist_cnts: bytes, nh: int,
+        mask0: Optional[bytes] = None, mask1: Optional[bytes] = None, mask2: Optional[bytes] = None,
+    ) -> Tuple[int, int, int, int]:
+        mw = (self.n_vocab + 31) // 32
+        m0b, nm0 = _mask_to_u32_bytes(mask0, mw)
+        m1b, nm1 = _mask_to_u32_bytes(mask1, mw)
+        m2b, nm2 = _mask_to_u32_bytes(mask2, mw)
+        flags = 1 if save_h else 0
+        body = (
+            struct.pack("<iiiiBBBB", cur_tok, d1, d2, trunk_pos, int(max_accept), flags, 0, 0)
+            + sp
+            + struct.pack("<IIII", nm0, nm1, nm2, nh)
+            + m0b + m1b + m2b + hist_ids + hist_cnts
+        )
+        res = struct.unpack("<4i", self._rpc(D_CMD_TRUNK_VERIFY_K3, body))
+        if res[0] < 0:
+            raise RuntimeError(f"Daemon D_CMD_TRUNK_VERIFY_K3 rejected (code={res[0]}, pos={trunk_pos})")
+        return res
+
+    def shutdown(self) -> None:
+        acquired = self.lock.acquire(timeout=3.0)
+        try:
+            if acquired and self.proc.poll() is None:
+                try:
+                    self._rpc(D_CMD_SHUTDOWN)
+                    self.proc.wait(timeout=5)
+                except Exception:
+                    pass
+            if self.proc.poll() is None:
+                try:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        self.proc.kill()
+                        self.proc.wait(timeout=2)
+                    except Exception:
+                        pass
+        finally:
+            for stream in (getattr(self, "_in", None), getattr(self, "_out", None)):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            if acquired:
+                self.lock.release()
+
+
+_XML_FUNC_OPEN_RE = re.compile(r"<function=([^\s>]+)>\r?\n")
+_XML_PARAM_OPEN_RE = re.compile(r"<parameter=([A-Za-z0-9_.\-]+)>\r?\n")
+
+
+def _build_tool_param_modes(tools: List[Dict[str, Any]]) -> Dict[Tuple[Optional[str], str], str]:
+    """Map (fn_name, param_name) -> 'json' | 'raw' from OpenAI tool schemas so string params starting with '[' aren't misparsed as JSON."""
+    modes: Dict[Tuple[Optional[str], str], str] = {}
+    for tool in tools:
+        fn = tool.get("function") if isinstance(tool, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        fn_name = fn.get("name")
+        if not isinstance(fn_name, str) or not fn_name:
+            continue
+        params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+        props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+        root_defs: Dict[str, Any] = {}
+        if isinstance(params.get("$defs"), dict):
+            root_defs["$defs"] = params["$defs"]
+        if isinstance(params.get("definitions"), dict):
+            root_defs["definitions"] = params["definitions"]
+        for p_name, p_schema in props.items():
+            ps_raw = p_schema if isinstance(p_schema, dict) else {}
+            _, non_null, _ = _unwrap_nullable_schema(ps_raw, root_defs)
+            if non_null == ["object"] or non_null == ["array"]:
+                modes[(fn_name, p_name)] = "json"
+            elif non_null:
+                modes[(fn_name, p_name)] = "raw"
+    return modes
+
+
+class _PhraseRedirector:
+    """Decoding-time on-the-fly phrase -> tag redirector with JSON key-path scoping & UTF-8-safe KV rollback."""
+
+    def __init__(
+        self,
+        replace_map: Dict[str, str],
+        fields: List[str],
+        tools_active: bool,
+        apply_to_plain_text: bool = True,
+        enable_thinking: bool = False,
+        max_replacements: int = 16,
+        param_modes: Optional[Dict[Tuple[Optional[str], str], str]] = None,
+        allow_plain_outside_tool_call: bool = False,
+        root_json_mode: bool = False,
+    ) -> None:
+        self.replace_items: List[Tuple[str, str]] = sorted(
+            replace_map.items(), key=lambda kv: (-len(kv[0]), kv[0])
+        )
+        self.prefixes: Set[str] = set()
+        self.lead_utf8_prefixes: Set[bytes] = set()
+        self.max_key_len = 0
+        for k, _ in self.replace_items:
+            if len(k) > self.max_key_len:
+                self.max_key_len = len(k)
+            for L in range(1, len(k)):
+                self.prefixes.add(k[:L])
+            enc0 = k[0].encode("utf-8")
+            for blen in range(1, len(enc0)):
+                self.lead_utf8_prefixes.add(enc0[:blen])
+        # Account for multi-token split UTF-8 characters (e.g. 嗚 = 2 tokens -> 嗚嗚嗚 = 6 tokens)
+        self.max_hold_tokens = max(12, self.max_key_len * 3 + 4)
+        self.fields_set: Set[str] = set(fields)
+        self.tools_active = tools_active
+        self.root_json_mode = bool(root_json_mode and not tools_active)
+        self.apply_to_plain_text = apply_to_plain_text
+        self.param_modes: Dict[Tuple[Optional[str], str], str] = dict(param_modes or {})
+        self.allow_plain_outside_tool_call = bool(allow_plain_outside_tool_call and apply_to_plain_text)
+        self.in_think = bool(enable_thinking)
+        self.in_tool_call = False
+        self.active_xml_fn: Optional[str] = None
+        self.active_xml_param: Optional[str] = None
+        self.xml_tail = ""
+        self.last_cross_trim = 0
+        self.param_mode = "json" if self.root_json_mode else "none"  # "none" | "unknown" | "raw" | "json"
+        self.json_stack: List[Tuple[str, Optional[str], bool]] = []
+        self.json_in_str = False
+        self.json_esc = False
+        self.json_str_is_val = False
+        self.json_key_buf = ""
+
+        self.max_replacements = max_replacements
+        self.total_replacements = 0
+        self.suppress_next_toks: Set[int] = set()
+        self.suppress_ws_budget = 0
+
+        self.holding = False
+        self.hold_text = ""
+        self.hold_tokens: List[int] = []
+        self.hold_elig_start = 0
+        self.hold_elig_end = 0
+        self.hold_in_json = False
+        self.save_pos = 0
+        self.has_gpu_snap = False
+        self.saved_dec_state: Any = None
+        self.saved_emit = 0
+        self.saved_recent: Optional[List[int]] = None
+        self.saved_xml_state: Any = None
+
+    def get_xml_state(self) -> Tuple[Any, ...]:
+        return (
+            self.in_think,
+            self.in_tool_call,
+            self.active_xml_fn,
+            self.active_xml_param,
+            self.xml_tail,
+            self.param_mode,
+            list(self.json_stack),
+            self.json_in_str,
+            self.json_esc,
+            self.json_str_is_val,
+            self.json_key_buf,
+        )
+
+    def set_xml_state(self, st: Any) -> None:
+        if st is not None:
+            (
+                self.in_think,
+                self.in_tool_call,
+                self.active_xml_fn,
+                self.active_xml_param,
+                self.xml_tail,
+                self.param_mode,
+                j_stack,
+                self.json_in_str,
+                self.json_esc,
+                self.json_str_is_val,
+                self.json_key_buf,
+            ) = st
+            self.json_stack = list(j_stack)
+
+    def clear_hold(self) -> None:
+        self.holding = False
+        self.hold_text = ""
+        self.hold_tokens = []
+        self.hold_elig_start = 0
+        self.hold_elig_end = 0
+        self.hold_in_json = False
+        self.save_pos = 0
+        self.has_gpu_snap = False
+        self.saved_dec_state = None
+        self.saved_emit = 0
+        self.saved_recent = None
+        self.saved_xml_state = None
+
+    def start_hold(
+        self,
+        tok: int,
+        piece: str,
+        elig_start: int,
+        elig_end: int,
+        in_json: bool,
+        save_pos: int,
+        dec_state: Any,
+        saved_emit: int,
+        saved_recent: Optional[List[int]],
+        saved_xml_state: Any,
+    ) -> None:
+        self.holding = True
+        self.hold_text = piece
+        self.hold_tokens = [tok]
+        self.hold_elig_start = elig_start
+        self.hold_elig_end = elig_end
+        self.hold_in_json = in_json
+        self.save_pos = save_pos
+        self.has_gpu_snap = False
+        self.saved_dec_state = dec_state
+        self.saved_emit = saved_emit
+        self.saved_recent = saved_recent
+        self.saved_xml_state = saved_xml_state
+
+    def _current_path_parts(self) -> List[str]:
+        if self.root_json_mode:
+            parts: List[str] = []
+        else:
+            if self.active_xml_param is None:
+                return []
+            if self.param_mode != "json":
+                return [self.active_xml_param]
+            parts = [self.active_xml_param]
+        for kind, key_name, _ in self.json_stack:
+            if kind == "arr":
+                parts.append("[]")
+            elif kind == "obj" and key_name is not None:
+                parts.append(key_name)
+        return parts
+
+    def in_json_string(self) -> bool:
+        return (self.tools_active or self.root_json_mode) and self.param_mode == "json" and self.json_in_str and self.json_str_is_val
+
+    def is_eligible(self) -> bool:
+        if self.in_think or self.total_replacements >= self.max_replacements:
+            return False
+        if self.root_json_mode:
+            if not (self.json_in_str and self.json_str_is_val):
+                return False
+            return _field_path_matches(self._current_path_parts(), self.fields_set)
+        if self.tools_active:
+            if self.active_xml_param is None:
+                return (not self.in_tool_call) and self.allow_plain_outside_tool_call
+            if self.param_mode == "json":
+                if not (self.json_in_str and self.json_str_is_val):
+                    return False
+                return _field_path_matches(self._current_path_parts(), self.fields_set)
+            if self.param_mode == "raw":
+                return _field_path_matches([self.active_xml_param], self.fields_set)
+            return False
+        return self.apply_to_plain_text
+
+    def _lookup_param_mode(self, param_name: str) -> str:
+        if self.active_xml_fn is not None:
+            m = self.param_modes.get((self.active_xml_fn, param_name))
+            if m is not None:
+                return m
+        m_any = self.param_modes.get((None, param_name))
+        if m_any is not None:
+            return m_any
+        return "unknown"
+
+    def advance_text(self, text: str) -> List[Tuple[int, int, bool]]:
+        """Advance <think>, <tool_call>, <function=NAME>, <parameter=NAME>, and JSON key-path state char-by-char."""
+        self.last_cross_trim = 0
+        if not text:
+            return []
+        spans: List[Tuple[int, int, bool]] = []
+        cur_start = -1
+        cur_json = False
+
+        def _mark(idx: int, elig: bool, is_js: bool) -> None:
+            nonlocal cur_start, cur_json
+            if elig:
+                if cur_start < 0:
+                    cur_start = idx
+                    cur_json = is_js
+                elif cur_json != is_js:
+                    spans.append((cur_start, idx, cur_json))
+                    cur_start = idx
+                    cur_json = is_js
+            else:
+                if cur_start >= 0:
+                    spans.append((cur_start, idx, cur_json))
+                    cur_start = -1
+
+        def _trim_tail(idx: int, n_chars: int) -> None:
+            nonlocal cur_start
+            raw_end = idx - n_chars
+            if raw_end < 0 and not spans:
+                self.last_cross_trim = max(self.last_cross_trim, -raw_end)
+            if cur_start >= 0:
+                end = max(cur_start, raw_end)
+                if end > cur_start:
+                    spans.append((cur_start, end, cur_json))
+                cur_start = -1
+
+        for idx, ch in enumerate(text):
+            self.xml_tail = (self.xml_tail + ch)[-256:]
+            if self.in_think:
+                _mark(idx, False, False)
+                if self.xml_tail.endswith("</think>"):
+                    self.in_think = False
+                    self.xml_tail = ""
+                continue
+
+            if not self.tools_active and not self.root_json_mode:
+                elig = self.apply_to_plain_text and (self.total_replacements < self.max_replacements)
+                _mark(idx, elig, False)
+                continue
+
+            if self.tools_active and self.active_xml_param is None:
+                if ch == ">" and self.xml_tail.endswith("<tool_call>"):
+                    _trim_tail(idx, len("<tool_call>") - 1)
+                    self.in_tool_call = True
+                    self.active_xml_fn = None
+                    self.xml_tail = ""
+                    continue
+                if ch == ">" and self.xml_tail.endswith("</tool_call>"):
+                    _trim_tail(idx, len("</tool_call>") - 1)
+                    self.in_tool_call = False
+                    self.active_xml_fn = None
+                    self.xml_tail = ""
+                    continue
+                if ch == ">" and self.xml_tail.endswith("</function>"):
+                    _trim_tail(idx, len("</function>") - 1)
+                    self.active_xml_fn = None
+                    self.xml_tail = ""
+                    continue
+                if ch == "\n":
+                    m_fn = _XML_FUNC_OPEN_RE.search(self.xml_tail)
+                    if m_fn is not None and m_fn.end() == len(self.xml_tail):
+                        _trim_tail(idx, m_fn.end() - m_fn.start() - 1)
+                        self.in_tool_call = True
+                        self.active_xml_fn = m_fn.group(1)
+                        self.xml_tail = ""
+                        continue
+                    m_open = _XML_PARAM_OPEN_RE.search(self.xml_tail)
+                    if m_open is not None and m_open.end() == len(self.xml_tail):
+                        _trim_tail(idx, m_open.end() - m_open.start() - 1)
+                        self.in_tool_call = True
+                        self.active_xml_param = m_open.group(1)
+                        self.param_mode = self._lookup_param_mode(self.active_xml_param)
+                        self.json_stack = []
+                        self.json_in_str = False
+                        self.json_esc = False
+                        self.json_str_is_val = False
+                        self.json_key_buf = ""
+                        self.xml_tail = ""
+                        continue
+                elig = (
+                    (not self.in_tool_call)
+                    and self.allow_plain_outside_tool_call
+                    and (self.total_replacements < self.max_replacements)
+                )
+                _mark(idx, elig, False)
+                continue
+
+            if self.param_mode == "unknown":
+                if ch in " \t\r\n":
+                    _mark(idx, False, False)
+                    continue
+                if ch in "{[":
+                    self.param_mode = "json"
+                else:
+                    self.param_mode = "raw"
+
+            if self.param_mode == "raw":
+                if ch == ">" and self.xml_tail.endswith("</parameter>"):
+                    _trim_tail(idx, len("</parameter>") - 1)
+                    self.active_xml_param = None
+                    self.param_mode = "none"
+                    self.xml_tail = ""
+                else:
+                    elig = (
+                        self.total_replacements < self.max_replacements
+                        and _field_path_matches([self.active_xml_param], self.fields_set)
+                    )
+                    _mark(idx, elig, False)
+                continue
+
+            # param_mode == "json"
+            if self.json_in_str:
+                if self.json_esc:
+                    self.json_esc = False
+                    if self.json_str_is_val:
+                        elig = (
+                            self.total_replacements < self.max_replacements
+                            and _field_path_matches(self._current_path_parts(), self.fields_set)
+                        )
+                        _mark(idx, elig, True)
+                    else:
+                        self.json_key_buf += ch
+                        _mark(idx, False, False)
+                elif ch == "\\":
+                    self.json_esc = True
+                    if self.json_str_is_val:
+                        elig = (
+                            self.total_replacements < self.max_replacements
+                            and _field_path_matches(self._current_path_parts(), self.fields_set)
+                        )
+                        _mark(idx, elig, True)
+                    else:
+                        _mark(idx, False, False)
+                elif ch == '"':
+                    self.json_in_str = False
+                    if (not self.json_str_is_val) and self.json_stack and self.json_stack[-1][0] == "obj":
+                        self.json_stack[-1] = ("obj", self.json_key_buf, False)
+                    self.json_str_is_val = False
+                    self.json_key_buf = ""
+                    _mark(idx, False, False)
+                else:
+                    if self.json_str_is_val:
+                        elig = (
+                            self.total_replacements < self.max_replacements
+                            and _field_path_matches(self._current_path_parts(), self.fields_set)
+                        )
+                        _mark(idx, elig, True)
+                    else:
+                        self.json_key_buf += ch
+                        _mark(idx, False, False)
+            else:
+                _mark(idx, False, False)
+                if ch == "{":
+                    self.json_stack.append(("obj", None, True))
+                elif ch == "[":
+                    self.json_stack.append(("arr", None, False))
+                elif ch in "}]":
+                    if self.json_stack:
+                        self.json_stack.pop()
+                elif ch == ":":
+                    if self.json_stack and self.json_stack[-1][0] == "obj":
+                        self.json_stack[-1] = ("obj", self.json_stack[-1][1], False)
+                elif ch == ",":
+                    if self.json_stack and self.json_stack[-1][0] == "obj":
+                        self.json_stack[-1] = ("obj", None, True)
+                elif ch == '"':
+                    self.json_in_str = True
+                    self.json_esc = False
+                    self.json_key_buf = ""
+                    if self.json_stack and self.json_stack[-1][0] == "obj" and self.json_stack[-1][2]:
+                        self.json_str_is_val = False
+                    else:
+                        self.json_str_is_val = True
+                elif self.tools_active and ch == ">" and self.xml_tail.endswith("</parameter>"):
+                    self.active_xml_param = None
+                    self.param_mode = "none"
+                    self.json_stack = []
+                    self.xml_tail = ""
+
+        if cur_start >= 0:
+            spans.append((cur_start, len(text), cur_json))
+        return spans
+
+    def observe_text(self, text: str) -> None:
+        """Advance state tracker without collecting spans."""
+        self.advance_text(text)
+
+    def inspect_text(self, text: str, allow_longer_hold: bool) -> Tuple[str, int, str, str]:
+        """Returns ('MATCH', idx, src, target) | ('HOLD', 0, '', '') | ('NONE', 0, '', '')."""
+        if not text:
+            return "NONE", 0, "", ""
+        n = len(text)
+        pos = 0
+        first_match: Optional[Tuple[int, str, str]] = None
+        while pos < n:
+            best_idx = -1
+            best_src = ""
+            best_tgt = ""
+            for src, tgt in self.replace_items:
+                idx = text.find(src, pos)
+                if idx >= 0:
+                    if best_idx < 0 or idx < best_idx or (idx == best_idx and len(src) > len(best_src)):
+                        best_idx = idx
+                        best_src = src
+                        best_tgt = tgt
+            if best_idx < 0:
+                break
+            if allow_longer_hold:
+                tail = text[best_idx:]
+                if tail in self.prefixes:
+                    return "HOLD", 0, "", ""
+            if first_match is None:
+                first_match = (best_idx, best_src, best_tgt)
+            pos = best_idx + len(best_src)
+
+        if allow_longer_hold and self.prefixes and pos < n:
+            rem = text[pos:]
+            lim = min(len(rem), self.max_key_len - 1)
+            for L in range(lim, 0, -1):
+                if rem[-L:] in self.prefixes:
+                    return "HOLD", 0, "", ""
+
+        if first_match is not None:
+            return "MATCH", first_match[0], first_match[1], first_match[2]
+        return "NONE", 0, "", ""
+
+    def replace_all_in_span(
+        self, text: str, in_json: bool, max_count: int
+    ) -> Tuple[str, int, str, str, str]:
+        """Replace all non-overlapping matches left-to-right (longest at earliest pos) up to max_count."""
+        if not text or max_count <= 0:
+            return text, 0, "", "", text
+        out_parts: List[str] = []
+        pos = 0
+        count = 0
+        last_src = ""
+        last_tgt = ""
+        n = len(text)
+        while pos < n and count < max_count:
+            best_idx = -1
+            best_src = ""
+            best_tgt = ""
+            for src, tgt in self.replace_items:
+                idx = text.find(src, pos)
+                if idx >= 0:
+                    if best_idx < 0 or idx < best_idx or (idx == best_idx and len(src) > len(best_src)):
+                        best_idx = idx
+                        best_src = src
+                        best_tgt = tgt
+            if best_idx < 0:
+                break
+            out_parts.append(text[pos:best_idx])
+            tgt_eff = json.dumps(best_tgt, ensure_ascii=False)[1:-1] if in_json else best_tgt
+            out_parts.append(tgt_eff)
+            pos = best_idx + len(best_src)
+            count += 1
+            last_src = best_src
+            last_tgt = best_tgt
+        after_last = text[pos:]
+        out_parts.append(after_last)
+        return "".join(out_parts), count, last_src, last_tgt, after_last
+
+
+class RDNAInferenceEngine:
+    """High-level tokenizer + llguidance grammar + prefix cache + streaming generator."""
+
+    def __init__(
+        self,
+        daemon: RDNADaemonClient,
+        model_path: Path,
+        model_id: str,
+        vocab_fallback: Optional[Path] = None,
+        phrase_rules_path: Optional[Path] = None,
+    ) -> None:
+        self.daemon = daemon
+        self.model_id = model_id
+        self.tok = Qwen35GGUFTokenizer(model_path, fallback_gguf=vocab_fallback)
+
+        # Build fast byte table + llguidance LLTokenizer directly from GGUF metadata (0 HF downloads!)
+        special_set = set(self.tok.special.values())
+        self.special_set = special_set
+        self.tool_call_start_id: Optional[int] = self.tok.special.get("<tool_call>")
+        self.tool_call_end_id: Optional[int] = self.tok.special.get("</tool_call>")
+        self.think_start_id: Optional[int] = self.tok.special.get("<think>")
+        self.think_end_id: Optional[int] = self.tok.special.get("</think>")
+        self.id_to_bytes: List[bytes] = []
+        for i, s in enumerate(self.tok.id2tok):
+            if i in special_set:
+                self.id_to_bytes.append(s.encode("utf-8"))
+            else:
+                self.id_to_bytes.append(bytes(self.tok.u2b[ch] for ch in s if ch in self.tok.u2b))
+
+        class _GTok:
+            def __init__(self, outer: RDNAInferenceEngine) -> None:
+                self.eos_token_id = outer.tok.eos_id
+                self.bos_token_id = None
+                self.tokens = outer.id_to_bytes
+                self.special_token_ids = sorted(outer.special_set)
+                self._outer = outer
+            def __call__(self, s: Any) -> List[int]:
+                if isinstance(s, bytes):
+                    s = s.decode("utf-8", errors="replace")
+                # Pure ordinary BPE (never split into special token IDs during byte-sequence encoding)
+                ids: List[int] = []
+                tok = self._outer.tok
+                for ch in qwen35_pretokenize(s):
+                    u = "".join(tok.b2u[b] for b in ch.encode("utf-8"))
+                    for piece in tok._bpe(u):
+                        if piece in tok.tok2id:
+                            ids.append(tok.tok2id[piece])
+                return ids
+
+        self._gtok = _GTok(self)
+        self.ltok = llguidance.LLTokenizer(llguidance.TokenizerWrapper(self._gtok))
+        self._grammar_cache_lock = threading.Lock()
+        self._grammar_cache: "collections.OrderedDict[Tuple[str, str], str]" = collections.OrderedDict()
+        self._phrase_rules_lock = threading.Lock()
+        self._phrase_rules_path: Optional[Path] = phrase_rules_path
+        self._phrase_rules_sig: Optional[Tuple[int, int]] = None
+        self._phrase_rules_fail_sig: Optional[Tuple[int, int]] = None
+        self._phrase_rules_last_error: Optional[str] = None
+        self._phrase_rules: Dict[str, Any] = normalize_phrase_rules(None)
+        self._phrase_anti_echo_cache: "collections.OrderedDict[Tuple[str, str], Set[int]]" = collections.OrderedDict()
+        # Build O(1) startup lead-char -> token IDs index for CJK/Kana/Hangul + tag brackets (0 latency on hot-reload!)
+        self._lead_char_to_tids: Dict[str, List[int]] = {}
+        for tid, b in enumerate(self.id_to_bytes):
+            if tid in special_set or not b:
+                continue
+            try:
+                s = b.decode("utf-8")
+            except Exception:
+                continue
+            s_strip = s.lstrip(" \t")
+            if not s_strip:
+                continue
+            ch0 = s_strip[0]
+            if ord(ch0) >= 0x2E80 or ch0 in "[({<":
+                lst = self._lead_char_to_tids.get(ch0)
+                if lst is None:
+                    self._lead_char_to_tids[ch0] = [tid]
+                else:
+                    lst.append(tid)
+        if phrase_rules_path is not None:
+            self._reload_phrase_rules_if_changed(force=True)
+        self.default_stop_ids = {x for x in (self.tok.eos_id, self.tok.eot_id, daemon.eos_id, daemon.eot_id) if x >= 0}
+        self._fr_profiles: Dict[str, List[int]] = {}
+        self._active_draft_tiles_sig: Optional[Tuple[int, ...]] = None
+        if daemon.has_mtp and daemon.use_fr_spec and (daemon.n_vocab // 32) > DRAFT_SUB_TILES:
+            self._build_fr_spec_profiles()
+        # One-shot 64-token prefill warmup at startup: pre-loads WMMA/GDN-WY kernels and locks WDDM
+        # weight-slab residency before /health returns 200, eliminating the first-request cold spike!
+        try:
+            warm_n = min(64, max(8, daemon.max_ctx_toks - 16))
+            daemon.cmd_prefill(0, [1] * warm_n, compute_last_logits=True, warm_mtp=daemon.has_mtp, has_prev_h=False)
+            daemon.cmd_reset(clear_ckpts=True)
+        except Exception:
+            pass
+
+    def _get_anti_echo_token_ids(self, src: str, tgt: str = "") -> Set[int]:
+        """O(1) thread-safe LRU cached set of token IDs blocking immediate [tag]+src / [tag]+[tag] echo after swap."""
+        if not src and not tgt:
+            return set()
+        key = (src, tgt)
+        with self._phrase_rules_lock:
+            cached = self._phrase_anti_echo_cache.get(key)
+            if cached is not None:
+                self._phrase_anti_echo_cache.move_to_end(key)
+                return cached
+        out: Set[int] = set()
+        if src:
+            src_ids = self._gtok(src)
+            if src_ids:
+                out.update(src_ids)
+            for k in range(1, min(len(src), 3)):
+                sub_ids = self._gtok(src[k:])
+                if sub_ids:
+                    out.add(sub_ids[0])
+            # Block space-prefixed / merged CJK & Kana tokens starting with first 1-2 chars of src (e.g. ' あ', ' は', 'はは')
+            seen_ch: Set[str] = set()
+            for ch in src[: min(2, len(src))]:
+                if ord(ch) >= 0x2E80 and ch not in seen_ch:
+                    seen_ch.add(ch)
+                    out.update(self._lead_char_to_tids.get(ch, ()))
+            # For ASCII/Latin source phrases (>= 3 chars), also add leading-space token variant
+            if ord(src[0]) < 0x2E80 and len(src) >= 3:
+                sp_ids = self._gtok(" " + src)
+                if sp_ids:
+                    out.add(sp_ids[0])
+        if tgt:
+            t_ids = self._gtok(tgt)
+            if t_ids:
+                out.add(t_ids[0])
+            t_sp_ids = self._gtok(" " + tgt)
+            if t_sp_ids:
+                out.add(t_sp_ids[0])
+            if tgt[0] in "[({<":
+                out.update(self._lead_char_to_tids.get(tgt[0], ()))
+        with self._phrase_rules_lock:
+            self._phrase_anti_echo_cache[key] = out
+            self._phrase_anti_echo_cache.move_to_end(key)
+            while len(self._phrase_anti_echo_cache) > 512:
+                self._phrase_anti_echo_cache.popitem(last=False)
+        return out
+
+    @staticmethod
+    def _copy_phrase_rules(pr: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "enabled": pr["enabled"],
+            "ban": list(pr["ban"]),
+            "replace": dict(pr["replace"]),
+            "fields": list(pr["fields"]),
+            "apply_to_plain_text": pr["apply_to_plain_text"],
+            "max_replacements": pr["max_replacements"],
+        }
+
+    def _reload_phrase_rules_if_changed(self, force: bool = False) -> None:
+        if self._phrase_rules_path is None:
+            return
+        with self._phrase_rules_lock:
+            p = self._phrase_rules_path
+            try:
+                st = p.stat()
+            except FileNotFoundError:
+                if self._phrase_rules_sig is not None:
+                    self._phrase_rules = normalize_phrase_rules(None)
+                    self._phrase_rules_sig = None
+                    self._phrase_rules_fail_sig = None
+                    self._phrase_rules_last_error = None
+                    print("[RDNA-SERVER] Phrase rules file removed; reset to disabled.", file=sys.stderr, flush=True)
+                return
+            except OSError as exc:
+                err_code = f"{type(exc).__name__}:errno={getattr(exc, 'errno', None)}"
+                if self._phrase_rules_last_error != err_code:
+                    self._phrase_rules_last_error = err_code
+                    print(f"[RDNA-SERVER] WARNING: Failed to stat phrase rules ({err_code})", file=sys.stderr, flush=True)
+                return
+
+            sig = (st.st_mtime_ns, st.st_size)
+            if not force and (sig == self._phrase_rules_sig or sig == self._phrase_rules_fail_sig):
+                return
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8-sig"))
+                self._phrase_rules = normalize_phrase_rules(raw)
+                self._phrase_rules_sig = sig
+                self._phrase_rules_fail_sig = None
+                self._phrase_rules_last_error = None
+                print(
+                    f"[RDNA-SERVER] Loaded phrase rules ({p.name}): "
+                    f"enabled={self._phrase_rules['enabled']} ban={len(self._phrase_rules['ban'])} "
+                    f"replace={len(self._phrase_rules['replace'])} fields={self._phrase_rules['fields']}",
+                    file=sys.stderr, flush=True,
+                )
+            except json.JSONDecodeError as exc:
+                self._phrase_rules_fail_sig = sig
+                self._phrase_rules_last_error = f"JSONDecodeError:line={exc.lineno},col={exc.colno}"
+                print(
+                    f"[RDNA-SERVER] WARNING: Failed to parse phrase rules ({self._phrase_rules_last_error}); keeping previous rules",
+                    file=sys.stderr, flush=True,
+                )
+            except (ValueError, OSError) as exc:
+                self._phrase_rules_fail_sig = sig
+                err_tag = f"{type(exc).__name__}" + (f":errno={exc.errno}" if isinstance(exc, OSError) else ":validation_error")
+                self._phrase_rules_last_error = err_tag
+                print(
+                    f"[RDNA-SERVER] WARNING: Failed to load phrase rules ({err_tag}); keeping previous rules",
+                    file=sys.stderr, flush=True,
+                )
+
+    def get_phrase_rules(self) -> Dict[str, Any]:
+        self._reload_phrase_rules_if_changed(force=False)
+        with self._phrase_rules_lock:
+            return self._copy_phrase_rules(self._phrase_rules)
+
+    def set_phrase_rules(self, raw: Optional[Dict[str, Any]], save: bool = False) -> Dict[str, Any]:
+        norm = normalize_phrase_rules(raw)
+        with self._phrase_rules_lock:
+            if save:
+                if self._phrase_rules_path is None:
+                    raise ValueError("Cannot save phrase rules: server was started without --phrase-rules")
+                p = self._phrase_rules_path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = p.with_name(f".{p.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+                payload = json.dumps(norm, ensure_ascii=False, indent=2) + "\n"
+                try:
+                    tmp_path.write_text(payload, encoding="utf-8")
+                    os.replace(tmp_path, p)
+                except Exception:
+                    try:
+                        if tmp_path.exists():
+                            tmp_path.unlink()
+                    except Exception:
+                        pass
+                    raise
+                st = p.stat()
+                self._phrase_rules_sig = (st.st_mtime_ns, st.st_size)
+                self._phrase_rules_fail_sig = None
+            elif self._phrase_rules_path is not None:
+                try:
+                    st = self._phrase_rules_path.stat()
+                    self._phrase_rules_sig = (st.st_mtime_ns, st.st_size)
+                    self._phrase_rules_fail_sig = None
+                except OSError:
+                    pass
+            self._phrase_rules = norm
+            self._phrase_rules_last_error = None
+            return self._copy_phrase_rules(self._phrase_rules)
+
+    def _build_fr_spec_profiles(self) -> None:
+        """Precompute 2048-tile (65,536-token) script-aware FR-Spec profiles once at startup (<80 ms)."""
+        n_tiles = self.daemon.n_vocab // 32
+        sp_tiles = sorted({tid // 32 for tid in self.special_set if 0 <= (tid // 32) < n_tiles})
+        cjk_scores: List[Tuple[int, int]] = []
+        ja_scores: List[Tuple[int, int]] = []
+        ko_scores: List[Tuple[int, int]] = []
+        for t in range(n_tiles):
+            base = t * 32
+            cjk_c = ja_c = ko_c = 0
+            for j in range(32):
+                tid = base + j
+                if tid in self.special_set or tid >= len(self.id_to_bytes):
+                    continue
+                b = self.id_to_bytes[tid]
+                if not b or b[0] < 0x80:
+                    continue
+                try:
+                    s = b.decode("utf-8")
+                except Exception:
+                    continue
+                for ch in s:
+                    o = ord(ch)
+                    if 0x4E00 <= o <= 0x9FFF:
+                        cjk_c += 1
+                        break
+                    if 0x3040 <= o <= 0x30FF:
+                        ja_c += 1
+                        break
+                    if 0xAC00 <= o <= 0xD7AF:
+                        ko_c += 1
+                        break
+            if cjk_c >= 4:
+                cjk_scores.append((t, cjk_c))
+            if ja_c >= 2 or cjk_c >= 4:
+                ja_scores.append((-(ja_c * 4 + cjk_c), t))
+            if ko_c >= 2:
+                ko_scores.append((-(ko_c * 4 + cjk_c), t))
+
+        def _pack_profile(base_en_tiles: int, extra_tiles: List[int]) -> List[int]:
+            out: List[int] = []
+            seen: Set[int] = set()
+            for t in sp_tiles:
+                if t not in seen and len(out) < DRAFT_SUB_TILES:
+                    seen.add(t); out.append(t)
+            for t in range(min(base_en_tiles, n_tiles)):
+                if t not in seen and len(out) < DRAFT_SUB_TILES:
+                    seen.add(t); out.append(t)
+            for t in extra_tiles:
+                if 0 <= t < n_tiles and t not in seen and len(out) < DRAFT_SUB_TILES:
+                    seen.add(t); out.append(t)
+            for t in range(n_tiles):
+                if len(out) >= DRAFT_SUB_TILES:
+                    break
+                if t not in seen:
+                    seen.add(t); out.append(t)
+            return out
+
+        ja_scores.sort()
+        ko_scores.sort()
+        self._fr_profiles["en"] = _pack_profile(DRAFT_SUB_TILES, [])
+        self._fr_profiles["zh"] = _pack_profile(768, [t for t, _ in cjk_scores])
+        self._fr_profiles["ja"] = _pack_profile(512, [t for _, t in ja_scores])
+        self._fr_profiles["ko"] = _pack_profile(512, [t for _, t in ko_scores])
+
+    def _sync_draft_tiles_for_request(
+        self, prompt_text: str, prompt_ids: List[int], grammar_spec: Optional[str] = None
+    ) -> None:
+        if not self._fr_profiles:
+            return
+        has_ja = has_ko = has_cjk = False
+        for ch in prompt_text:
+            o = ord(ch)
+            if o < 0x3000:
+                continue
+            if 0x3040 <= o <= 0x30FF:
+                has_ja = True
+                break
+            if 0xAC00 <= o <= 0xD7AF:
+                has_ko = True
+                break
+            if 0x4E00 <= o <= 0x9FFF:
+                has_cjk = True
+        prof_key = "ja" if has_ja else ("ko" if has_ko else ("zh" if has_cjk else "en"))
+        base_tiles = self._fr_profiles[prof_key]
+        base_set = set(base_tiles)
+        n_tiles_full = self.daemon.n_vocab // 32
+        prompt_extra: List[int] = []
+        extra_seen: Set[int] = set()
+
+        def _add_tid(tid: int) -> bool:
+            t = tid >> 5
+            if 0 <= t < n_tiles_full and t not in base_set and t not in extra_seen:
+                extra_seen.add(t)
+                prompt_extra.append(t)
+                return len(prompt_extra) >= 256
+            return False
+
+        # Priority 1: Grammar/schema quoted literals (enum values, JSON keys, XML tool/param names)
+        # Prevents empty-mask full-vocab fallbacks on mixed-language structured/tool requests!
+        if grammar_spec:
+            lit_seen: Set[str] = set()
+            for raw_lit in re.findall(r'"((?:[^"\\]|\\["\\nrt]){1,48})"', grammar_spec):
+                lit = raw_lit.replace(r"\n", "\n").replace(r"\t", "\t").replace(r'\"', '"')
+                if not lit or lit in lit_seen:
+                    continue
+                lit_seen.add(lit)
+                if len(lit_seen) > 96:
+                    break
+                variants = (lit, "\n" + lit, " " + lit, '"' + lit) if len(lit) <= 24 else (lit,)
+                stop_extra = False
+                for v in variants:
+                    for tid in self.tok.encode(v):
+                        if _add_tid(tid):
+                            stop_extra = True
+                            break
+                    if stop_extra:
+                        break
+                if stop_extra:
+                    break
+
+        # Priority 2: Prompt-seen tiles (domain terms, identifiers, user entities)
+        if len(prompt_extra) < 256:
+            for tid in prompt_ids:
+                if _add_tid(tid):
+                    break
+
+        if prompt_extra:
+            tiles = base_tiles[: DRAFT_SUB_TILES - len(prompt_extra)] + prompt_extra
+        else:
+            tiles = base_tiles
+        sig = tuple(tiles)
+        if sig != self._active_draft_tiles_sig:
+            self.daemon.cmd_set_draft_tiles(tiles)
+            self._active_draft_tiles_sig = sig
+
+    def compile_grammar(self, kind: str, spec: str) -> llguidance.LLMatcher:
+        key = (kind, spec)
+        with self._grammar_cache_lock:
+            ir = self._grammar_cache.get(key)
+            if ir is not None:
+                self._grammar_cache.move_to_end(key)
+        if ir is None:
+            try:
+                if kind == "json_schema":
+                    spec_eff = spec
+                    try:
+                        schema_obj = json.loads(spec)
+                        if isinstance(schema_obj, dict):
+                            xg = dict(schema_obj.get("x-guidance")) if isinstance(schema_obj.get("x-guidance"), dict) else {}
+                            xg.setdefault("whitespace_pattern", _JSON_WS_GUARD_REGEX)
+                            schema_obj["x-guidance"] = xg
+                            spec_eff = json.dumps(schema_obj, ensure_ascii=False)
+                    except Exception:
+                        spec_eff = spec
+                    ir = llguidance.LLMatcher.grammar_from_json_schema(spec_eff)
+                elif kind == "gbnf":
+                    ir = llguidance.grammar_from("gbnf", spec)
+                elif kind == "lark":
+                    ir = llguidance.LLMatcher.grammar_from_lark(spec)
+                elif kind == "regex":
+                    ir = llguidance.LLMatcher.grammar_from_regex(spec)
+                else:
+                    raise ValueError(f"Unsupported grammar kind: {kind}")
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError(f"Invalid {kind} grammar: {type(exc).__name__}") from exc
+            with self._grammar_cache_lock:
+                self._grammar_cache[key] = ir
+                self._grammar_cache.move_to_end(key)
+                while len(self._grammar_cache) > 128:
+                    self._grammar_cache.popitem(last=False)
+        m = llguidance.LLMatcher(self.ltok, ir)
+        if m.is_error():
+            raise ValueError(f"Invalid {kind} grammar: {m.get_error()}")
+        return m
+
+    @staticmethod
+    def format_chat_messages(
+        messages: List[Dict[str, Any]],
+        enable_thinking: bool = False,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice_mode: str = "auto",
+    ) -> Tuple[str, int]:
+        """Format OpenAI messages + tools into official Qwen3.5/3.8 ChatML.
+        Returns (full_prompt, system_prefix_char_end)."""
+        parts: List[str] = []
+        sys_end_char = 0
+        use_tools = bool(tools) and (tool_choice_mode != "none")
+        has_first_sys = bool(messages) and (messages[0].get("role") == "system")
+
+        if use_tools:
+            sys_parts = [
+                "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>"
+            ]
+            for tool in (tools or []):
+                sys_parts.append("\n" + json.dumps(tool, ensure_ascii=False))
+            sys_parts.append("\n</tools>")
+            sys_parts.append(_QWEN_TOOL_INSTRUCTIONS)
+            if has_first_sys:
+                first_sys_txt = _render_msg_content(messages[0].get("content")).strip()
+                if first_sys_txt:
+                    sys_parts.append("\n\n" + first_sys_txt)
+            sys_parts.append("<|im_end|>\n")
+            sys_block = "".join(sys_parts)
+            parts.append(sys_block)
+            sys_end_char = len(sys_block)
+        elif has_first_sys:
+            first_sys_txt = _render_msg_content(messages[0].get("content")).strip()
+            sys_block = f"<|im_start|>system\n{first_sys_txt}<|im_end|>\n"
+            parts.append(sys_block)
+            sys_end_char = len(sys_block)
+
+        n_msg = len(messages)
+        for idx, msg in enumerate(messages):
+            role = msg.get("role", "user")
+            if idx == 0 and role == "system":
+                continue
+            content = _render_msg_content(msg.get("content")).strip()
+
+            if role == "system":
+                parts.append(f"<|im_start|>system\n{content}<|im_end|>\n")
+            elif role == "user":
+                parts.append(f"<|im_start|>user\n{content}<|im_end|>\n")
+            elif role == "assistant":
+                rc = ""
+                if isinstance(msg.get("reasoning_content"), str):
+                    rc = msg["reasoning_content"].strip()
+                elif "</think>" in content:
+                    rc = content.split("</think>", 1)[0].rstrip("\n").split("<think>")[-1].strip()
+                    content = content.split("</think>", 1)[1].lstrip("\n")
+
+                if rc:
+                    asst = f"<|im_start|>assistant\n<think>\n{rc}\n</think>\n\n{content}"
+                elif not enable_thinking:
+                    # Keep <think>\n\n</think>\n\n uniform across history & generation prompt for 100% prefix-cache hit!
+                    asst = f"<|im_start|>assistant\n<think>\n\n</think>\n\n{content}"
+                else:
+                    asst = f"<|im_start|>assistant\n{content}"
+
+                tcs = msg.get("tool_calls")
+                if isinstance(tcs, list) and tcs:
+                    tc_blocks: List[str] = []
+                    for tc_i, tc in enumerate(tcs):
+                        if not isinstance(tc, dict):
+                            continue
+                        fn_obj = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                        fn_name = str(fn_obj.get("name", ""))
+                        if not fn_name:
+                            continue
+                        raw_args = fn_obj.get("arguments", {})
+                        if isinstance(raw_args, str):
+                            try:
+                                parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                            except Exception:
+                                parsed_args = {}
+                        elif isinstance(raw_args, dict):
+                            parsed_args = raw_args
+                        else:
+                            parsed_args = {}
+
+                        lines = [f"<tool_call>\n<function={fn_name}>\n"]
+                        if isinstance(parsed_args, dict):
+                            for k, v in parsed_args.items():
+                                lines.append(f"<parameter={k}>\n{_format_xml_param_value(v)}\n</parameter>\n")
+                        lines.append("</function>\n</tool_call>")
+                        prefix_sep = ("\n\n" if content else "") if tc_i == 0 else "\n"
+                        tc_blocks.append(prefix_sep + "".join(lines))
+                    asst += "".join(tc_blocks)
+                asst += "<|im_end|>\n"
+                parts.append(asst)
+            elif role == "tool":
+                prev_is_tool = (idx > 0 and messages[idx - 1].get("role") == "tool")
+                next_is_tool = (idx + 1 < n_msg and messages[idx + 1].get("role") == "tool")
+                blk = ""
+                if not prev_is_tool:
+                    blk += "<|im_start|>user"
+                blk += f"\n<tool_response>\n{content}\n</tool_response>"
+                if not next_is_tool:
+                    blk += "<|im_end|>\n"
+                parts.append(blk)
+            else:
+                parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+
+        if enable_thinking:
+            parts.append("<|im_start|>assistant\n<think>\n")
+        else:
+            parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        return "".join(parts), sys_end_char
+
+    def _prepare_prefix_and_prefill(
+        self, prompt_ids: List[int], sys_prefix_len: int = 0
+    ) -> Tuple[int, float]:
+        """Reuse longest valid Host-RAM checkpoint (8-slot LRU with full FA+MTP KV!), prefill ONLY delta tokens!"""
+        d = self.daemon
+        best_slot = -1
+        best_pos = 0
+        if d.has_full_kv_ckpt:
+            # Self-contained Host-RAM checkpoints (GDN + FA KV + MTP KV): match across ALL 8 slots
+            # regardless of currently live active_tokens (multi-locale zh/en/ja switching hits ~100%!)
+            for slot, ck_toks in d.checkpoints.items():
+                pos = len(ck_toks)
+                if 0 < pos < len(prompt_ids) and pos > best_pos:
+                    if tuple(prompt_ids[:pos]) == ck_toks:
+                        best_slot = slot
+                        best_pos = pos
+        else:
+            # Legacy v2.11 fallback: checkpoints share live GPU FA KV -> require pos <= LCP(active_tokens)
+            lcp = 0
+            max_cmp = min(len(prompt_ids), len(d.active_tokens))
+            while lcp < max_cmp and prompt_ids[lcp] == d.active_tokens[lcp]:
+                lcp += 1
+            for slot, ck_toks in d.checkpoints.items():
+                pos = len(ck_toks)
+                if 0 < pos <= lcp and pos < len(prompt_ids) and pos > best_pos:
+                    if tuple(prompt_ids[:pos]) == ck_toks:
+                        best_slot = slot
+                        best_pos = pos
+
+        total_pp_ms = 0.0
+        cached_toks = 0
+        restored = False
+        if best_slot >= 0:
+            restored = d.cmd_ckpt_restore(best_slot, best_pos)
+            if not restored:
+                d.cmd_ckpt_drop(best_slot)
+        if restored:
+            cached_toks = best_pos
+            if not d.has_full_kv_ckpt:
+                for s_id in [k for k, v in d.checkpoints.items() if len(v) > best_pos]:
+                    del d.checkpoints[s_id]
+            # If this request has a longer uncached system prompt (>=64 toks), save it into a system slot too!
+            if d.has_full_kv_ckpt and 64 <= sys_prefix_len < len(prompt_ids) and sys_prefix_len > best_pos:
+                sys_tup = tuple(prompt_ids[:sys_prefix_len])
+                if sys_tup not in d.checkpoints.values():
+                    total_pp_ms += d.cmd_prefill(
+                        best_pos, prompt_ids[best_pos:sys_prefix_len],
+                        compute_last_logits=False, warm_mtp=d.has_mtp, has_prev_h=True,
+                    )
+                    sys_slot = d._pick_lru_slot(d._sys_slots)
+                    d.cmd_ckpt_save(sys_slot, prompt_ids[:sys_prefix_len])
+                    total_pp_ms += d.cmd_prefill(
+                        sys_prefix_len, prompt_ids[sys_prefix_len:],
+                        compute_last_logits=True, warm_mtp=d.has_mtp, has_prev_h=True,
+                    )
+                else:
+                    total_pp_ms += d.cmd_prefill(
+                        best_pos, prompt_ids[best_pos:],
+                        compute_last_logits=True, warm_mtp=d.has_mtp, has_prev_h=True,
+                    )
+            else:
+                delta = prompt_ids[best_pos:]
+                total_pp_ms += d.cmd_prefill(best_pos, delta, compute_last_logits=True, warm_mtp=d.has_mtp, has_prev_h=True)
+            d.active_tokens = list(prompt_ids)
+        else:
+            d.cmd_reset(clear_ckpts=not d.has_full_kv_ckpt)
+            # Automatically pin system prompt checkpoint (LRU slots 0..3 when full KV ckpt, else slot 0)
+            if 64 <= sys_prefix_len < len(prompt_ids):
+                total_pp_ms += d.cmd_prefill(0, prompt_ids[:sys_prefix_len], compute_last_logits=False, warm_mtp=d.has_mtp, has_prev_h=False)
+                sys_slot = d._pick_lru_slot(d._sys_slots) if d.has_full_kv_ckpt else 0
+                d.cmd_ckpt_save(sys_slot, prompt_ids[:sys_prefix_len])
+                total_pp_ms += d.cmd_prefill(sys_prefix_len, prompt_ids[sys_prefix_len:], compute_last_logits=True, warm_mtp=d.has_mtp, has_prev_h=True)
+            else:
+                total_pp_ms += d.cmd_prefill(0, prompt_ids, compute_last_logits=True, warm_mtp=d.has_mtp, has_prev_h=False)
+            d.active_tokens = list(prompt_ids)
+
+        return cached_toks, total_pp_ms
+
+    def _save_turn_checkpoint(self, tokens: List[int]) -> None:
+        d = self.daemon
+        if len(tokens) < 16:
+            return
+        tok_tup = tuple(tokens)
+        for existing_slot, existing_toks in d.checkpoints.items():
+            if existing_toks == tok_tup:
+                if existing_slot in d._slot_lru:
+                    d._slot_lru.move_to_end(existing_slot)
+                return
+        if d.has_full_kv_ckpt:
+            slot = d._pick_lru_slot(d._turn_slots)
+        else:
+            slot = d._next_turn_slot
+            d._next_turn_slot = 1 + (slot % 5)  # legacy slots 1..5
+        d.cmd_ckpt_save(slot, tokens)
+
+    def generate_stream(
+        self,
+        prompt_text: str,
+        sys_end_char: int = 0,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        min_p: float = 0.0,
+        top_k: int = 0,
+        rep_penalty: float = 1.0,
+        freq_penalty: float = 0.0,
+        pres_penalty: float = 0.0,
+        seed: Optional[int] = None,
+        stop_strings: Optional[List[str]] = None,
+        grammar_kind: Optional[str] = None,
+        grammar_spec: Optional[str] = None,
+        use_mtp: bool = True,
+        visible_special_ids: Optional[Set[int]] = None,
+        defer_stop_until_think_end: bool = False,
+        cancel_ev: Optional[threading.Event] = None,
+        phrase_rules: Optional[Dict[str, Any]] = None,
+        tools_active: bool = False,
+        enable_thinking: bool = False,
+        prompt_ids: Optional[List[int]] = None,
+        sys_prefix_len: Optional[int] = None,
+        precompiled_matcher: Optional[llguidance.LLMatcher] = None,
+        tool_param_modes: Optional[Dict[Tuple[Optional[str], str], str]] = None,
+        allow_plain_outside_tool_call: bool = False,
+        root_json_mode: bool = False,
+    ) -> Iterator[Dict[str, Any]]:
+        """Yields incremental dicts: {'type':'delta','text':...} and final {'type':'done', ...}."""
+        if cancel_ev is not None and cancel_ev.is_set():
+            return
+        if prompt_ids is None:
+            prompt_ids = self.tok.encode(prompt_text)
+        else:
+            prompt_ids = list(prompt_ids)
+        if not prompt_ids:
+            prompt_ids = [1]
+        if sys_prefix_len is None:
+            sys_prefix_len = len(self.tok.encode(prompt_text[:sys_end_char])) if sys_end_char > 0 else 0
+
+        if len(prompt_ids) + 16 > self.daemon.max_ctx_toks:
+            raise ValueError(
+                f"Prompt length ({len(prompt_ids)} tokens) exceeds server max_ctx ({self.daemon.max_ctx_toks} - 16 headroom)"
+            )
+        if len(prompt_ids) + max_tokens + 16 > self.daemon.max_ctx_toks:
+            max_tokens = max(1, self.daemon.max_ctx_toks - len(prompt_ids) - 16)
+
+        matcher: Optional[llguidance.LLMatcher] = precompiled_matcher
+        if matcher is None and grammar_kind and grammar_spec:
+            matcher = self.compile_grammar(grammar_kind, grammar_spec)
+
+        use_seed = int(seed) if seed is not None else int(time.time_ns() & 0x7FFFFFFF)
+        sp = _pack_sampler(temperature, top_p, min_p, top_k, rep_penalty, freq_penalty, pres_penalty, use_seed)
+        need_hist = (rep_penalty != 1.0 or freq_penalty != 0.0 or pres_penalty != 0.0)
+        stops = [s for s in (stop_strings or []) if s]
+        max_stop_len = max((len(s) for s in stops), default=0)
+        close_think_tag = "</think>"
+        in_thinking_phase = bool(defer_stop_until_think_end and stops)
+        post_think_leading_nl = False
+
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        vis_specials = visible_special_ids or set()
+        pending_text = ""
+        emitted_count = 0
+        ff_skipped = 0
+        mtp_steps = 0
+        mtp_accepts = 0
+        mtp_d2_accepts = 0
+        mtp_k_used = 1
+        ngram_k3_steps = 0
+        ngram_accepts = 0
+        ngram_d2_accepts = 0
+        phrase_replacements = 0
+        finish_reason = "length"
+        recent: collections.deque = collections.deque(maxlen=256)
+        if need_hist:
+            recent.extend(prompt_ids[-256:])
+
+        redir: Optional[_PhraseRedirector] = None
+        if phrase_rules and phrase_rules.get("enabled") and phrase_rules.get("replace"):
+            redir = _PhraseRedirector(
+                replace_map=phrase_rules["replace"],
+                fields=phrase_rules.get("fields") or [],
+                tools_active=tools_active,
+                apply_to_plain_text=bool(phrase_rules.get("apply_to_plain_text", True)),
+                enable_thinking=enable_thinking,
+                max_replacements=int(phrase_rules.get("max_replacements", 16)),
+                param_modes=tool_param_modes,
+                allow_plain_outside_tool_call=allow_plain_outside_tool_call,
+                root_json_mode=root_json_mode,
+            )
+
+        def decode_token_text(tid: int) -> str:
+            if tid in self.special_set:
+                if tid in vis_specials and 0 <= tid < len(self.tok.id2tok):
+                    return self.tok.id2tok[tid]
+                return ""
+            b = self.id_to_bytes[tid] if 0 <= tid < len(self.id_to_bytes) else b""
+            return decoder.decode(b, final=False)
+
+        def push_text(piece: str) -> Tuple[Optional[str], bool]:
+            nonlocal pending_text, in_thinking_phase, post_think_leading_nl
+            pending_text += piece
+            if stops:
+                emitted_prefix = ""
+                if in_thinking_phase:
+                    tpos = pending_text.find(close_think_tag)
+                    if tpos < 0:
+                        hold = 0
+                        max_k = min(len(pending_text), len(close_think_tag) - 1)
+                        for k in range(max_k, 0, -1):
+                            if pending_text.endswith(close_think_tag[:k]):
+                                hold = k
+                                break
+                        emit_len = len(pending_text) - hold
+                        if emit_len > 0:
+                            out = pending_text[:emit_len]
+                            pending_text = pending_text[emit_len:]
+                            return out, False
+                        return None, False
+                    end_idx = tpos + len(close_think_tag)
+                    emitted_prefix = pending_text[:end_idx]
+                    pending_text = pending_text[end_idx:]
+                    in_thinking_phase = False
+                    post_think_leading_nl = True
+
+                if post_think_leading_nl:
+                    nl_k = 0
+                    while nl_k < len(pending_text) and pending_text[nl_k] in "\r\n":
+                        nl_k += 1
+                    if nl_k > 0:
+                        emitted_prefix += pending_text[:nl_k]
+                        pending_text = pending_text[nl_k:]
+                    if not pending_text:
+                        return (emitted_prefix if emitted_prefix else None), False
+                    post_think_leading_nl = False
+
+                earliest = -1
+                for st_s in stops:
+                    pos = pending_text.find(st_s)
+                    if pos >= 0 and (earliest < 0 or pos < earliest):
+                        earliest = pos
+                if earliest >= 0:
+                    out = emitted_prefix + pending_text[:earliest]
+                    pending_text = ""
+                    return (out if out else None), True
+                if len(pending_text) > max_stop_len:
+                    cut = len(pending_text) - max_stop_len
+                    out = emitted_prefix + pending_text[:cut]
+                    pending_text = pending_text[cut:]
+                    return out, False
+                return (emitted_prefix if emitted_prefix else None), False
+            out = pending_text
+            pending_text = ""
+            return (out if out else None), False
+
+        with self.daemon.lock:
+            def is_cancelled() -> bool:
+                return cancel_ev is not None and cancel_ev.is_set()
+
+            if is_cancelled():
+                return
+
+            d = self.daemon
+            if d.has_mtp and use_mtp and self._fr_profiles:
+                self._sync_draft_tiles_for_request(prompt_text, prompt_ids, grammar_spec)
+            cached_toks, pp_ms = self._prepare_prefix_and_prefill(prompt_ids, sys_prefix_len)
+            trunk_pos = len(prompt_ids)
+            committed_tokens = list(prompt_ids)
+            active_mtp = d.has_mtp and use_mtp and (redir is None)
+            cancelled = is_cancelled()
+
+            t_gen0 = time.perf_counter()
+            daemon_failed = False
+            try:
+                def flush_held_redirect() -> Tuple[List[str], bool]:
+                    nonlocal finish_reason
+                    if redir is None or not redir.holding:
+                        return [], False
+                    if redir.has_gpu_snap:
+                        d.cmd_scratch_ckpt_drop(PHRASE_ROLLBACK_SLOT)
+                    txt = redir.hold_text
+                    redir.clear_hold()
+                    out_s, st_hit = push_text(txt)
+                    ds_out = [out_s] if out_s else []
+                    if st_hit:
+                        finish_reason = "stop"
+                    return ds_out, st_hit
+
+                def commit_phrase_redirect(
+                    held_tokens: List[int],
+                    rep_text: str,
+                    save_pos: int,
+                    need_gpu_restore: bool,
+                    dec_state_before: Any,
+                    saved_emit: int,
+                    saved_recent: Optional[List[int]],
+                    saved_xml_state: Any = None,
+                    force_commit_all: bool = False,
+                    matched_src: str = "",
+                    matched_tgt: str = "",
+                    after_src_empty: bool = False,
+                    n_replacements: int = 1,
+                    trailing_special_tok: Optional[int] = None,
+                ) -> Optional[Tuple[Optional[int], List[str], bool]]:
+                    """Atomically swap held_tokens -> encode(rep_text) in matcher + GPU KV/GDN + stream."""
+                    nonlocal trunk_pos, committed_tokens, emitted_count, phrase_replacements, finish_reason
+                    rep_ids = self._gtok(rep_text) if rep_text else []
+                    if trailing_special_tok is not None:
+                        rep_ids.append(trailing_special_tok)
+                    if not rep_ids:
+                        return None
+                    if save_pos + len(rep_ids) + 4 >= d.max_ctx_toks:
+                        return None
+                    # INVARIANT: Never rewind trunk_pos past GPU state without a valid scratch snapshot!
+                    if trunk_pos != save_pos and not need_gpu_restore:
+                        return None
+                    if matcher is not None:
+                        try:
+                            matcher.rollback(len(held_tokens))
+                        except Exception:
+                            return None
+                        ok_m = True
+                        consumed = 0
+                        for rid in rep_ids:
+                            # CRITICAL llguidance invariant: pre-check bitmask BEFORE consume_token()
+                            # so a disallowed token NEVER permanently poisons matcher into is_stopped()!
+                            if matcher.is_stopped() or not _mask_allows(matcher.compute_bitmask(), rid):
+                                ok_m = False
+                                break
+                            if not matcher.consume_token(rid):
+                                ok_m = False
+                                break
+                            consumed += 1
+                        if not ok_m:
+                            if consumed > 0:
+                                matcher.rollback(consumed)
+                            for ot in held_tokens:
+                                if not matcher.is_stopped():
+                                    matcher.consume_token(ot)
+                            return None
+
+                    if need_gpu_restore:
+                        if not d.cmd_scratch_ckpt_restore(PHRASE_ROLLBACK_SLOT, save_pos):
+                            if matcher is not None:
+                                matcher.rollback(len(rep_ids))
+                                for ot in held_tokens:
+                                    if not matcher.is_stopped():
+                                        matcher.consume_token(ot)
+                            return None
+                        d.cmd_scratch_ckpt_drop(PHRASE_ROLLBACK_SLOT)
+
+                    trunk_pos = save_pos
+                    del committed_tokens[save_pos:]
+                    emitted_count = saved_emit
+                    if need_hist and saved_recent is not None:
+                        recent.clear()
+                        recent.extend(saved_recent)
+                    decoder.setstate(dec_state_before)
+                    if redir is not None:
+                        redir.set_xml_state(saved_xml_state)
+
+                    # Advance decoder cleanly over replacement tokens
+                    emitted_str_parts: List[str] = []
+                    for rid in rep_ids:
+                        emitted_str_parts.append(decode_token_text(rid))
+                        emitted_count += 1
+                        if need_hist:
+                            recent.append(rid)
+                    emitted_rep = "".join(emitted_str_parts)
+                    if redir is not None:
+                        redir.observe_text(emitted_rep)
+                        redir.total_replacements += max(1, n_replacements)
+                        if after_src_empty and trailing_special_tok is None and (matched_src or matched_tgt):
+                            redir.suppress_next_toks = set(self._get_anti_echo_token_ids(matched_src, matched_tgt))
+                            redir.suppress_ws_budget = 1
+                        else:
+                            redir.suppress_next_toks.clear()
+                            redir.suppress_ws_budget = 0
+                    phrase_replacements += max(1, n_replacements)
+
+                    # Feed all replacement tokens except the last into GPU KV+GDN; return last as cur_tok!
+                    if len(rep_ids) > 1:
+                        d.cmd_prefill(
+                            trunk_pos, rep_ids[:-1], compute_last_logits=False,
+                            warm_mtp=False, has_prev_h=(trunk_pos > 0),
+                        )
+                        trunk_pos += len(rep_ids) - 1
+                        committed_tokens.extend(rep_ids[:-1])
+
+                    out_s, st_hit = push_text(emitted_rep)
+                    ds_out = [out_s] if out_s else []
+                    done_now = force_commit_all or st_hit or (matcher is not None and matcher.is_stopped()) or (emitted_count >= max_tokens)
+                    if done_now:
+                        d.cmd_prefill(
+                            trunk_pos, [rep_ids[-1]], compute_last_logits=False,
+                            warm_mtp=False, has_prev_h=(trunk_pos > 0),
+                        )
+                        trunk_pos += 1
+                        committed_tokens.append(rep_ids[-1])
+                        if not force_commit_all:
+                            finish_reason = "stop" if (st_hit or (matcher is not None and matcher.is_stopped())) else "length"
+                        return None, ds_out, True
+                    return rep_ids[-1], ds_out, False
+
+                def finalize_held_on_stop() -> List[str]:
+                    """Resolve any held prefix at EOS/end-of-stream (applying shorter match if present)."""
+                    if redir is None or not redir.holding:
+                        return []
+                    if not decoder.getstate()[0] and redir.hold_elig_end > redir.hold_elig_start:
+                        elig_sub = redir.hold_text[redir.hold_elig_start : redir.hold_elig_end]
+                        rem_budget = max(0, redir.max_replacements - redir.total_replacements)
+                        new_elig, n_rep, _, _, _ = redir.replace_all_in_span(elig_sub, redir.hold_in_json, rem_budget)
+                        if n_rep > 0:
+                            rep_text = redir.hold_text[: redir.hold_elig_start] + new_elig + redir.hold_text[redir.hold_elig_end :]
+                            res_sw = commit_phrase_redirect(
+                                held_tokens=list(redir.hold_tokens),
+                                rep_text=rep_text,
+                                save_pos=redir.save_pos,
+                                need_gpu_restore=redir.has_gpu_snap,
+                                dec_state_before=redir.saved_dec_state,
+                                saved_emit=redir.saved_emit,
+                                saved_recent=redir.saved_recent,
+                                saved_xml_state=redir.saved_xml_state,
+                                force_commit_all=True,
+                                n_replacements=n_rep,
+                            )
+                            if res_sw is not None:
+                                redir.clear_hold()
+                                return res_sw[1]
+                    ds_h, _ = flush_held_redirect()
+                    return ds_h
+
+                def handle_sampled_token(tok: int, dec_before: Any, piece: str) -> Tuple[Optional[int], List[str], bool]:
+                    """Process a freshly sampled token (already consumed by matcher, not yet fed to GPU)."""
+                    nonlocal emitted_count, finish_reason
+                    if redir is None:
+                        emitted_count += 1
+                        if need_hist:
+                            recent.append(tok)
+                        out_s, st_hit = push_text(piece)
+                        ds_out = [out_s] if out_s else []
+                        if st_hit or (matcher is not None and matcher.is_stopped()):
+                            finish_reason = "stop"
+                            return tok, ds_out, True
+                        if emitted_count >= max_tokens:
+                            finish_reason = "length"
+                            return tok, ds_out, True
+                        return tok, ds_out, False
+
+                    pending_bytes = decoder.getstate()[0]
+                    dec_after_pending = bool(pending_bytes)
+                    matcher_stopped = bool(matcher is not None and matcher.is_stopped())
+
+                    if not redir.holding:
+                        xml_before = redir.get_xml_state()
+                        spans = redir.advance_text(piece)
+                        dec_before_clean = not bool(dec_before[0])
+                        can_start_hold = (
+                            dec_before_clean
+                            and (tok not in self.special_set)
+                            and (emitted_count + 1 < max_tokens)
+                            and d.has_full_kv_ckpt
+                            and not matcher_stopped
+                        )
+                        if dec_before_clean and (tok not in self.special_set) and spans:
+                            es, ee, in_js = spans[-1]
+                            elig_sub = piece[es:ee]
+                            trailing_open = (ee == len(piece)) and redir.is_eligible()
+                            if dec_after_pending and trailing_open and can_start_hold:
+                                # Only hold across trailing partial UTF-8 if existing text could match/hold
+                                # OR pending bytes are a valid UTF-8 lead prefix of a replacement rule!
+                                need_utf8_hold = (pending_bytes in redir.lead_utf8_prefixes) or (
+                                    redir.inspect_text(elig_sub, allow_longer_hold=True)[0] in ("MATCH", "HOLD")
+                                )
+                                if need_utf8_hold:
+                                    redir.start_hold(
+                                        tok=tok,
+                                        piece=piece,
+                                        elig_start=es,
+                                        elig_end=ee,
+                                        in_json=in_js,
+                                        save_pos=trunk_pos,
+                                        dec_state=dec_before,
+                                        saved_emit=emitted_count,
+                                        saved_recent=(list(recent) if need_hist else None),
+                                        saved_xml_state=xml_before,
+                                    )
+                                    emitted_count += 1
+                                    if need_hist:
+                                        recent.append(tok)
+                                    return tok, [], False
+                            if not dec_after_pending:
+                                earlier_has_match = any(
+                                    redir.inspect_text(piece[s0:e0], allow_longer_hold=False)[0] == "MATCH"
+                                    for s0, e0, _ in spans[:-1]
+                                )
+                                kind_m, _, _, _ = redir.inspect_text(
+                                    elig_sub, allow_longer_hold=(can_start_hold and trailing_open and not earlier_has_match)
+                                )
+                                if earlier_has_match or kind_m == "MATCH":
+                                    rem_budget = max(0, redir.max_replacements - redir.total_replacements)
+                                    rebuilt: List[str] = []
+                                    cursor = 0
+                                    total_n_rep = 0
+                                    last_src_m = ""
+                                    last_tgt_m = ""
+                                    last_after_elig = ""
+                                    for s0, e0, js0 in spans:
+                                        rebuilt.append(piece[cursor:s0])
+                                        if rem_budget > 0:
+                                            new_sub, n_rep_i, src_i, tgt_i, after_i = redir.replace_all_in_span(
+                                                piece[s0:e0], js0, rem_budget
+                                            )
+                                            rebuilt.append(new_sub)
+                                            if n_rep_i > 0:
+                                                total_n_rep += n_rep_i
+                                                rem_budget -= n_rep_i
+                                                last_src_m = src_i
+                                                last_tgt_m = tgt_i
+                                                last_after_elig = after_i
+                                        else:
+                                            rebuilt.append(piece[s0:e0])
+                                        cursor = e0
+                                    rebuilt.append(piece[cursor:])
+                                    if total_n_rep > 0:
+                                        rep_text = "".join(rebuilt)
+                                        res_sw = commit_phrase_redirect(
+                                            held_tokens=[tok],
+                                            rep_text=rep_text,
+                                            save_pos=trunk_pos,
+                                            need_gpu_restore=False,
+                                            dec_state_before=dec_before,
+                                            saved_emit=emitted_count,
+                                            saved_recent=(list(recent) if need_hist else None),
+                                            saved_xml_state=xml_before,
+                                            matched_src=last_src_m,
+                                            matched_tgt=last_tgt_m,
+                                            after_src_empty=(not last_after_elig.strip()) and trailing_open and (kind_m == "MATCH"),
+                                            n_replacements=total_n_rep,
+                                        )
+                                        if res_sw is not None:
+                                            return res_sw
+                                elif kind_m == "HOLD" and can_start_hold and trailing_open:
+                                    redir.start_hold(
+                                        tok=tok,
+                                        piece=piece,
+                                        elig_start=es,
+                                        elig_end=ee,
+                                        in_json=in_js,
+                                        save_pos=trunk_pos,
+                                        dec_state=dec_before,
+                                        saved_emit=emitted_count,
+                                        saved_recent=(list(recent) if need_hist else None),
+                                        saved_xml_state=xml_before,
+                                    )
+                                    emitted_count += 1
+                                    if need_hist:
+                                        recent.append(tok)
+                                    return tok, [], False
+                        elif (
+                            dec_before_clean
+                            and dec_after_pending
+                            and can_start_hold
+                            and redir.is_eligible()
+                            and (pending_bytes in redir.lead_utf8_prefixes)
+                        ):
+                            # Split multi-token UTF-8 character matching a rule's lead byte prefix (e.g. 嗚 = [97371, 248]):
+                            # start hold BEFORE the first partial-UTF-8 token so rollback lands on a clean UTF-8 boundary,
+                            # while skipping unrelated split-UTF-8 CJK chars (0 wasted KV snapshots!).
+                            redir.start_hold(
+                                tok=tok,
+                                piece=piece,
+                                elig_start=len(piece),
+                                elig_end=len(piece),
+                                in_json=redir.in_json_string(),
+                                save_pos=trunk_pos,
+                                dec_state=dec_before,
+                                saved_emit=emitted_count,
+                                saved_recent=(list(recent) if need_hist else None),
+                                saved_xml_state=xml_before,
+                            )
+                            emitted_count += 1
+                            if need_hist:
+                                recent.append(tok)
+                            return tok, [], False
+
+                        emitted_count += 1
+                        if need_hist:
+                            recent.append(tok)
+                        out_s, st_hit = push_text(piece)
+                        ds_out = [out_s] if out_s else []
+                        if st_hit or matcher_stopped:
+                            finish_reason = "stop"
+                            return tok, ds_out, True
+                        if emitted_count >= max_tokens:
+                            finish_reason = "length"
+                            return tok, ds_out, True
+                        return tok, ds_out, False
+
+                    # Currently holding prefix tokens
+                    # Special-token boundary safety: never pass special tokens (<tool_call>, </tool_call>, </think>) through ordinary BPE _gtok!
+                    if tok in self.special_set:
+                        redir.observe_text(piece)
+                        emitted_count += 1
+                        if need_hist:
+                            recent.append(tok)
+                        elig_sub = redir.hold_text[redir.hold_elig_start : redir.hold_elig_end]
+                        if not dec_after_pending and elig_sub:
+                            rem_budget = max(0, redir.max_replacements - redir.total_replacements)
+                            new_elig, n_rep, src_m, tgt_m, _ = redir.replace_all_in_span(
+                                elig_sub, redir.hold_in_json, rem_budget
+                            )
+                            if n_rep > 0:
+                                rep_text = redir.hold_text[: redir.hold_elig_start] + new_elig + redir.hold_text[redir.hold_elig_end :]
+                                res_sw = commit_phrase_redirect(
+                                    held_tokens=list(redir.hold_tokens) + [tok],
+                                    rep_text=rep_text,
+                                    save_pos=redir.save_pos,
+                                    need_gpu_restore=redir.has_gpu_snap,
+                                    dec_state_before=redir.saved_dec_state,
+                                    saved_emit=redir.saved_emit,
+                                    saved_recent=redir.saved_recent,
+                                    saved_xml_state=redir.saved_xml_state,
+                                    matched_src=src_m,
+                                    matched_tgt=tgt_m,
+                                    after_src_empty=False,
+                                    n_replacements=n_rep,
+                                    trailing_special_tok=tok,
+                                )
+                                if res_sw is not None:
+                                    redir.clear_hold()
+                                    return res_sw
+                        redir.hold_text += piece
+                        ds_fl, st_fl = flush_held_redirect()
+                        done_fl = st_fl or (matcher is not None and matcher.is_stopped()) or (emitted_count >= max_tokens)
+                        if done_fl and not st_fl:
+                            finish_reason = "stop" if (matcher is not None and matcher.is_stopped()) else "length"
+                        return tok, ds_fl, done_fl
+
+                    prev_len = len(redir.hold_text)
+                    redir.hold_tokens.append(tok)
+                    redir.hold_text += piece
+                    spans = redir.advance_text(piece)
+                    if redir.last_cross_trim > 0 and redir.hold_elig_end == prev_len:
+                        redir.hold_elig_end = max(redir.hold_elig_start, prev_len - redir.last_cross_trim)
+                    elif spans and spans[0][0] == 0 and redir.hold_elig_end == prev_len:
+                        redir.hold_elig_end = prev_len + spans[0][1]
+                    emitted_count += 1
+                    if need_hist:
+                        recent.append(tok)
+
+                    still_in_field = redir.is_eligible() and (redir.hold_elig_end == len(redir.hold_text))
+                    if (
+                        dec_after_pending
+                        and still_in_field
+                        and len(redir.hold_tokens) < redir.max_hold_tokens + 4
+                        and emitted_count < max_tokens
+                        and not matcher_stopped
+                    ):
+                        return tok, [], False
+
+                    can_hold_more = (
+                        still_in_field
+                        and len(redir.hold_tokens) < redir.max_hold_tokens
+                        and emitted_count < max_tokens
+                        and not matcher_stopped
+                    )
+                    elig_sub = redir.hold_text[redir.hold_elig_start : redir.hold_elig_end]
+                    if not dec_after_pending and elig_sub:
+                        kind_m, _, _, _ = redir.inspect_text(elig_sub, allow_longer_hold=can_hold_more)
+                        if kind_m == "MATCH":
+                            rem_budget = max(0, redir.max_replacements - redir.total_replacements)
+                            new_elig, n_rep, src_m, tgt_m, after_elig = redir.replace_all_in_span(
+                                elig_sub, redir.hold_in_json, rem_budget
+                            )
+                            if n_rep > 0:
+                                rep_text = redir.hold_text[: redir.hold_elig_start] + new_elig + redir.hold_text[redir.hold_elig_end :]
+                                res_sw = commit_phrase_redirect(
+                                    held_tokens=list(redir.hold_tokens),
+                                    rep_text=rep_text,
+                                    save_pos=redir.save_pos,
+                                    need_gpu_restore=redir.has_gpu_snap,
+                                    dec_state_before=redir.saved_dec_state,
+                                    saved_emit=redir.saved_emit,
+                                    saved_recent=redir.saved_recent,
+                                    saved_xml_state=redir.saved_xml_state,
+                                    matched_src=src_m,
+                                    matched_tgt=tgt_m,
+                                    after_src_empty=(not after_elig.strip()) and still_in_field,
+                                    n_replacements=n_rep,
+                                )
+                                if res_sw is not None:
+                                    redir.clear_hold()
+                                    return res_sw
+                            # Fallback if grammar rejected replacement (matcher stays unpoisoned!)
+                            ds_fl, st_fl = flush_held_redirect()
+                            done_fb = st_fl or (matcher is not None and matcher.is_stopped()) or (emitted_count >= max_tokens)
+                            if done_fb and not st_fl:
+                                finish_reason = "stop" if (matcher is not None and matcher.is_stopped()) else "length"
+                            return tok, ds_fl, done_fb
+                        if kind_m == "HOLD" and can_hold_more:
+                            return tok, [], False
+
+                    ds_fl, st_fl = flush_held_redirect()
+                    done_fl = st_fl or (matcher is not None and matcher.is_stopped()) or (emitted_count >= max_tokens)
+                    if done_fl and not st_fl:
+                        finish_reason = "stop" if (matcher is not None and matcher.is_stopped()) else "length"
+                    return tok, ds_fl, done_fl
+
+                ff_rng_counter = 0
+
+                # Helper: fast-forward forced grammar tokens (compute_ff_tokens optimization!)
+                def apply_ff_tokens(cur_pending_tok: Optional[int]) -> Tuple[Optional[int], List[str], bool]:
+                    nonlocal trunk_pos, emitted_count, ff_skipped, finish_reason, ff_rng_counter
+                    if matcher is None or matcher.is_stopped():
+                        return cur_pending_tok, [], False
+                    ff = matcher.compute_ff_tokens()
+                    if not ff:
+                        return cur_pending_tok, [], False
+                    # Flush any pending phrase holdback before committing forced tokens
+                    deltas: List[str] = []
+                    if redir is not None and redir.holding:
+                        ds_h, st_h = flush_held_redirect()
+                        deltas.extend(ds_h)
+                        if st_h:
+                            return cur_pending_tok, deltas, True
+                    # Clamp ff to remaining max_tokens budget
+                    budget = max_tokens - emitted_count
+                    if budget <= 0:
+                        return cur_pending_tok, deltas, True
+                    if len(ff) > budget:
+                        ff = ff[:budget]
+
+                    accepted_ff: List[int] = []
+                    hit_stop = False
+                    for ft in ff:
+                        if not matcher.consume_token(ft):
+                            break
+                        accepted_ff.append(ft)
+                        if ft in self.default_stop_ids:
+                            finish_reason = "stop"
+                            hit_stop = True
+                            break
+                        emitted_count += 1
+                        ff_skipped += 1
+                        if need_hist:
+                            recent.append(ft)
+                        ft_s = decode_token_text(ft)
+                        if redir is not None:
+                            redir.observe_text(ft_s)
+                        out_s, st_hit = push_text(ft_s)
+                        if out_s:
+                            deltas.append(out_s)
+                        if st_hit or matcher.is_stopped():
+                            finish_reason = "stop"
+                            hit_stop = True
+                            break
+
+                    if not accepted_ff:
+                        return cur_pending_tok, deltas, hit_stop
+                    if redir is not None and redir.suppress_next_toks:
+                        redir.suppress_next_toks.clear()
+                        redir.suppress_ws_budget = 0
+
+                    batch = ([cur_pending_tok] if cur_pending_tok is not None else []) + accepted_ff
+                    if hit_stop or emitted_count >= max_tokens:
+                        commit_b = batch[:-1] if (accepted_ff[-1] in self.default_stop_ids) else batch
+                        if commit_b:
+                            d.cmd_prefill(trunk_pos, commit_b, compute_last_logits=False, warm_mtp=active_mtp, has_prev_h=True)
+                            trunk_pos += len(commit_b)
+                            committed_tokens.extend(commit_b)
+                        return None, deltas, True
+
+                    # Feed [cur_pending_tok] + accepted_ff in ONE batched prefill -> sample next token!
+                    d.cmd_prefill(trunk_pos, batch, compute_last_logits=True, warm_mtp=active_mtp, has_prev_h=True)
+                    trunk_pos += len(batch)
+                    committed_tokens.extend(batch)
+                    h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                    bm = matcher.compute_bitmask()
+                    if temperature > 0.0:
+                        ff_rng_counter += 1
+                        ff_seed = (use_seed ^ ((ff_rng_counter * 0x9E3779B1) & 0x7FFFFFFF)) & 0x7FFFFFFF
+                        sp_ff = _pack_sampler(temperature, top_p, min_p, top_k, rep_penalty, freq_penalty, pres_penalty, ff_seed)
+                    else:
+                        sp_ff = sp
+                    nxt = d.cmd_sample_last(sp_ff, bm, h_ids, h_cnts, nh)
+                    if not matcher.consume_token(nxt):
+                        finish_reason = "stop"
+                        return None, deltas, True
+                    if nxt in self.default_stop_ids:
+                        finish_reason = "stop"
+                        return None, deltas, True
+                    dec_b = decoder.getstate()
+                    nxt_piece = decode_token_text(nxt)
+                    nxt_tok, ds_n, done_n = handle_sampled_token(nxt, dec_b, nxt_piece)
+                    deltas.extend(ds_n)
+                    return nxt_tok, deltas, done_n
+
+                # Step 0: Optional initial forced tokens (before even sampling token 0!)
+                stopped = cancelled
+                cur_tok: Optional[int] = None
+                if not stopped and matcher is not None:
+                    cur_tok, ds, stopped = apply_ff_tokens(None)
+                    for s_out in ds:
+                        yield {"type": "delta", "text": s_out}
+
+                if not stopped and cur_tok is None:
+                    h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                    bm0 = matcher.compute_bitmask() if matcher is not None else None
+                    first_tok = d.cmd_sample_last(sp, bm0, h_ids, h_cnts, nh)
+                    if matcher is not None and not matcher.consume_token(first_tok):
+                        finish_reason = "stop"
+                        stopped = True
+                    elif first_tok in self.default_stop_ids:
+                        finish_reason = "stop"
+                        stopped = True
+                    else:
+                        dec_b = decoder.getstate()
+                        f_piece = decode_token_text(first_tok)
+                        cur_tok, ds0, stopped = handle_sampled_token(first_tok, dec_b, f_piece)
+                        for s_out in ds0:
+                            yield {"type": "delta", "text": s_out}
+                        if not stopped and cur_tok is not None and matcher is not None and not ((active_mtp and d.mtp_k >= 3) or (d.has_trunk_k3 and use_mtp and redir is None)) and not (redir is not None and redir.holding):
+                            cur_tok, ds, stopped = apply_ff_tokens(cur_tok)
+                            for s_out in ds:
+                                yield {"type": "delta", "text": s_out}
+
+                # Main Decode Loop
+                if not stopped and cur_tok is not None and active_mtp and d.mtp_k >= 3:
+                    # ---- Lossless MTP3 (K=3, Greedy OR Leviathan Stochastic, Unconstrained OR Grammar/Tool!) ----
+                    mtp_k_used = 3
+                    if matcher is None:
+                        # ULTRA-FAST PATH: 1 RPC round-trip per up to 3 tokens, 100% graphed!
+                        h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                        d1, d2 = d.cmd_mtp3_init_draft(cur_tok, trunk_pos - 1, sp, h_ids, h_cnts, nh)
+
+                        while not stopped and emitted_count < max_tokens:
+                            if is_cancelled():
+                                cancelled = True
+                                break
+                            h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                            n_acc, t0, t1, t2, next_d1, next_d2 = d.cmd_mtp3_verify_step(
+                                cur_tok, d1, d2, trunk_pos, True, sp, h_ids, h_cnts, nh
+                            )
+                            mtp_steps += 1
+                            if n_acc >= 1:
+                                mtp_accepts += 1
+                            if n_acc == 2:
+                                mtp_d2_accepts += 1
+
+                            if n_acc == 0:
+                                committed_tokens.append(cur_tok)
+                                trunk_pos += 1
+                                emitted_bundle: Tuple[int, ...] = (t0,)
+                            elif n_acc == 1:
+                                committed_tokens.extend((cur_tok, d1))
+                                trunk_pos += 2
+                                emitted_bundle = (t0, t1) if t1 >= 0 else (t0,)
+                            else:
+                                committed_tokens.extend((cur_tok, d1, d2))
+                                trunk_pos += 3
+                                emitted_bundle = (t0, t1, t2)
+
+                            for tok in emitted_bundle:
+                                if tok in self.default_stop_ids:
+                                    finish_reason = "stop"
+                                    stopped = True
+                                    break
+                                emitted_count += 1
+                                if need_hist:
+                                    recent.append(tok)
+                                out_s, st_hit = push_text(decode_token_text(tok))
+                                if out_s:
+                                    yield {"type": "delta", "text": out_s}
+                                if st_hit:
+                                    finish_reason = "stop"
+                                    stopped = True
+                                    break
+                                if emitted_count >= max_tokens:
+                                    finish_reason = "length"
+                                    stopped = True
+                                    break
+                            if stopped:
+                                break
+                            cur_tok = emitted_bundle[-1]
+                            d1, d2 = next_d1, next_d2
+                    else:
+                        # GRAMMAR-AWARE LOSSLESS MTP3 + DIRECT FF INJECTION!
+                        def propose_d2_after_d1(cand_d1: int, n_acc_ctx: int, trunk_pos_ctx: int) -> Tuple[int, bool]:
+                            if cand_d1 in self.default_stop_ids:
+                                return cand_d1, False
+                            if not _mask_allows(matcher.compute_bitmask(), cand_d1):
+                                return cand_d1, False
+                            if not matcher.consume_token(cand_d1):
+                                return cand_d1, False
+                            try:
+                                if matcher.is_stopped():
+                                    return cand_d1, False
+                                ff2 = matcher.compute_ff_tokens()
+                                if ff2 and (ff2[0] not in self.default_stop_ids):
+                                    return ff2[0], True
+                                mask_d2 = matcher.compute_bitmask()
+                            finally:
+                                matcher.rollback(1)
+                            h2_ids, h2_cnts, nh2 = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                            _, cand_d2 = d.cmd_mtp3_commit_draft(
+                                n_acc_ctx, 0, 0, 0, trunk_pos_ctx, cand_d1, 2, sp, mask_d2, h2_ids, h2_cnts, nh2
+                            )
+                            return cand_d2, False
+
+                        def propose_initial_mtp3(pending_tok: int) -> Tuple[Optional[int], int, int, bool, bool, List[str]]:
+                            nonlocal stopped
+                            out_deltas: List[str] = []
+                            cur_p: Optional[int] = pending_tok
+                            while cur_p is not None and not stopped and emitted_count < max_tokens:
+                                ff = matcher.compute_ff_tokens()
+                                rem = max_tokens - emitted_count
+                                need_prefill_ff = (
+                                    len(ff) >= 4
+                                    or (len(ff) >= 1 and (rem <= len(ff) or any(ft in self.default_stop_ids for ft in ff)))
+                                )
+                                if not need_prefill_ff and len(ff) == 1:
+                                    if matcher.consume_token(ff[0]):
+                                        stopped_f0 = matcher.is_stopped()
+                                        mask_f0_d2 = None if stopped_f0 else matcher.compute_bitmask()
+                                        matcher.rollback(1)
+                                    else:
+                                        stopped_f0 = True
+                                        mask_f0_d2 = None
+                                    if stopped_f0:
+                                        need_prefill_ff = True
+                                    else:
+                                        h_ids0, h_cnts0, nh0 = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                                        _, init_d2 = d.cmd_mtp3_init_draft(
+                                            cur_p, trunk_pos - 1, sp, h_ids0, h_cnts0, nh0,
+                                            forced_d1=ff[0], mode=3, mask=mask_f0_d2,
+                                        )
+                                        return cur_p, ff[0], init_d2, True, False, out_deltas
+                                if need_prefill_ff:
+                                    cur_p, ds_ff, stopped = apply_ff_tokens(cur_p)
+                                    out_deltas.extend(ds_ff)
+                                    if stopped or cur_p is None or emitted_count >= max_tokens:
+                                        return None, -1, -1, False, False, out_deltas
+                                    continue
+                                if len(ff) in (2, 3):
+                                    d.cmd_mtp3_init_draft(cur_p, trunk_pos - 1, sp, b"", b"", 0, forced_d1=0, mode=4, mask=None)
+                                    return cur_p, ff[0], ff[1], True, True, out_deltas
+                                h_ids0, h_cnts0, nh0 = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                                mask_d1 = matcher.compute_bitmask()
+                                init_d1, _ = d.cmd_mtp3_init_draft(
+                                    cur_p, trunk_pos - 1, sp, h_ids0, h_cnts0, nh0,
+                                    forced_d1=0, mode=1, mask=mask_d1,
+                                )
+                                init_d2, init_d2_forced = propose_d2_after_d1(init_d1, 0, trunk_pos - 1)
+                                return cur_p, init_d1, init_d2, False, init_d2_forced, out_deltas
+                            return None, -1, -1, False, False, out_deltas
+
+                        cur_tok, d1, d2, d1_forced, d2_forced, ds_init = propose_initial_mtp3(cur_tok)
+                        for s_out in ds_init:
+                            yield {"type": "delta", "text": s_out}
+
+                        while not stopped and cur_tok is not None and emitted_count < max_tokens:
+                            if is_cancelled():
+                                cancelled = True
+                                break
+                            # Speculative 3-slot grammar lookahead (zero GPU sync, < 5 us CPU!)
+                            bm0 = matcher.compute_bitmask()
+                            bm1 = None
+                            bm2 = None
+                            if (d1 not in self.default_stop_ids) and _mask_allows(bm0, d1) and matcher.consume_token(d1):
+                                if not matcher.is_stopped():
+                                    bm1 = matcher.compute_bitmask()
+                                    if (d2 not in self.default_stop_ids) and _mask_allows(bm1, d2) and matcher.consume_token(d2):
+                                        if not matcher.is_stopped():
+                                            bm2 = matcher.compute_bitmask()
+                                        matcher.rollback(1)
+                                matcher.rollback(1)
+
+                            h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                            n_acc, t0, t1, t2, _, _ = d.cmd_mtp3_verify_step(
+                                cur_tok, d1, d2, trunk_pos, False, sp, h_ids, h_cnts, nh,
+                                mask0=bm0, mask1=bm1, mask2=bm2,
+                                d1_forced=d1_forced, d2_forced=d2_forced,
+                            )
+                            mtp_steps += 1
+                            if n_acc >= 1:
+                                mtp_accepts += 1
+                            if n_acc == 2:
+                                mtp_d2_accepts += 1
+
+                            cand_toks = (t0,) if n_acc == 0 else ((t0, t1) if n_acc == 1 else (t0, t1, t2))
+                            last_valid_idx = -1
+                            hit_stop = False
+                            for idx, tok in enumerate(cand_toks):
+                                if tok < 0 or not matcher.consume_token(tok):
+                                    finish_reason = "stop"
+                                    hit_stop = True
+                                    break
+                                last_valid_idx = idx
+                                if idx == 0 and n_acc >= 1 and d1_forced:
+                                    ff_skipped += 1
+                                elif idx == 1 and n_acc == 2 and d2_forced:
+                                    ff_skipped += 1
+                                if tok in self.default_stop_ids:
+                                    finish_reason = "stop"
+                                    hit_stop = True
+                                    break
+                                emitted_count += 1
+                                if need_hist:
+                                    recent.append(tok)
+                                out_s, st_hit = push_text(decode_token_text(tok))
+                                if out_s:
+                                    yield {"type": "delta", "text": out_s}
+                                if st_hit or matcher.is_stopped():
+                                    finish_reason = "stop"
+                                    hit_stop = True
+                                    break
+                                if emitted_count >= max_tokens:
+                                    finish_reason = "length"
+                                    hit_stop = True
+                                    break
+
+                            n_acc_commit = max(0, last_valid_idx)
+                            new_committed = (
+                                (cur_tok,) if n_acc_commit == 0
+                                else ((cur_tok, d1) if n_acc_commit == 1 else (cur_tok, d1, d2))
+                            )
+
+                            if hit_stop or emitted_count >= max_tokens:
+                                d.cmd_mtp3_commit_draft(
+                                    n_acc_commit, t0, t1, t2, trunk_pos, 0, 0, sp, None, b"", b"", 0
+                                )
+                                committed_tokens.extend(new_committed)
+                                trunk_pos += (n_acc_commit + 1)
+                                stopped = True
+                                break
+
+                            last_tok = cand_toks[n_acc_commit]
+                            ff = matcher.compute_ff_tokens()
+                            rem = max_tokens - emitted_count
+                            need_prefill_ff = (
+                                len(ff) >= 4
+                                or (len(ff) >= 1 and (rem <= len(ff) or any(ft in self.default_stop_ids for ft in ff)))
+                            )
+                            mask_f0_d2 = None
+                            if not need_prefill_ff and len(ff) == 1:
+                                if matcher.consume_token(ff[0]):
+                                    if matcher.is_stopped():
+                                        need_prefill_ff = True
+                                    else:
+                                        mask_f0_d2 = matcher.compute_bitmask()
+                                    matcher.rollback(1)
+                                else:
+                                    need_prefill_ff = True
+
+                            if need_prefill_ff:
+                                d.cmd_mtp3_commit_draft(
+                                    n_acc_commit, t0, t1, t2, trunk_pos, 0, 0, sp, None, b"", b"", 0
+                                )
+                                committed_tokens.extend(new_committed)
+                                trunk_pos += (n_acc_commit + 1)
+                                cur_tok, ds_ff, stopped = apply_ff_tokens(last_tok)
+                                for s_out in ds_ff:
+                                    yield {"type": "delta", "text": s_out}
+                                if stopped or cur_tok is None or emitted_count >= max_tokens:
+                                    break
+                                cur_tok, d1, d2, d1_forced, d2_forced, ds_re = propose_initial_mtp3(cur_tok)
+                                for s_out in ds_re:
+                                    yield {"type": "delta", "text": s_out}
+                            elif len(ff) in (2, 3):
+                                # Direct 2-token FF Injection: warm MTP KV only (~0.12 ms), zero MTP draft LM head!
+                                d.cmd_mtp3_commit_draft(
+                                    n_acc_commit, t0, t1, t2, trunk_pos, 0, 4, sp, None, b"", b"", 0
+                                )
+                                committed_tokens.extend(new_committed)
+                                trunk_pos += (n_acc_commit + 1)
+                                cur_tok = last_tok
+                                d1, d2 = ff[0], ff[1]
+                                d1_forced, d2_forced = True, True
+                            elif len(ff) == 1:
+                                # Direct 1-token FF Injection: skip Step-1 LM head, graphed Step-2 drafts d2!
+                                h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                                _, next_d2 = d.cmd_mtp3_commit_draft(
+                                    n_acc_commit, t0, t1, t2, trunk_pos, ff[0], 3, sp, mask_f0_d2, h_ids, h_cnts, nh
+                                )
+                                committed_tokens.extend(new_committed)
+                                trunk_pos += (n_acc_commit + 1)
+                                cur_tok = last_tok
+                                d1, d2 = ff[0], next_d2
+                                d1_forced, d2_forced = True, False
+                            else:
+                                # Normal Grammar MTP3: graphed Step-1 drafts d1, then 0-ms ff2 OR graphed Step-2!
+                                h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                                mask_d1 = matcher.compute_bitmask()
+                                next_d1, _ = d.cmd_mtp3_commit_draft(
+                                    n_acc_commit, t0, t1, t2, trunk_pos, 0, 1, sp, mask_d1, h_ids, h_cnts, nh
+                                )
+                                next_d2, next_d2_forced = propose_d2_after_d1(next_d1, n_acc_commit, trunk_pos)
+                                committed_tokens.extend(new_committed)
+                                trunk_pos += (n_acc_commit + 1)
+                                cur_tok = last_tok
+                                d1, d2 = next_d1, next_d2
+                                d1_forced, d2_forced = False, next_d2_forced
+                elif not stopped and cur_tok is not None and active_mtp:
+                    # ---- Lossless MTP2 (Greedy OR Leviathan Stochastic, with OR without Grammar!) ----
+                    mtp_k_used = 2
+                    h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                    bm_init = matcher.compute_bitmask() if matcher is not None else None
+                    draft_tok = d.cmd_mtp_init_draft(cur_tok, trunk_pos - 1, sp, bm_init, h_ids, h_cnts, nh)
+
+                    while not stopped and emitted_count < max_tokens:
+                        if is_cancelled():
+                            cancelled = True
+                            break
+                        h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                        if matcher is None:
+                            # ULTRA-FAST PATH: 1 RPC round-trip per 2 tokens, 100% graphed!
+                            acc, tv, tb, next_draft = d.cmd_mtp_verify_step(
+                                cur_tok, draft_tok, trunk_pos, True, sp, None, None, h_ids, h_cnts, nh
+                            )
+                            mtp_steps += 1
+                            if acc:
+                                mtp_accepts += 1
+                                committed_tokens.append(cur_tok)
+                                committed_tokens.append(draft_tok)
+                                trunk_pos += 2
+                                # Process tv (= draft_tok)
+                                if tv in self.default_stop_ids:
+                                    finish_reason = "stop"
+                                    stopped = True
+                                    break
+                                emitted_count += 1
+                                if need_hist:
+                                    recent.append(tv)
+                                out_s, st_hit = push_text(decode_token_text(tv))
+                                if out_s:
+                                    yield {"type": "delta", "text": out_s}
+                                if st_hit:
+                                    finish_reason = "stop"
+                                    stopped = True
+                                    break
+                                if emitted_count >= max_tokens:
+                                    finish_reason = "length"
+                                    stopped = True
+                                    break
+                                # Process tb (bonus token)
+                                if tb in self.default_stop_ids:
+                                    finish_reason = "stop"
+                                    stopped = True
+                                    break
+                                emitted_count += 1
+                                if need_hist:
+                                    recent.append(tb)
+                                out_s, st_hit = push_text(decode_token_text(tb))
+                                if out_s:
+                                    yield {"type": "delta", "text": out_s}
+                                if st_hit:
+                                    finish_reason = "stop"
+                                    stopped = True
+                                    break
+                                if emitted_count >= max_tokens:
+                                    finish_reason = "length"
+                                    stopped = True
+                                    break
+                                cur_tok = tb
+                                draft_tok = next_draft
+                            else:
+                                committed_tokens.append(cur_tok)
+                                trunk_pos += 1
+                                if tv in self.default_stop_ids:
+                                    finish_reason = "stop"
+                                    stopped = True
+                                    break
+                                emitted_count += 1
+                                if need_hist:
+                                    recent.append(tv)
+                                out_s, st_hit = push_text(decode_token_text(tv))
+                                if out_s:
+                                    yield {"type": "delta", "text": out_s}
+                                if st_hit:
+                                    finish_reason = "stop"
+                                    stopped = True
+                                    break
+                                if emitted_count >= max_tokens:
+                                    finish_reason = "length"
+                                    stopped = True
+                                    break
+                                cur_tok = tv
+                                draft_tok = next_draft
+                        else:
+                            # GRAMMAR-CONSTRAINED MTP2 + compute_ff_tokens() FAST-FORWARD!
+                            bm0 = matcher.compute_bitmask()
+                            bm1 = None
+                            if (draft_tok not in self.default_stop_ids) and _mask_allows(bm0, draft_tok) and matcher.consume_token(draft_tok):
+                                if not matcher.is_stopped():
+                                    bm1 = matcher.compute_bitmask()
+                                matcher.rollback(1)
+                            acc, tv, tb, _ = d.cmd_mtp_verify_step(
+                                cur_tok, draft_tok, trunk_pos, False, sp, bm0, bm1, h_ids, h_cnts, nh
+                            )
+                            mtp_steps += 1
+                            if acc:
+                                mtp_accepts += 1
+                                if tv < 0 or not matcher.consume_token(tv):
+                                    d.cmd_mtp_commit_draft(0, tv, -1, trunk_pos, False, sp, None, b"", b"", 0)
+                                    committed_tokens.append(cur_tok)
+                                    trunk_pos += 1
+                                    finish_reason = "stop"
+                                    stopped = True
+                                    break
+                                tv_stop = (tv in self.default_stop_ids)
+                                if not tv_stop:
+                                    emitted_count += 1
+                                    if need_hist:
+                                        recent.append(tv)
+                                    out_s, st_hit = push_text(decode_token_text(tv))
+                                    if out_s:
+                                        yield {"type": "delta", "text": out_s}
+                                    if st_hit or matcher.is_stopped():
+                                        finish_reason = "stop"
+                                        tv_stop = True
+                                else:
+                                    finish_reason = "stop"
+
+                                if tv_stop or emitted_count >= max_tokens:
+                                    d.cmd_mtp_commit_draft(0, tv, -1, trunk_pos, False, sp, None, b"", b"", 0)
+                                    committed_tokens.append(cur_tok)
+                                    trunk_pos += 1
+                                    stopped = True
+                                    break
+
+                                tb_valid = (tb >= 0) and matcher.consume_token(tb)
+                                if not tb_valid:
+                                    d.cmd_mtp_commit_draft(1, tv, tb, trunk_pos, False, sp, None, b"", b"", 0)
+                                    committed_tokens.extend([cur_tok, draft_tok])
+                                    trunk_pos += 2
+                                    finish_reason = "stop"
+                                    stopped = True
+                                    break
+
+                                tb_stop = (tb in self.default_stop_ids)
+                                if not tb_stop:
+                                    emitted_count += 1
+                                    if need_hist:
+                                        recent.append(tb)
+                                    out_s, st_hit = push_text(decode_token_text(tb))
+                                    if out_s:
+                                        yield {"type": "delta", "text": out_s}
+                                    if st_hit or matcher.is_stopped():
+                                        finish_reason = "stop"
+                                        tb_stop = True
+                                else:
+                                    finish_reason = "stop"
+
+                                want_ff = (not tb_stop) and (emitted_count < max_tokens) and bool(matcher.compute_ff_tokens())
+                                if tb_stop or emitted_count >= max_tokens or want_ff:
+                                    d.cmd_mtp_commit_draft(1, tv, tb, trunk_pos, False, sp, None, b"", b"", 0)
+                                    committed_tokens.extend([cur_tok, draft_tok])
+                                    trunk_pos += 2
+                                    if tb_stop or emitted_count >= max_tokens:
+                                        stopped = True
+                                        break
+                                    cur_tok, ds, stopped = apply_ff_tokens(tb)
+                                    for s_out in ds:
+                                        yield {"type": "delta", "text": s_out}
+                                    if stopped or cur_tok is None or emitted_count >= max_tokens:
+                                        break
+                                    h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                                    draft_tok = d.cmd_mtp_init_draft(cur_tok, trunk_pos - 1, sp, matcher.compute_bitmask(), h_ids, h_cnts, nh)
+                                else:
+                                    h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                                    next_draft = d.cmd_mtp_commit_draft(1, tv, tb, trunk_pos, True, sp, matcher.compute_bitmask(), h_ids, h_cnts, nh)
+                                    committed_tokens.extend([cur_tok, tv])
+                                    trunk_pos += 2
+                                    cur_tok = tb
+                                    draft_tok = next_draft
+                            else:
+                                if tv < 0 or not matcher.consume_token(tv):
+                                    d.cmd_mtp_commit_draft(0, tv, -1, trunk_pos, False, sp, None, b"", b"", 0)
+                                    committed_tokens.append(cur_tok)
+                                    trunk_pos += 1
+                                    finish_reason = "stop"
+                                    stopped = True
+                                    break
+                                tv_stop = (tv in self.default_stop_ids)
+                                if not tv_stop:
+                                    emitted_count += 1
+                                    if need_hist:
+                                        recent.append(tv)
+                                    out_s, st_hit = push_text(decode_token_text(tv))
+                                    if out_s:
+                                        yield {"type": "delta", "text": out_s}
+                                    if st_hit or matcher.is_stopped():
+                                        finish_reason = "stop"
+                                        tv_stop = True
+                                else:
+                                    finish_reason = "stop"
+
+                                want_ff = (not tv_stop) and (emitted_count < max_tokens) and bool(matcher.compute_ff_tokens())
+                                if tv_stop or emitted_count >= max_tokens or want_ff:
+                                    d.cmd_mtp_commit_draft(0, tv, -1, trunk_pos, False, sp, None, b"", b"", 0)
+                                    committed_tokens.append(cur_tok)
+                                    trunk_pos += 1
+                                    if tv_stop or emitted_count >= max_tokens:
+                                        stopped = True
+                                        break
+                                    cur_tok, ds, stopped = apply_ff_tokens(tv)
+                                    for s_out in ds:
+                                        yield {"type": "delta", "text": s_out}
+                                    if stopped or cur_tok is None or emitted_count >= max_tokens:
+                                        break
+                                    h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                                    draft_tok = d.cmd_mtp_init_draft(cur_tok, trunk_pos - 1, sp, matcher.compute_bitmask(), h_ids, h_cnts, nh)
+                                else:
+                                    h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                                    draft_tok = d.cmd_mtp_commit_draft(0, tv, -1, trunk_pos, True, sp, matcher.compute_bitmask(), h_ids, h_cnts, nh)
+                                    committed_tokens.append(cur_tok)
+                                    trunk_pos += 1
+                                    cur_tok = tv
+                elif not stopped and cur_tok is not None:
+                    # ---- No-MTP Decode Loop: Zero-VRAM Lossless K=3 N-gram + Direct-FF Spec OR Graphed K=1 ----
+                    use_ngram_k3 = bool(d.has_trunk_k3 and use_mtp and (redir is None))
+                    ngram_seq: List[int] = []
+                    ng3: Dict[Tuple[int, int, int], List[int]] = {}
+
+                    def ng_push(t: int) -> None:
+                        idx = len(ngram_seq)
+                        ngram_seq.append(t)
+                        if idx >= 3:
+                            k = (ngram_seq[idx - 3], ngram_seq[idx - 2], ngram_seq[idx - 1])
+                            lst = ng3.get(k)
+                            if lst is None:
+                                ng3[k] = [idx]
+                            else:
+                                lst.append(idx)
+                                if len(lst) > 12:
+                                    del lst[0]
+
+                    def ng_sync(target_cur: int) -> None:
+                        cur_n = len(ngram_seq)
+                        comm_n = len(committed_tokens)
+                        for i in range(cur_n, comm_n):
+                            ng_push(committed_tokens[i])
+                        if len(ngram_seq) == comm_n:
+                            ng_push(target_cur)
+
+                    def ng_propose(extra_tok: Optional[int] = None) -> Tuple[Optional[int], Optional[int]]:
+                        n_cur = len(ngram_seq)
+                        if extra_tok is None:
+                            if n_cur < 4:
+                                return None, None
+                            k = (ngram_seq[n_cur - 3], ngram_seq[n_cur - 2], ngram_seq[n_cur - 1])
+                            cands = ng3.get(k)
+                            if not cands:
+                                return None, None
+                            best_pos = -1
+                            best_mlen = 0
+                            for pos in reversed(cands):
+                                if pos >= n_cur:
+                                    continue
+                                mlen = 3
+                                while mlen < 8 and pos - mlen - 1 >= 0 and n_cur - mlen - 1 >= 0:
+                                    if ngram_seq[pos - mlen - 1] == ngram_seq[n_cur - mlen - 1]:
+                                        mlen += 1
+                                    else:
+                                        break
+                                if mlen > best_mlen:
+                                    best_mlen = mlen
+                                    best_pos = pos
+                                    if mlen >= 6:
+                                        break
+                            if best_pos < 0:
+                                return None, None
+                            c1 = ngram_seq[best_pos]
+                            c2 = ngram_seq[best_pos + 1] if (best_pos + 1 < n_cur) else None
+                            return c1, c2
+                        if n_cur < 3:
+                            return None, None
+                        k = (ngram_seq[n_cur - 2], ngram_seq[n_cur - 1], extra_tok)
+                        cands = ng3.get(k)
+                        if not cands:
+                            return None, None
+                        pos = cands[-1]
+                        return (ngram_seq[pos] if pos < n_cur else None), None
+
+                    while not stopped and cur_tok is not None and emitted_count < max_tokens:
+                        if is_cancelled():
+                            cancelled = True
+                            break
+                        rem = max_tokens - emitted_count
+
+                        # Grammar fast-forward decision (4+ forced tokens or terminal FF -> batched WMMA prefill)
+                        # Skip while redir.holding so K=1 lets _PhraseRedirector resolve any held match cleanly!
+                        ff_cur: List[int] = []
+                        if matcher is not None and not (redir is not None and redir.holding):
+                            ff_cur = matcher.compute_ff_tokens()
+                            need_pp_ff = (
+                                len(ff_cur) >= 4
+                                or (len(ff_cur) >= 1 and (
+                                    not use_ngram_k3
+                                    or rem <= len(ff_cur)
+                                    or (trunk_pos + 3 >= d.max_ctx_toks)
+                                    or any(ft in self.default_stop_ids for ft in ff_cur)
+                                ))
+                            )
+                            if need_pp_ff:
+                                cur_tok, ds, stopped = apply_ff_tokens(cur_tok)
+                                for s_out in ds:
+                                    yield {"type": "delta", "text": s_out}
+                                continue
+
+                        # Zero-VRAM Lossless K=3 N-gram + Direct-FF Bundling (falls back to K=1 with 0 overhead on miss!)
+                        spec_d1: Optional[int] = None
+                        spec_d2: Optional[int] = None
+                        spec_max_acc = 0
+                        spec_d1_forced = False
+                        spec_d2_forced = False
+                        bm0: Optional[bytes] = None
+                        bm1: Optional[bytes] = None
+                        bm2: Optional[bytes] = None
+
+                        if use_ngram_k3 and rem >= 2 and (trunk_pos + 3 < d.max_ctx_toks):
+                            ng_sync(cur_tok)
+                            if matcher is None:
+                                c1, c2 = ng_propose()
+                                if c1 is not None and 0 <= c1 < d.n_vocab and (c1 not in self.default_stop_ids):
+                                    spec_d1 = c1
+                                    if c2 is not None and rem >= 3 and 0 <= c2 < d.n_vocab and (c2 not in self.default_stop_ids):
+                                        spec_d2 = c2
+                                        spec_max_acc = 2
+                                    else:
+                                        spec_d2 = c1
+                                        spec_max_acc = 1
+                            else:
+                                bm0 = matcher.compute_bitmask()
+                                if len(ff_cur) in (2, 3) and rem >= 3:
+                                    # Direct 2-token FF bundling inside ONE K=3 verify!
+                                    f0, f1 = ff_cur[0], ff_cur[1]
+                                    if _mask_allows(bm0, f0) and matcher.consume_token(f0):
+                                        if not matcher.is_stopped():
+                                            bm1 = matcher.compute_bitmask()
+                                            if _mask_allows(bm1, f1) and matcher.consume_token(f1):
+                                                if not matcher.is_stopped():
+                                                    bm2 = matcher.compute_bitmask()
+                                                    spec_d1, spec_d2, spec_max_acc = f0, f1, 2
+                                                    spec_d1_forced, spec_d2_forced = True, True
+                                                matcher.rollback(1)
+                                        matcher.rollback(1)
+                                    if spec_max_acc == 0:
+                                        cur_tok, ds, stopped = apply_ff_tokens(cur_tok)
+                                        for s_out in ds:
+                                            yield {"type": "delta", "text": s_out}
+                                        continue
+                                elif len(ff_cur) == 1:
+                                    f0 = ff_cur[0]
+                                    if _mask_allows(bm0, f0) and matcher.consume_token(f0):
+                                        if not matcher.is_stopped():
+                                            bm1 = matcher.compute_bitmask()
+                                            spec_d1 = f0
+                                            spec_d1_forced = True
+                                            spec_d2 = f0
+                                            spec_max_acc = 1
+                                            if rem >= 3:
+                                                c2, _ = ng_propose(extra_tok=f0)
+                                                if c2 is not None and 0 <= c2 < d.n_vocab and (c2 not in self.default_stop_ids) and _mask_allows(bm1, c2):
+                                                    if matcher.consume_token(c2):
+                                                        if not matcher.is_stopped():
+                                                            bm2 = matcher.compute_bitmask()
+                                                            spec_d2 = c2
+                                                            spec_max_acc = 2
+                                                        matcher.rollback(1)
+                                        matcher.rollback(1)
+                                    if spec_max_acc == 0:
+                                        cur_tok, ds, stopped = apply_ff_tokens(cur_tok)
+                                        for s_out in ds:
+                                            yield {"type": "delta", "text": s_out}
+                                        continue
+                                else:
+                                    c1, c2 = ng_propose()
+                                    if c1 is not None and 0 <= c1 < d.n_vocab and (c1 not in self.default_stop_ids) and _mask_allows(bm0, c1):
+                                        if matcher.consume_token(c1):
+                                            if not matcher.is_stopped():
+                                                bm1 = matcher.compute_bitmask()
+                                                spec_d1 = c1
+                                                spec_d2 = c1
+                                                spec_max_acc = 1
+                                                if rem >= 3:
+                                                    ff_after = matcher.compute_ff_tokens()
+                                                    cand2 = ff_after[0] if (ff_after and ff_after[0] not in self.default_stop_ids) else c2
+                                                    cand2_forced = bool(ff_after and cand2 == ff_after[0])
+                                                    if cand2 is not None and 0 <= cand2 < d.n_vocab and (cand2 not in self.default_stop_ids) and _mask_allows(bm1, cand2):
+                                                        if matcher.consume_token(cand2):
+                                                            if not matcher.is_stopped():
+                                                                bm2 = matcher.compute_bitmask()
+                                                                spec_d2 = cand2
+                                                                spec_d2_forced = cand2_forced
+                                                                spec_max_acc = 2
+                                                            matcher.rollback(1)
+                                            matcher.rollback(1)
+
+                        if spec_max_acc > 0 and spec_d1 is not None and spec_d2 is not None:
+                            h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                            n_acc, t0, t1, t2 = d.cmd_trunk_verify_k3(
+                                cur_tok, spec_d1, spec_d2, trunk_pos, spec_max_acc, True, sp,
+                                h_ids, h_cnts, nh, mask0=bm0, mask1=bm1, mask2=bm2,
+                            )
+                            ngram_k3_steps += 1
+                            if n_acc >= 1:
+                                ngram_accepts += 1
+                            if n_acc == 2:
+                                ngram_d2_accepts += 1
+
+                            if n_acc == 0:
+                                committed_tokens.append(cur_tok)
+                                trunk_pos += 1
+                                cand_toks: Tuple[int, ...] = (t0,)
+                            elif n_acc == 1:
+                                committed_tokens.extend((cur_tok, spec_d1))
+                                trunk_pos += 2
+                                cand_toks = (t0, t1) if t1 >= 0 else (t0,)
+                            else:
+                                committed_tokens.extend((cur_tok, spec_d1, spec_d2))
+                                trunk_pos += 3
+                                cand_toks = (t0, t1, t2)
+
+                            for idx_c, tok in enumerate(cand_toks):
+                                if matcher is not None:
+                                    if tok < 0 or not matcher.consume_token(tok):
+                                        finish_reason = "stop"
+                                        stopped = True
+                                        break
+                                if idx_c == 0 and n_acc >= 1 and spec_d1_forced:
+                                    ff_skipped += 1
+                                elif idx_c == 1 and n_acc == 2 and spec_d2_forced:
+                                    ff_skipped += 1
+                                if tok in self.default_stop_ids:
+                                    finish_reason = "stop"
+                                    stopped = True
+                                    break
+                                emitted_count += 1
+                                if need_hist:
+                                    recent.append(tok)
+                                out_s, st_hit = push_text(decode_token_text(tok))
+                                if out_s:
+                                    yield {"type": "delta", "text": out_s}
+                                if st_hit or (matcher is not None and matcher.is_stopped()):
+                                    finish_reason = "stop"
+                                    stopped = True
+                                    break
+                                if emitted_count >= max_tokens:
+                                    finish_reason = "length"
+                                    stopped = True
+                                    break
+                            if stopped:
+                                break
+                            cur_tok = cand_toks[-1]
+                            continue
+
+                        # Normal Graphed K=1 fallback (0 overhead when no N-gram match!)
+                        if redir is not None and redir.holding and not redir.has_gpu_snap:
+                            redir.has_gpu_snap = d.cmd_scratch_ckpt_save(PHRASE_ROLLBACK_SLOT, trunk_pos)
+                            if not redir.has_gpu_snap:
+                                ds_fl, st_fl = flush_held_redirect()
+                                for s_out in ds_fl:
+                                    yield {"type": "delta", "text": s_out}
+                                if st_fl:
+                                    stopped = True
+                                    break
+                        h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                        bm = bm0 if bm0 is not None else (matcher.compute_bitmask() if matcher is not None else None)
+                        if redir is not None and redir.suppress_next_toks and not redir.holding:
+                            bm = _mask_ban_tokens(bm, d.n_vocab, redir.suppress_next_toks)
+                        nxt = d.cmd_step_k1(cur_tok, trunk_pos, True, sp, bm, h_ids, h_cnts, nh)
+                        committed_tokens.append(cur_tok)
+                        trunk_pos += 1
+                        if nxt in self.default_stop_ids:
+                            if redir is not None and redir.holding:
+                                for s_out in finalize_held_on_stop():
+                                    yield {"type": "delta", "text": s_out}
+                            finish_reason = "stop"
+                            stopped = True
+                            break
+                        if matcher is not None and not matcher.consume_token(nxt):
+                            if redir is not None and redir.holding:
+                                for s_out in finalize_held_on_stop():
+                                    yield {"type": "delta", "text": s_out}
+                            finish_reason = "stop"
+                            stopped = True
+                            break
+                        dec_b = decoder.getstate()
+                        nxt_piece = decode_token_text(nxt)
+                        if redir is not None and redir.suppress_next_toks:
+                            if nxt_piece and not nxt_piece.strip() and redir.suppress_ws_budget > 0:
+                                redir.suppress_ws_budget -= 1
+                            else:
+                                redir.suppress_next_toks.clear()
+                                redir.suppress_ws_budget = 0
+                        cur_tok, ds_k1, stopped = handle_sampled_token(nxt, dec_b, nxt_piece)
+                        for s_out in ds_k1:
+                            yield {"type": "delta", "text": s_out}
+                        if stopped:
+                            break
+                        if matcher is not None and not use_ngram_k3 and not (redir is not None and redir.holding):
+                            cur_tok, ds, stopped = apply_ff_tokens(cur_tok)
+                            for s_out in ds:
+                                yield {"type": "delta", "text": s_out}
+
+                # Flush any held phrase prefix + trailing stop-buffer text cleanly
+                if not cancelled:
+                    if redir is not None and redir.holding:
+                        for s_out in finalize_held_on_stop():
+                            yield {"type": "delta", "text": s_out}
+                    tail = pending_text
+                    if tail:
+                        yield {"type": "delta", "text": tail}
+            except Exception:
+                daemon_failed = True
+                raise
+            finally:
+                if redir is not None and redir.has_gpu_snap and not daemon_failed:
+                    d.cmd_scratch_ckpt_drop(PHRASE_ROLLBACK_SLOT)
+                # INVARIANT: On daemon failure, drop cached GPU assumptions so next turn resets cleanly.
+                # On normal finish or clean SSE disconnect/GeneratorExit, synchronize active_tokens to
+                # committed_tokens so valid checkpoints <= committed_tokens stay reusable without corruption.
+                if daemon_failed:
+                    d.active_tokens.clear()
+                    d.checkpoints.clear()
+                    d._slot_lru.clear()
+                else:
+                    d.active_tokens = list(committed_tokens)
+                    if not d.has_full_kv_ckpt:
+                        for s_id in [k for k, v in list(d.checkpoints.items()) if len(v) > len(committed_tokens) or tuple(committed_tokens[:len(v)]) != v]:
+                            del d.checkpoints[s_id]
+
+            gen_ms = (time.perf_counter() - t_gen0) * 1000.0
+            if not cancelled:
+                if (not d.has_mtp) or active_mtp:
+                    self._save_turn_checkpoint(committed_tokens)
+            else:
+                return
+
+        yield {
+            "type": "done",
+            "finish_reason": finish_reason,
+            "usage": {
+                "prompt_tokens": len(prompt_ids),
+                "cached_tokens": int(cached_toks),
+                "prompt_tokens_details": {
+                    "cached_tokens": int(cached_toks),
+                },
+                "completion_tokens": emitted_count,
+                "total_tokens": len(prompt_ids) + emitted_count,
+            },
+            "timings": {
+                "prompt_n": len(prompt_ids) - cached_toks,
+                "prompt_cached_n": cached_toks,
+                "prompt_ms": round(pp_ms, 2),
+                "prompt_per_second": round(((len(prompt_ids) - cached_toks) / (pp_ms / 1000.0)) if pp_ms > 0 else 0.0, 2),
+                "predicted_n": emitted_count,
+                "predicted_ms": round(gen_ms, 2),
+                "predicted_per_second": round((emitted_count / (gen_ms / 1000.0)) if gen_ms > 0 else 0.0, 2),
+                "mtp_k": mtp_k_used,
+                "mtp_steps": mtp_steps,
+                "mtp_accept_rate": round(100.0 * mtp_accepts / mtp_steps, 1) if mtp_steps > 0 else None,
+                "mtp_d2_accept_rate": round(100.0 * mtp_d2_accepts / mtp_steps, 1) if (mtp_steps > 0 and mtp_k_used == 3) else None,
+                "mtp_avg_draft_acc": round(50.0 * (mtp_accepts + mtp_d2_accepts) / mtp_steps, 1) if (mtp_steps > 0 and mtp_k_used == 3) else None,
+                "ngram_k3_steps": ngram_k3_steps,
+                "ngram_accepts": ngram_accepts,
+                "ngram_d2_accepts": ngram_d2_accepts,
+                "ff_tokens_skipped": ff_skipped,
+                "phrase_replacements": phrase_replacements,
+            },
+        }
+
+
+def _extract_grammar(body: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    for key, kind in (("grammar", "gbnf"), ("lark_grammar", "lark"), ("regex", "regex")):
+        val = body.get(key)
+        if val is not None:
+            if not isinstance(val, str):
+                raise ValueError(f"Invalid parameter '{key}': expected string or null")
+            if val:
+                return kind, val
+    rf = body.get("response_format")
+    if rf is not None:
+        if not isinstance(rf, dict):
+            raise ValueError("Invalid parameter 'response_format': expected object or null")
+        rtype = rf.get("type", "")
+        if rtype == "text":
+            return None, None
+        if rtype == "json_object":
+            return "json_schema", json.dumps({"type": "object"})
+        if rtype == "json_schema":
+            if "json_schema" in rf:
+                js = rf["json_schema"]
+                if not isinstance(js, dict):
+                    raise ValueError("Invalid parameter 'response_format.json_schema': expected object")
+                schema = js.get("schema", js)
+            else:
+                schema = rf
+            if isinstance(schema, str):
+                try:
+                    parsed = json.loads(schema)
+                except Exception as exc:
+                    raise ValueError(f"Invalid JSON in response_format.json_schema.schema: {type(exc).__name__}") from exc
+                if not isinstance(parsed, dict):
+                    raise ValueError("Invalid parameter 'response_format.json_schema.schema': expected JSON object")
+                return "json_schema", schema
+            if not isinstance(schema, dict):
+                raise ValueError("Invalid parameter 'response_format.json_schema.schema': expected JSON object")
+            return "json_schema", json.dumps(schema, ensure_ascii=False)
+        raise ValueError(f"Unsupported response_format.type: {rtype!r}")
+    return None, None
+
+
+def split_thinking_text(raw_text: str) -> Tuple[str, str]:
+    """Split Qwen3.5/3.8 thinking output (prompt ends with '<think>\\n') into (reasoning_content, content)."""
+    s = raw_text
+    if s.startswith("<think>"):
+        s = s[len("<think>") :]
+    if "</think>" in s:
+        r_part, a_part = s.split("</think>", 1)
+        return r_part.strip(), a_part.lstrip("\r\n")
+    # Truncated inside <think> before </think> was emitted
+    return s.strip(), ""
+
+
+class ThinkStreamSplitter:
+    """Real-time SSE splitter for enable_thinking=True: separates reasoning_content from content."""
+
+    CLOSE_TAG = "</think>"
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._in_think = True
+        self._strip_post_nl = False
+        self._leading_strip = True
+
+    def feed(self, piece: str) -> List[Tuple[str, str]]:
+        if not piece:
+            return []
+        self._buf += piece
+        events: List[Tuple[str, str]] = []
+        while self._buf:
+            if self._in_think:
+                if self._leading_strip:
+                    if self._buf.startswith("<think>"):
+                        self._buf = self._buf[len("<think>") :]
+                        continue
+                    self._buf = self._buf.lstrip("\r\n")
+                    if not self._buf:
+                        break
+                    self._leading_strip = False
+                pos = self._buf.find(self.CLOSE_TAG)
+                if pos >= 0:
+                    before = self._buf[:pos]
+                    if before:
+                        events.append(("reasoning", before))
+                    self._buf = self._buf[pos + len(self.CLOSE_TAG) :]
+                    self._in_think = False
+                    self._strip_post_nl = True
+                    continue
+                hold = 0
+                max_k = min(len(self._buf), len(self.CLOSE_TAG) - 1)
+                for k in range(max_k, 0, -1):
+                    if self._buf.endswith(self.CLOSE_TAG[:k]):
+                        hold = k
+                        break
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    events.append(("reasoning", self._buf[:emit_len]))
+                    self._buf = self._buf[emit_len:]
+                break
+            else:
+                if self._strip_post_nl:
+                    self._buf = self._buf.lstrip("\r\n")
+                    if not self._buf:
+                        break
+                    self._strip_post_nl = False
+                events.append(("content", self._buf))
+                self._buf = ""
+                break
+        return events
+
+    def finish(self) -> List[Tuple[str, str]]:
+        if not self._buf:
+            return []
+        rem = self._buf
+        self._buf = ""
+        if self._in_think:
+            return [("reasoning", rem)]
+        if self._strip_post_nl:
+            rem = rem.lstrip("\r\n")
+        return [("content", rem)] if rem else []
+
+
+def _parse_opt_float(
+    body: Dict[str, Any], key: str, default: float, alt_key: Optional[str] = None
+) -> float:
+    val = body.get(key)
+    if val is None and alt_key is not None:
+        val = body.get(alt_key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise HTTPException(status_code=400, detail=f"Invalid parameter '{key}': expected number, got bool")
+    try:
+        out = float(val)
+    except Exception:
+        raise HTTPException(status_code=400, detail=f"Invalid parameter '{key}': {val!r}")
+    if not math.isfinite(out):
+        raise HTTPException(status_code=400, detail=f"Invalid parameter '{key}': must be finite")
+    return out
+
+
+def _parse_opt_int(
+    body: Dict[str, Any], key: str, default: Optional[int], alt_key: Optional[str] = None
+) -> Optional[int]:
+    val = body.get(key)
+    if val is None and alt_key is not None:
+        val = body.get(alt_key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise HTTPException(status_code=400, detail=f"Invalid parameter '{key}': expected integer, got bool")
+    if isinstance(val, float) and not val.is_integer():
+        raise HTTPException(status_code=400, detail=f"Invalid parameter '{key}': expected integer, got {val!r}")
+    try:
+        return int(val)
+    except Exception:
+        raise HTTPException(status_code=400, detail=f"Invalid parameter '{key}': {val!r}")
+
+
+def _parse_opt_bool(body: Dict[str, Any], key: str, default: bool) -> bool:
+    val = body.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, bool):
+        raise HTTPException(status_code=400, detail=f"Invalid parameter '{key}': expected boolean")
+    return val
+
+
+SERVER_VERSION = "2.14.6"
+
+
+def create_app(engine: RDNAInferenceEngine) -> FastAPI:
+    app = FastAPI(title="RDNA-QuantKit OpenAI Server", version=SERVER_VERSION)
+    app.add_middleware(
+        CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+    )
+
+    @app.get("/health")
+    async def health() -> Any:
+        rc = engine.daemon.proc.poll()
+        if rc is not None:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "error",
+                    "version": SERVER_VERSION,
+                    "detail": "daemon_exited",
+                    "returncode": int(rc),
+                },
+            )
+        pr = engine.get_phrase_rules()
+        pr_info: Dict[str, Any] = {
+            "enabled": pr["enabled"],
+            "ban_count": len(pr["ban"]),
+            "replace_count": len(pr["replace"]),
+            "fields": pr["fields"],
+        }
+        if engine._phrase_rules_last_error is not None:
+            pr_info["last_error"] = engine._phrase_rules_last_error
+        return {
+            "status": "ok",
+            "version": SERVER_VERSION,
+            "model": engine.model_id,
+            "mtp": engine.daemon.has_mtp,
+            "mtp_k": engine.daemon.mtp_k if engine.daemon.has_mtp else 1,
+            "fr_spec": bool(engine.daemon.use_fr_spec and engine.daemon.has_mtp),
+            "trunk_k3": bool(engine.daemon.has_trunk_k3 and not engine.daemon.has_mtp),
+            "full_kv_ckpt": bool(engine.daemon.has_full_kv_ckpt),
+            "prefix_cache_slots": 8 if engine.daemon.has_full_kv_ckpt else 2,
+            "kv_mode": engine.daemon.kv_mode,
+            "pp_mode": engine.daemon.pp_mode,
+            "max_ctx": engine.daemon.max_ctx_toks,
+            "vocab_size": engine.daemon.n_vocab,
+            "phrase_rules": pr_info,
+        }
+
+    @app.get("/v1/phrase-rules")
+    async def get_phrase_rules_ep() -> Dict[str, Any]:
+        return engine.get_phrase_rules()
+
+    @app.put("/v1/phrase-rules")
+    async def put_phrase_rules_ep(req: Request) -> Dict[str, Any]:
+        body = await _parse_json_body(req)
+        save_raw = body.get("save", False)
+        if not isinstance(save_raw, bool):
+            raise HTTPException(status_code=400, detail="Invalid parameter 'save': expected boolean")
+        try:
+            return engine.set_phrase_rules(body, save=save_raw)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except OSError as e:
+            raise HTTPException(status_code=500, detail=f"Failed to persist phrase rules ({type(e).__name__})")
+
+    @app.get("/v1/models")
+    async def list_models() -> Dict[str, Any]:
+        return {
+            "object": "list",
+            "data": [{
+                "id": engine.model_id,
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "rdna-quant-kit",
+            }],
+        }
+
+    async def _handle_generation(body: Dict[str, Any], is_chat: bool) -> Any:
+        # Strict validation for unsupported OpenAI parameters (never silently ignore!)
+        n_val = _parse_opt_int(body, "n", 1)
+        if n_val != 1:
+            raise HTTPException(status_code=400, detail=f"Unsupported parameter: n={n_val} (only n=1 is supported)")
+        lp_req = body.get("logprobs")
+        if lp_req not in (None, False, 0) or body.get("top_logprobs") is not None:
+            raise HTTPException(status_code=400, detail="Unsupported parameter: logprobs / top_logprobs are not supported")
+        lb_req = body.get("logit_bias")
+        if lb_req is not None:
+            if not isinstance(lb_req, dict):
+                raise HTTPException(status_code=400, detail="Invalid parameter 'logit_bias': expected object or null")
+            if len(lb_req) > 0:
+                raise HTTPException(status_code=400, detail="Unsupported parameter: logit_bias is not supported")
+
+        tools: List[Dict[str, Any]] = []
+        tc_mode = "none"
+        forced_tool_name: Optional[str] = None
+        enable_thinking = False
+        tools_active = False
+
+        if is_chat:
+            messages = body.get("messages")
+            if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+                raise HTTPException(status_code=400, detail="messages must be a non-empty list of objects")
+            for idx_m, m in enumerate(messages):
+                role_v = m.get("role", "user")
+                if not isinstance(role_v, str) or not role_v.strip() or "\n" in role_v or "\r" in role_v:
+                    raise HTTPException(status_code=400, detail=f"Invalid messages[{idx_m}].role: expected single-line non-empty string")
+            ctk_raw = body.get("chat_template_kwargs")
+            if ctk_raw is not None and not isinstance(ctk_raw, dict):
+                raise HTTPException(status_code=400, detail="Invalid parameter 'chat_template_kwargs': expected object or null")
+            ctk = ctk_raw or {}
+            if "enable_thinking" in body and body["enable_thinking"] is not None:
+                enable_thinking = _parse_opt_bool(body, "enable_thinking", False)
+            else:
+                enable_thinking = _parse_opt_bool(ctk, "enable_thinking", False)
+            try:
+                tools = _normalize_tools(body.get("tools"))
+                tc_mode, forced_tool_name = _resolve_tool_choice(tools, body.get("tool_choice"))
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            tools_active = bool(tools) and (tc_mode != "none")
+            prompt_text, sys_end = engine.format_chat_messages(
+                messages,
+                enable_thinking=enable_thinking,
+                tools=tools if tools_active else None,
+                tool_choice_mode=tc_mode,
+            )
+        else:
+            prompt_raw = body.get("prompt")
+            if not isinstance(prompt_raw, str):
+                raise HTTPException(status_code=400, detail="Invalid parameter 'prompt': expected string")
+            prompt_text = prompt_raw
+            sys_end = 0
+
+        # Resolve customizable phrase ban / tag-replacement rules (per-request overrides server rules)
+        if "phrase_rules" in body:
+            try:
+                eff_phrase_rules = normalize_phrase_rules(body.get("phrase_rules"))
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+        else:
+            eff_phrase_rules = engine.get_phrase_rules()
+
+        eff_ban = eff_phrase_rules["ban"] if eff_phrase_rules["enabled"] else []
+        eff_fields = eff_phrase_rules["fields"] if eff_phrase_rules["enabled"] else []
+
+        try:
+            g_kind, g_spec = _extract_grammar(body)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        is_json_rf = (g_kind == "json_schema")
+        parallel_tc = _parse_opt_bool(body, "parallel_tool_calls", True)
+        if tools_active and tc_mode in ("required", "function") and not (g_kind and g_spec):
+            try:
+                g_kind = "lark"
+                g_spec = build_tool_call_lark(
+                    tools=tools,
+                    tool_choice_mode=tc_mode,
+                    forced_name=forced_tool_name,
+                    parallel_tool_calls=parallel_tc,
+                    enable_thinking=enable_thinking,
+                    tool_call_start_id=engine.tool_call_start_id,
+                    tool_call_end_id=engine.tool_call_end_id,
+                    think_end_id=engine.think_end_id,
+                    ban_phrases=eff_ban,
+                    ban_fields=eff_fields,
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+        elif tools_active and tc_mode == "auto" and not (g_kind and g_spec) and eff_ban:
+            try:
+                g_kind = "lark"
+                g_spec = build_tool_call_lark(
+                    tools=tools,
+                    tool_choice_mode="auto",
+                    parallel_tool_calls=parallel_tc,
+                    enable_thinking=enable_thinking,
+                    tool_call_start_id=engine.tool_call_start_id,
+                    tool_call_end_id=engine.tool_call_end_id,
+                    think_end_id=engine.think_end_id,
+                    ban_phrases=eff_ban,
+                    ban_fields=eff_fields,
+                    apply_to_plain_text=eff_phrase_rules["apply_to_plain_text"],
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+        elif g_kind == "json_schema" and g_spec and eff_ban:
+            try:
+                schema_obj = json.loads(g_spec)
+                js_ban_lark = build_json_schema_ban_lark(schema_obj, eff_ban, eff_fields)
+                if js_ban_lark is not None:
+                    g_kind = "lark"
+                    g_spec = js_ban_lark
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+        elif not tools_active and not (g_kind and g_spec) and eff_ban and eff_phrase_rules["apply_to_plain_text"]:
+            g_kind = "lark"
+            g_spec = build_plain_ban_lark(
+                eff_ban,
+                enable_thinking=enable_thinking,
+                think_end_id=engine.think_end_id,
+            )
+
+        vis_specials: Set[int] = set()
+        if tools_active:
+            if engine.tool_call_start_id is not None:
+                vis_specials.add(engine.tool_call_start_id)
+            if engine.tool_call_end_id is not None:
+                vis_specials.add(engine.tool_call_end_id)
+        if enable_thinking:
+            if engine.think_start_id is not None:
+                vis_specials.add(engine.think_start_id)
+            if engine.think_end_id is not None:
+                vis_specials.add(engine.think_end_id)
+
+        stop_raw = body.get("stop")
+        if stop_raw is None:
+            stop_list: List[str] = []
+        elif isinstance(stop_raw, str):
+            stop_list = [stop_raw]
+        elif isinstance(stop_raw, list) and all(isinstance(x, str) for x in stop_raw):
+            stop_list = list(stop_raw)
+        else:
+            raise HTTPException(status_code=400, detail="Invalid parameter 'stop': expected string, array of strings, or null")
+
+        # Tokenize prompt ONCE off the event loop and validate token budget (matches 16-token KV/MTP headroom)
+        def _prep_prompt_and_grammar() -> Tuple[List[int], int, Optional[llguidance.LLMatcher]]:
+            p_ids = engine.tok.encode(prompt_text)
+            s_len = len(engine.tok.encode(prompt_text[:sys_end])) if sys_end > 0 else 0
+            m_obj = engine.compile_grammar(g_kind, g_spec) if (g_kind and g_spec) else None
+            return p_ids, s_len, m_obj
+
+        try:
+            prompt_ids, sys_prefix_len, precompiled_matcher = await asyncio.to_thread(_prep_prompt_and_grammar)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+        prompt_tok_len = len(prompt_ids)
+        if prompt_tok_len + 16 > engine.daemon.max_ctx_toks:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Prompt length ({prompt_tok_len} tokens) exceeds server max_ctx ({engine.daemon.max_ctx_toks} - 16 headroom)",
+            )
+
+        max_toks_val = _parse_opt_int(body, "max_completion_tokens", None, alt_key="max_tokens")
+        if max_toks_val is None or max_toks_val <= 0:
+            if max_toks_val is not None and max_toks_val <= 0:
+                raise HTTPException(status_code=400, detail=f"Invalid parameter 'max_tokens': must be > 0, got {max_toks_val}")
+            max_toks_val = 512
+        use_mtp_val = _parse_opt_bool(body, "use_mtp", True)
+        stream = _parse_opt_bool(body, "stream", False)
+
+        temp_val = _parse_opt_float(body, "temperature", 0.0)
+        top_p_val = _parse_opt_float(body, "top_p", 1.0)
+        min_p_val = _parse_opt_float(body, "min_p", 0.0)
+        top_k_val = _parse_opt_int(body, "top_k", 0) or 0
+        rep_pen_val = _parse_opt_float(body, "repeat_penalty", 1.0, alt_key="repetition_penalty")
+        freq_pen_val = _parse_opt_float(body, "frequency_penalty", 0.0)
+        pres_pen_val = _parse_opt_float(body, "presence_penalty", 0.0)
+        _max_f32 = 3.4e38
+        _max_i32 = 0x7FFFFFFF
+        if temp_val < 0.0 or temp_val > _max_f32:
+            raise HTTPException(status_code=400, detail=f"Invalid parameter 'temperature': must be in [0, {_max_f32}], got {temp_val}")
+        if not (0.0 < top_p_val <= 1.0):
+            raise HTTPException(status_code=400, detail=f"Invalid parameter 'top_p': must be in (0, 1], got {top_p_val}")
+        if not (0.0 <= min_p_val <= 1.0):
+            raise HTTPException(status_code=400, detail=f"Invalid parameter 'min_p': must be in [0, 1], got {min_p_val}")
+        if top_k_val < 0 or top_k_val > _max_i32:
+            raise HTTPException(status_code=400, detail=f"Invalid parameter 'top_k': must be in [0, {_max_i32}], got {top_k_val}")
+        if rep_pen_val <= 0.0 or rep_pen_val > _max_f32:
+            raise HTTPException(status_code=400, detail=f"Invalid parameter 'repeat_penalty': must be in (0, {_max_f32}], got {rep_pen_val}")
+        if abs(freq_pen_val) > _max_f32:
+            raise HTTPException(status_code=400, detail=f"Invalid parameter 'frequency_penalty': magnitude exceeds float32 range, got {freq_pen_val}")
+        if abs(pres_pen_val) > _max_f32:
+            raise HTTPException(status_code=400, detail=f"Invalid parameter 'presence_penalty': magnitude exceeds float32 range, got {pres_pen_val}")
+
+        # Fail fast with honest HTTP 503 if rdna9070.exe has exited (for both non-streaming and SSE)
+        if engine.daemon.proc.poll() is not None:
+            return JSONResponse(
+                status_code=503,
+                content={"error": {"type": "daemon_error", "message": "Inference daemon exited"}},
+            )
+
+        tool_param_modes = _build_tool_param_modes(tools) if tools_active else None
+        allow_plain_outside_tc = bool(
+            tools_active and tc_mode == "auto" and eff_phrase_rules["apply_to_plain_text"]
+        )
+
+        gen_kwargs = dict(
+            prompt_text=prompt_text,
+            sys_end_char=sys_end,
+            max_tokens=max_toks_val,
+            temperature=temp_val,
+            top_p=top_p_val,
+            min_p=min_p_val,
+            top_k=top_k_val,
+            rep_penalty=rep_pen_val,
+            freq_penalty=freq_pen_val,
+            pres_penalty=pres_pen_val,
+            seed=_parse_opt_int(body, "seed", None),
+            stop_strings=stop_list,
+            grammar_kind=g_kind,
+            grammar_spec=g_spec,
+            use_mtp=use_mtp_val,
+            visible_special_ids=vis_specials,
+            defer_stop_until_think_end=(is_chat and enable_thinking),
+            phrase_rules=eff_phrase_rules if eff_phrase_rules["enabled"] else None,
+            tools_active=tools_active,
+            enable_thinking=enable_thinking,
+            prompt_ids=prompt_ids,
+            sys_prefix_len=sys_prefix_len,
+            precompiled_matcher=precompiled_matcher,
+            tool_param_modes=tool_param_modes,
+            allow_plain_outside_tool_call=allow_plain_outside_tc,
+            root_json_mode=(not tools_active and is_json_rf),
+        )
+
+        req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}" if is_chat else f"cmpl-{uuid.uuid4().hex[:16]}"
+        created = int(time.time())
+
+        if not stream:
+            sync_cancel_ev = threading.Event()
+
+            def run_sync() -> Dict[str, Any]:
+                chunks: List[str] = []
+                done_ev: Dict[str, Any] = {}
+                for ev in engine.generate_stream(**gen_kwargs, cancel_ev=sync_cancel_ev):
+                    if ev["type"] == "delta":
+                        chunks.append(ev["text"])
+                    else:
+                        done_ev = ev
+                full_text = "".join(chunks)
+                finish_reason = done_ev.get("finish_reason", "stop")
+                if is_chat:
+                    msg_obj: Dict[str, Any] = {"role": "assistant", "content": full_text}
+                    answer_text = full_text
+                    if enable_thinking:
+                        reasoning_text, answer_text = split_thinking_text(full_text)
+                        msg_obj["reasoning_content"] = reasoning_text
+                        msg_obj["content"] = answer_text
+                    if tools_active:
+                        clean_content, parsed_calls = parse_qwen35_tool_calls(answer_text, tools)
+                        if parsed_calls:
+                            msg_obj["content"] = clean_content if clean_content else None
+                            msg_obj["tool_calls"] = parsed_calls
+                            finish_reason = "tool_calls"
+                    return {
+                        "id": req_id, "object": "chat.completion", "created": created, "model": engine.model_id,
+                        "choices": [{
+                            "index": 0,
+                            "message": msg_obj,
+                            "finish_reason": finish_reason,
+                        }],
+                        "usage": done_ev.get("usage", {}),
+                        "timings": done_ev.get("timings", {}),
+                    }
+                return {
+                    "id": req_id, "object": "text_completion", "created": created, "model": engine.model_id,
+                    "choices": [{"index": 0, "text": full_text, "finish_reason": finish_reason}],
+                    "usage": done_ev.get("usage", {}),
+                    "timings": done_ev.get("timings", {}),
+                }
+
+            try:
+                res = await asyncio.to_thread(run_sync)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            except (RuntimeError, OSError) as e:
+                print(f"[RDNA-SERVER] ERROR: Generation failed ({type(e).__name__})", file=sys.stderr, flush=True)
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": {"type": "daemon_error", "message": "Inference daemon error"}},
+                )
+            except BaseException:
+                sync_cancel_ev.set()
+                raise
+            return JSONResponse(res)
+
+        # Real-time Async SSE Streaming (producer thread pushes each token immediately into asyncio.Queue!)
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
+        cancel_ev = threading.Event()
+
+        def _safe_put(item: Any) -> None:
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, item)
+            except RuntimeError:
+                pass
+
+        def producer() -> None:
+            try:
+                for ev in engine.generate_stream(**gen_kwargs, cancel_ev=cancel_ev):
+                    _safe_put(ev)
+                    if cancel_ev.is_set():
+                        break
+            except ValueError as exc:
+                _safe_put({"type": "error", "error": str(exc)})
+            except Exception as exc:
+                print(f"[RDNA-SERVER] ERROR: Stream producer failed ({type(exc).__name__})", file=sys.stderr, flush=True)
+                _safe_put({"type": "error", "error": f"Inference daemon error ({type(exc).__name__})"})
+            finally:
+                _safe_put(None)
+
+        threading.Thread(target=producer, daemon=True).start()
+
+        async def event_stream():
+            think_splitter = ThinkStreamSplitter() if (is_chat and enable_thinking) else None
+            router = ToolCallStreamRouter(tools) if (is_chat and tools_active) else None
+
+            def _make_chat_chunk(delta_obj: Dict[str, Any]) -> str:
+                obj = {
+                    "id": req_id, "object": "chat.completion.chunk", "created": created, "model": engine.model_id,
+                    "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                }
+                return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+            def _route_content(txt: str) -> List[str]:
+                out_frames: List[str] = []
+                if router is not None:
+                    for kind, payload in router.feed(txt):
+                        delta_obj = {"content": payload} if kind == "content" else {"tool_calls": [payload]}
+                        out_frames.append(_make_chat_chunk(delta_obj))
+                elif txt:
+                    out_frames.append(_make_chat_chunk({"content": txt}))
+                return out_frames
+
+            try:
+                if is_chat:
+                    yield _make_chat_chunk({"role": "assistant", "content": ""})
+                while True:
+                    ev = await q.get()
+                    if ev is None:
+                        break
+                    if ev["type"] == "error":
+                        yield f"data: {json.dumps({'error': {'message': ev['error']}}, ensure_ascii=False)}\n\n"
+                        break
+                    if ev["type"] == "delta":
+                        if is_chat:
+                            if think_splitter is not None:
+                                for tk, tv in think_splitter.feed(ev["text"]):
+                                    if tk == "reasoning":
+                                        yield _make_chat_chunk({"reasoning_content": tv})
+                                    else:
+                                        for frame in _route_content(tv):
+                                            yield frame
+                            else:
+                                for frame in _route_content(ev["text"]):
+                                    yield frame
+                        else:
+                            obj = {
+                                "id": req_id, "object": "text_completion", "created": created, "model": engine.model_id,
+                                "choices": [{"index": 0, "text": ev["text"], "finish_reason": None}],
+                            }
+                            yield f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+                    elif ev["type"] == "done":
+                        finish_reason = ev.get("finish_reason", "stop")
+                        if is_chat:
+                            if think_splitter is not None:
+                                for tk, tv in think_splitter.finish():
+                                    if tk == "reasoning":
+                                        yield _make_chat_chunk({"reasoning_content": tv})
+                                    else:
+                                        for frame in _route_content(tv):
+                                            yield frame
+                            if router is not None:
+                                for kind, payload in router.finish():
+                                    delta_obj = {"content": payload} if kind == "content" else {"tool_calls": [payload]}
+                                    yield _make_chat_chunk(delta_obj)
+                                if router.has_tool_calls:
+                                    finish_reason = "tool_calls"
+                            obj = {
+                                "id": req_id, "object": "chat.completion.chunk", "created": created, "model": engine.model_id,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                                "usage": ev.get("usage", {}),
+                                "timings": ev.get("timings", {}),
+                            }
+                        else:
+                            obj = {
+                                "id": req_id, "object": "text_completion", "created": created, "model": engine.model_id,
+                                "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
+                                "usage": ev.get("usage", {}),
+                                "timings": ev.get("timings", {}),
+                            }
+                        yield f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+            finally:
+                cancel_ev.set()
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+    async def _parse_json_body(req: Request) -> Dict[str, Any]:
+        try:
+            body = await req.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON request body")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+        return body
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(req: Request) -> Any:
+        body = await _parse_json_body(req)
+        return await _handle_generation(body, is_chat=True)
+
+    @app.post("/v1/completions")
+    async def completions(req: Request) -> Any:
+        body = await _parse_json_body(req)
+        return await _handle_generation(body, is_chat=False)
+
+    return app
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="RDNA-QuantKit Resident OpenAI-Compatible Server")
+    ap.add_argument("--model", required=True, help="Path to RDNA-quantized GGUF")
+    ap.add_argument("--mtp", default="", help="Optional MTP sidecar GGUF (e.g., MTP-Q4I.gguf)")
+    ap.add_argument("--exe", default=str(KIT_DIR / "rdna9070_engine" / "rdna9070.exe"))
+    ap.add_argument("--kv", default="q8_0", choices=["q8_0", "rdna2_k4", "rdna2"])
+    ap.add_argument(
+        "--pp-mode",
+        default="auto",
+        choices=["auto", "i8-fused", "i8", "fp8-fused", "fp8", "fused", "fp8-lt", "hipblaslt", "fp16", "native"],
+    )
+    ap.add_argument("--mtp-k", type=int, default=3, choices=[2, 3], help="MTP speculative batch K (default: 3)")
+    ap.add_argument("--fr-spec", type=int, default=1, choices=[0, 1], help="Enable 65K FR-Spec subset draft lm_head (default: 1)")
+    ap.add_argument("--max-ctx", type=int, default=16384)
+    ap.add_argument("--device", type=int, default=0)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8090)
+    ap.add_argument("--model-id", default="", help="Model ID exposed in /v1/models (default: filename stem)")
+    ap.add_argument("--vocab-gguf", default="", help="Optional fallback GGUF for tokenizer metadata (not needed for RDNA-GGUF v3 models)")
+    ap.add_argument("--phrase-rules", default="", help="Optional hot-reloaded JSON file for custom decoding-time phrase ban & TTS tag replacement rules")
+    ap.add_argument("--rocm-bin", action="append", default=[], help="Optional ROCm DLL directory (repeatable or PATH-separated; also reads RDNA_ROCM_BIN)")
+    args = ap.parse_args()
+
+    model_path = Path(args.model)
+    mtp_path = Path(args.mtp) if args.mtp else None
+    exe_path = Path(args.exe)
+    model_id = args.model_id or model_path.stem
+    vocab_fb = Path(args.vocab_gguf) if args.vocab_gguf and os.path.exists(args.vocab_gguf) else None
+    phrase_rules_path = Path(args.phrase_rules) if args.phrase_rules else None
+
+    print(f"[RDNA-SERVER] Starting daemon: {exe_path.name} | model={model_path.name} | mtp={mtp_path.name if mtp_path else 'OFF'} (K={args.mtp_k}, fr_spec={args.fr_spec}) | kv={args.kv} | pp={args.pp_mode} | phrase_rules={phrase_rules_path.name if phrase_rules_path else 'OFF'}", file=sys.stderr, flush=True)
+    daemon = RDNADaemonClient(
+        exe_path=exe_path, model_path=model_path, mtp_path=mtp_path,
+        kv_mode=args.kv, pp_mode=args.pp_mode, max_ctx=args.max_ctx, device=args.device, mtp_k=args.mtp_k,
+        use_fr_spec=bool(args.fr_spec), rocm_bin_dirs=args.rocm_bin,
+    )
+    try:
+        engine = RDNAInferenceEngine(daemon, model_path, model_id=model_id, vocab_fallback=vocab_fb, phrase_rules_path=phrase_rules_path)
+        app = create_app(engine)
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    finally:
+        daemon.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
