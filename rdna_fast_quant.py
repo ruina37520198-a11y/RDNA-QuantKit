@@ -28,9 +28,10 @@ Features:
 
 Example:
   python rdna_fast_quant.py \\
-    --src "D:\\AiTable-Ornith-Training\\models\\junafinity\\Ornith-1.5-9B-uncensored" \\
-    --out "C:\\AI\\Qwen35-08B-QuantLab\\rdna_quant_kit\\models_9b\\Ornith-1.5-9B-uncensored-RDNA-Q4_M.gguf" \\
-    --preset q4_m --device cpu --threads 8
+    --src "path\\to\\hf_safetensors_dir" \\
+    --tokenizer-gguf "path\\to\\reference_tokenizer.gguf" \\
+    --out "models_9b\\Ornith-1.5-9B-uncensored-RDNA-Q4_M.gguf" \\
+    --preset q4_m --device auto
 """
 from __future__ import annotations
 

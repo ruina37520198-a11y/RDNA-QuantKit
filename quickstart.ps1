@@ -1,24 +1,30 @@
 <#
 .SYNOPSIS
-    One-click Quickstart for RDNA-QuantKit (Windows x64 + AMD RDNA / ROCm HIP).
+    One-click Quickstart for RDNA-QuantKit v2.15.0 (Windows x64 + AMD RDNA / ROCm HIP + CPU Embeddings).
 .DESCRIPTION
     1. Creates local Python virtualenv (`server_venv`) and installs `requirements.txt`.
-    2. Downloads prebuilt `rdna9070.exe` from GitHub Releases if not already present.
-    3. Downloads `Ornith-1.5-9B-uncensored-RDNA-Q4_M.gguf` from Hugging Face if `-Model` is not provided.
-    4. Starts the OpenAI-compatible resident server (`http://127.0.0.1:8090`).
+    2. Downloads prebuilt `rdna9070.exe` + `rdna_embed_cpu.exe` + matched ROCm 7 DLLs from GitHub Releases if missing.
+    3. Downloads the selected Ornith-1.5-9B RDNA-GGUF (`Q4_M`, `Q5_M-E8`, or `Q6-E8`) from Hugging Face if `-Model` is not provided.
+    4. Starts the OpenAI-compatible resident server (`http://127.0.0.1:8090`), automatically enabling `-CpuEmbd` for `-E8` models.
 #>
 param(
-    [string]$Model       = "",
-    [string]$HfRepo      = "Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M",
-    [string]$HfFile      = "Ornith-1.5-9B-uncensored-RDNA-Q4_M.gguf",
-    [string]$ReleaseTag  = "v2.14.6",
-    [string]$GhRepo      = "ruina37520198-a11y/RDNA-QuantKit",
-    [int]$Port           = 8090,
-    [int]$MaxCtx         = 16384,
-    [string]$Kv          = "q8_0",
-    [string]$PhraseRules = "",
-    [string]$RocmBin     = "",
-    [string]$Python      = "",
+    [string]$Model          = "",
+    [ValidateSet("Q4_M", "Q5_M-E8", "Q6-E8")]
+    [string]$Quant          = "Q4_M",
+    [string]$HfRepo         = "Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M",
+    [string]$HfFile         = "",
+    [string]$ReleaseTag     = "v2.15.0",
+    [string]$GhRepo         = "ruina37520198-a11y/RDNA-QuantKit",
+    [int]$Port              = 8090,
+    [int]$MaxCtx            = 16384,
+    [string]$Kv             = "q8_0",
+    [string]$PhraseRules    = "",
+    [string]$RocmBin        = "",
+    [string]$Python         = "",
+    [string]$EmbedModel     = "",
+    [string]$EmbedTokenizer = "",
+    [int]$EmbedThreads      = 8,
+    [switch]$CpuEmbd,
     [switch]$SkipDownload,
     [switch]$NoStart
 )
@@ -28,6 +34,12 @@ $kit    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $venvPy = Join-Path $kit "server_venv\Scripts\python.exe"
 $exe    = Join-Path $kit "rdna9070_engine\rdna9070.exe"
 $reqTxt = Join-Path $kit "requirements.txt"
+
+if ($HfFile -eq "") {
+    $HfFile = "Ornith-1.5-9B-uncensored-RDNA-$Quant.gguf"
+}
+# Auto-enable --cpu-embd for Q5_M-E8 / Q6-E8 (lossless Q8I Host-RAM token_embd saves ~985 MiB VRAM at 0 tok/s loss)
+$useCpuEmbd = $CpuEmbd.IsPresent -or ($Quant -match "-E8$") -or ($Model -match "-E8\.gguf$")
 
 # 1. Ensure local Python virtualenv & dependencies
 if (-not (Test-Path $venvPy)) {
@@ -39,7 +51,7 @@ if (-not (Test-Path $venvPy)) {
 
 $hasDeps = $true
 try {
-    & $venvPy -c "import fastapi, uvicorn, llguidance, httpx" 2>$null
+    & $venvPy -c "import fastapi, uvicorn, llguidance, httpx, tokenizers" 2>$null
     if ($LASTEXITCODE -ne 0) { $hasDeps = $false }
 } catch {
     $hasDeps = $false
@@ -51,8 +63,9 @@ if (-not $hasDeps) {
     if ($LASTEXITCODE -ne 0) { throw "pip install -r requirements.txt failed." }
 }
 
-# 2. Ensure prebuilt rdna9070.exe + bundled ROCm 7 runtime DLLs exist (download from GitHub Release ZIPs if missing)
+# 2. Ensure prebuilt rdna9070.exe + core ROCm 7 DLLs (+ optional rdna_embed_cpu.exe) exist
 $dstEngDir = Split-Path -Parent $exe
+$dstCpuDir = Join-Path $kit "cpu_embed_engine"
 $needEngine = (-not (Test-Path $exe)) -or (-not (Test-Path (Join-Path $dstEngDir "amdhip64_7.dll")))
 if ($needEngine) {
     if ($SkipDownload) {
@@ -80,6 +93,11 @@ if ($needEngine) {
         $srcLic = Join-Path $srcEngDir "licenses"
         if (Test-Path $srcLic) {
             Copy-Item -Recurse -Force $srcLic (Join-Path $dstEngDir "licenses")
+        }
+        $foundCpuExe = Get-ChildItem -Path $tmpDir -Recurse -Filter "rdna_embed_cpu.exe" | Select-Object -First 1
+        if ($foundCpuExe) {
+            New-Item -ItemType Directory -Force -Path $dstCpuDir | Out-Null
+            Copy-Item -Force $foundCpuExe.FullName (Join-Path $dstCpuDir "rdna_embed_cpu.exe")
         }
         Remove-Item -Recurse -Force $tmpDir, $tmpZip -ErrorAction SilentlyContinue
         Write-Host "[QUICKSTART] Installed engine + core ROCm DLLs into: $dstEngDir"
@@ -131,7 +149,7 @@ if (-not (Test-Path $Model)) {
     $modelDir = Split-Path -Parent $Model
     New-Item -ItemType Directory -Force -Path $modelDir | Out-Null
     $hfUrl = "https://huggingface.co/$HfRepo/resolve/main/$HfFile"
-    Write-Host "[QUICKSTART] Downloading model weight (~5.24 GiB) from $hfUrl ..."
+    Write-Host "[QUICKSTART] Downloading $HfFile from $hfUrl ..."
     $curlExe = Get-Command curl.exe -ErrorAction SilentlyContinue
     if ($curlExe) {
         & $curlExe.Source -L -C - --retry 3 --progress-bar -o $Model $hfUrl
@@ -169,7 +187,7 @@ if ($NoStart) {
 }
 
 # 5. Launch resident OpenAI server
-Write-Host "[QUICKSTART] Starting RDNA-QuantKit OpenAI Server on http://127.0.0.1:$Port ..."
+Write-Host "[QUICKSTART] Starting RDNA-QuantKit OpenAI Server on http://127.0.0.1:$Port (CpuEmbd=$useCpuEmbd) ..."
 $startArgs = @{
     Model  = $Model
     Port   = $Port
@@ -178,8 +196,11 @@ $startArgs = @{
     Python = $venvPy
     NoMtp  = $true
 }
-if ($PhraseRules -ne "") { $startArgs["PhraseRules"] = $PhraseRules }
-if ($RocmBin -ne "")     { $startArgs["RocmBin"]     = $RocmBin }
+if ($useCpuEmbd)              { $startArgs["CpuEmbd"]        = $true }
+if ($PhraseRules -ne "")      { $startArgs["PhraseRules"]    = $PhraseRules }
+if ($RocmBin -ne "")          { $startArgs["RocmBin"]        = $RocmBin }
+if ($EmbedModel -ne "")       { $startArgs["EmbedModel"]     = $EmbedModel; $startArgs["EmbedThreads"] = $EmbedThreads }
+if ($EmbedTokenizer -ne "")   { $startArgs["EmbedTokenizer"] = $EmbedTokenizer }
 
 & (Join-Path $kit "start_rdna_server.ps1") @startArgs
 exit $LASTEXITCODE

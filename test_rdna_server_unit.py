@@ -581,6 +581,74 @@ class TestAPIHealthHotReloadAndCancel(unittest.TestCase):
         self.assertEqual(resp.json()["detail"], "daemon_exited")
         self.assertEqual(resp.json()["returncode"], 1)
 
+    def test_cpu_embd_health_and_v1_embeddings_contract(self) -> None:
+        # 1. Without embed_engine: /health reports cpu_embd + embedding disabled; /v1/embeddings returns 503
+        eng = self._make_stub_engine()
+        eng.daemon.has_cpu_embd = True
+        c_no_emb = TestClient(rs.create_app(eng))
+        h = c_no_emb.get("/health").json()
+        self.assertTrue(h["cpu_embd"])
+        self.assertFalse(h["embedding"]["enabled"])
+        self.assertEqual(len(c_no_emb.get("/v1/models").json()["data"]), 1)
+        self.assertEqual(c_no_emb.post("/v1/embeddings", json={"input": "hello"}).status_code, 503)
+        self.assertEqual(c_no_emb.post("/v1/embeddings/prefixes", json={"prefixes": ["p"]}).status_code, 503)
+
+        # 2. With stub CPU embed_engine: full OpenAI contract + validation boundaries
+        class _StubCpuEmbed:
+            remb_path = Path("Qwen3-Embedding-0.6B-INT8.remb")
+            def __init__(self) -> None:
+                self.prefixes: List[str] = []
+                self.fail = False
+            def info(self) -> Dict[str, Any]:
+                return {"d_model": 4, "isa": "AVX-512-VNNI", "threads": 8, "prefix_slots": len(self.prefixes)}
+            def register_prefix(self, p: str) -> int:
+                self.prefixes.append(p)
+                return len(self.prefixes) - 1
+            def _encode_one(self, t: str) -> List[int]:
+                return [1] * (len(t) + 1)
+            def embed_batch(self, texts: List[str]) -> List[List[float]]:
+                if self.fail:
+                    raise RuntimeError("daemon crashed")
+                return [[0.5, 0.5, 0.5, 0.5] for _ in texts]
+
+        stub_emb = _StubCpuEmbed()
+        c = TestClient(rs.create_app(eng, embed_engine=stub_emb, embed_model_id="Qwen3-Embedding-0.6B-CPU"))
+        h2 = c.get("/health").json()
+        self.assertTrue(h2["embedding"]["enabled"])
+        self.assertEqual(h2["embedding"]["device"], "cpu")
+        self.assertEqual(h2["embedding"]["isa"], "AVX-512-VNNI")
+        model_ids = [m["id"] for m in c.get("/v1/models").json()["data"]]
+        self.assertEqual(model_ids, ["stub-model", "Qwen3-Embedding-0.6B-CPU"])
+
+        r1 = c.post("/v1/embeddings", json={"input": "hello"})
+        self.assertEqual(r1.status_code, 200)
+        j1 = r1.json()
+        self.assertEqual(j1["object"], "list")
+        self.assertEqual(len(j1["data"]), 1)
+        self.assertEqual(j1["data"][0]["embedding"], [0.5, 0.5, 0.5, 0.5])
+        self.assertEqual(j1["usage"]["prompt_tokens"], 6)
+
+        r2 = c.post("/v1/embeddings", json={"input": ["a", "bc"]})
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual([d["index"] for d in r2.json()["data"]], [0, 1])
+
+        rp = c.post("/v1/embeddings/prefixes", json={"prefixes": ["Instruct: test\nQuery: "]})
+        self.assertEqual(rp.status_code, 200)
+        self.assertEqual(rp.json()["registered"], 1)
+
+        for bad in (
+            {"input": ""},
+            {"input": []},
+            {"input": [123]},
+            {"input": ["ok", ""]},
+            {"input": "ok", "encoding_format": "base64"},
+        ):
+            self.assertEqual(c.post("/v1/embeddings", json=bad).status_code, 400, f"Expected 400 for {bad}")
+        self.assertEqual(c.post("/v1/embeddings/prefixes", json={"prefixes": [""]}).status_code, 400)
+
+        stub_emb.fail = True
+        self.assertEqual(c.post("/v1/embeddings", json={"input": "boom"}).status_code, 503)
+
     def test_put_phrase_rules_atomic_save_and_hot_reload_and_error_handling(self) -> None:
         # 1. Without --phrase-rules, save=True must return 400 (no silent no-op!)
         eng0 = self._make_stub_engine(rules_path=None)
@@ -779,7 +847,7 @@ class TestPortabilityAndHygiene(unittest.TestCase):
                     )
 
         # Self-check the guard regex catches tricky drive paths (e.g. \n, \t, \r, forward slash) and POSIX home paths
-        for sample in (r"C:\ExampleApp\Runtimes", r"C:\temp\foo", r"D:\new\bar", "E:/rocm/bin"):
+        for sample in (r"C:\AiTable-v0.2\Runtimes", r"C:\temp\foo", r"D:\new\bar", "E:/rocm/bin"):
             self.assertIsNotNone(drive_re.search(sample), f"Guard regex failed to catch {sample!r}")
         for sample in ("/Users/dev/project", "/home/alice/rocm", r"\Users\alice\kit"):
             self.assertIsNotNone(forbidden_re.search(sample), f"Forbidden regex failed to catch {sample!r}")

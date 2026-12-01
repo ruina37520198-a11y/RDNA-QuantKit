@@ -6,9 +6,13 @@ param(
     [int]$MaxCtx         = 16384,
     [string]$HostAddr    = "127.0.0.1",
     [int]$Port           = 8090,
-    [string]$PhraseRules = "",
-    [string]$RocmBin     = "",
-    [string]$Python      = "",
+    [string]$PhraseRules    = "",
+    [string]$RocmBin        = "",
+    [string]$Python         = "",
+    [string]$EmbedModel     = "",
+    [string]$EmbedTokenizer = "",
+    [int]$EmbedThreads      = 8,
+    [switch]$CpuEmbd,
     [switch]$NoMtp
 )
 $kit = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -59,6 +63,15 @@ if ($PhraseRules -ne "") {
 }
 if ($RocmBin -ne "") {
     $argsList += @("--rocm-bin", $RocmBin)
+}
+if ($CpuEmbd) {
+    $argsList += "--cpu-embd"
+}
+if ($EmbedModel -ne "") {
+    $argsList += @("--embed-model", $EmbedModel, "--embed-threads", "$EmbedThreads")
+    if ($EmbedTokenizer -ne "") {
+        $argsList += @("--embed-tokenizer", $EmbedTokenizer)
+    }
 }
 $useMtp = (-not $NoMtp) -and ($Mtp -ne "") -and (Test-Path $Mtp)
 if ($useMtp -and -not $mtpExplicit -and ($Model -notmatch "27B")) {

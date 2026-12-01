@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RDNA-QuantKit Resident OpenAI-Compatible Server (v2.14.6)
+RDNA-QuantKit Resident OpenAI-Compatible Server (v2.15.0)
   - Persistent rdna9070.exe --daemon (0 model reload, 0 per-request hipMalloc!)
   - Real-time Token-by-Token SSE Streaming (UTF-8 multi-byte safe + stop strings + delta.tool_calls)
   - Native OpenAI Tool Calling (tools, tool_choice=auto/none/required/named, role=tool, parallel_tool_calls)
@@ -63,6 +63,7 @@ D_CMD_MTP3_COMMIT_DRAFT = 14
 D_CMD_SET_DRAFT_TILES   = 15
 D_CMD_TRUNK_VERIFY_K3   = 16
 D_CMD_CKPT_DROP         = 17
+D_CMD_GET_LOGITS        = 18
 DRAFT_SUB_TILES         = 2048
 MAX_HOST_CKPT_BYTES     = int(2.5 * 1024 * 1024 * 1024)  # 2.5 GiB soft Host-RAM prefix-cache cap
 
@@ -1233,6 +1234,7 @@ class RDNADaemonClient:
         mtp_k: int = 3,
         use_fr_spec: bool = True,
         rocm_bin_dirs: Optional[List[str]] = None,
+        cpu_embd: bool = False,
     ) -> None:
         self.exe_path = exe_path
         self.model_path = model_path
@@ -1242,6 +1244,7 @@ class RDNADaemonClient:
         self.max_ctx = max_ctx
         self.mtp_k = 3 if int(mtp_k) >= 3 else 2
         self.use_fr_spec = bool(use_fr_spec)
+        self.cpu_embd = bool(cpu_embd)
         self.lock = threading.Lock()
 
         env = os.environ.copy()
@@ -1278,6 +1281,8 @@ class RDNADaemonClient:
         ]
         if mtp_path is not None:
             cmd.extend(["--mtp", str(mtp_path)])
+        if self.cpu_embd:
+            cmd.append("--cpu-embd")
 
         self.proc = subprocess.Popen(
             cmd,
@@ -1309,6 +1314,7 @@ class RDNADaemonClient:
         self.has_full_kv_ckpt = bool(info["has_full_kv_ckpt"])
         self.has_trunk_k3 = bool(info["has_trunk_k3"])
         self.has_ckpt_drop = bool(info["has_ckpt_drop"])
+        self.has_cpu_embd = bool(info.get("has_cpu_embd", self.cpu_embd))
 
         # Prefix Cache bookkeeping:
         #   slots 0..3 = 4-slot LRU system-prompt cache (multi-locale zh/en/ja/custom!)
@@ -1377,6 +1383,7 @@ class RDNADaemonClient:
             "has_full_kv_ckpt": bool(caps & 1),
             "has_trunk_k3": bool(caps & 2),
             "has_ckpt_drop": bool(caps & 4),
+            "has_cpu_embd": bool(caps & 8),
         }
 
     def _est_ckpt_bytes(self, pos: int) -> int:
@@ -4528,13 +4535,20 @@ def _parse_opt_bool(body: Dict[str, Any], key: str, default: bool) -> bool:
     return val
 
 
-SERVER_VERSION = "2.14.6"
+SERVER_VERSION = "2.15.0"
 
 
-def create_app(engine: RDNAInferenceEngine) -> FastAPI:
+def create_app(
+    engine: RDNAInferenceEngine,
+    embed_engine: Optional[Any] = None,
+    embed_model_id: str = "",
+) -> FastAPI:
     app = FastAPI(title="RDNA-QuantKit OpenAI Server", version=SERVER_VERSION)
     app.add_middleware(
         CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+    )
+    resolved_embed_id = embed_model_id or (
+        Path(getattr(embed_engine, "remb_path", "cpu-embedding")).stem if embed_engine is not None else ""
     )
 
     @app.get("/health")
@@ -4559,10 +4573,26 @@ def create_app(engine: RDNAInferenceEngine) -> FastAPI:
         }
         if engine._phrase_rules_last_error is not None:
             pr_info["last_error"] = engine._phrase_rules_last_error
+        embed_info: Dict[str, Any] = {"enabled": False}
+        if embed_engine is not None:
+            try:
+                ei = embed_engine.info()
+                embed_info = {
+                    "enabled": True,
+                    "model": resolved_embed_id,
+                    "d_model": ei.get("d_model"),
+                    "isa": ei.get("isa"),
+                    "threads": ei.get("threads"),
+                    "prefix_slots": ei.get("prefix_slots"),
+                    "device": "cpu",
+                }
+            except Exception as e:
+                embed_info = {"enabled": True, "model": resolved_embed_id, "status": "error", "error": type(e).__name__}
         return {
             "status": "ok",
             "version": SERVER_VERSION,
             "model": engine.model_id,
+            "cpu_embd": bool(getattr(engine.daemon, "has_cpu_embd", False)),
             "mtp": engine.daemon.has_mtp,
             "mtp_k": engine.daemon.mtp_k if engine.daemon.has_mtp else 1,
             "fr_spec": bool(engine.daemon.use_fr_spec and engine.daemon.has_mtp),
@@ -4574,6 +4604,7 @@ def create_app(engine: RDNAInferenceEngine) -> FastAPI:
             "max_ctx": engine.daemon.max_ctx_toks,
             "vocab_size": engine.daemon.n_vocab,
             "phrase_rules": pr_info,
+            "embedding": embed_info,
         }
 
     @app.get("/v1/phrase-rules")
@@ -4595,15 +4626,21 @@ def create_app(engine: RDNAInferenceEngine) -> FastAPI:
 
     @app.get("/v1/models")
     async def list_models() -> Dict[str, Any]:
-        return {
-            "object": "list",
-            "data": [{
-                "id": engine.model_id,
+        now_ts = int(time.time())
+        models = [{
+            "id": engine.model_id,
+            "object": "model",
+            "created": now_ts,
+            "owned_by": "rdna-quant-kit",
+        }]
+        if embed_engine is not None and resolved_embed_id:
+            models.append({
+                "id": resolved_embed_id,
                 "object": "model",
-                "created": int(time.time()),
-                "owned_by": "rdna-quant-kit",
-            }],
-        }
+                "created": now_ts,
+                "owned_by": "rdna-quant-kit-cpu-embed",
+            })
+        return {"object": "list", "data": models}
 
     async def _handle_generation(body: Dict[str, Any], is_chat: bool) -> Any:
         # Strict validation for unsupported OpenAI parameters (never silently ignore!)
@@ -5036,6 +5073,68 @@ def create_app(engine: RDNAInferenceEngine) -> FastAPI:
         body = await _parse_json_body(req)
         return await _handle_generation(body, is_chat=False)
 
+    @app.post("/v1/embeddings")
+    async def create_embeddings(req: Request) -> Dict[str, Any]:
+        if embed_engine is None:
+            raise HTTPException(
+                status_code=503,
+                detail="CPU embedding engine is not enabled (start server with --embed-model <model.remb>)",
+            )
+        body = await _parse_json_body(req)
+        enc_fmt = body.get("encoding_format", "float")
+        if enc_fmt not in (None, "float"):
+            raise HTTPException(status_code=400, detail="Unsupported encoding_format: only 'float' is supported")
+        raw_input = body.get("input")
+        if isinstance(raw_input, str):
+            texts = [raw_input]
+        elif isinstance(raw_input, list) and len(raw_input) > 0 and all(isinstance(x, str) for x in raw_input):
+            texts = raw_input
+        else:
+            raise HTTPException(status_code=400, detail="Invalid parameter 'input': expected non-empty string or list of strings")
+        if any(len(t) == 0 for t in texts):
+            raise HTTPException(status_code=400, detail="Invalid parameter 'input': empty strings are not allowed")
+        if len(texts) > 1024:
+            raise HTTPException(status_code=400, detail="Invalid parameter 'input': maximum batch size is 1024")
+        try:
+            # Independent pure-CPU daemon: runs completely concurrently with GPU LLM generation!
+            vecs = await asyncio.to_thread(embed_engine.embed_batch, texts)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            raise HTTPException(status_code=503, detail=f"CPU embedding engine error ({type(e).__name__})")
+        if vecs is None or len(vecs) != len(texts):
+            raise HTTPException(status_code=503, detail="CPU embedding engine returned incomplete result")
+        tok_count = 0
+        try:
+            tok_count = sum(len(embed_engine._encode_one(t)) for t in texts)
+        except Exception:
+            tok_count = 0
+        return {
+            "object": "list",
+            "data": [
+                {"object": "embedding", "index": i, "embedding": vec}
+                for i, vec in enumerate(vecs)
+            ],
+            "model": body.get("model") or resolved_embed_id,
+            "usage": {"prompt_tokens": tok_count, "total_tokens": tok_count},
+        }
+
+    @app.post("/v1/embeddings/prefixes")
+    async def register_embedding_prefixes(req: Request) -> Dict[str, Any]:
+        if embed_engine is None:
+            raise HTTPException(status_code=503, detail="CPU embedding engine is not enabled")
+        body = await _parse_json_body(req)
+        prefixes = body.get("prefixes")
+        if not isinstance(prefixes, list) or not all(isinstance(p, str) and p for p in prefixes):
+            raise HTTPException(status_code=400, detail="Invalid parameter 'prefixes': expected list of non-empty strings")
+        try:
+            slots = await asyncio.to_thread(lambda: [embed_engine.register_prefix(p) for p in prefixes])
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            raise HTTPException(status_code=503, detail=f"CPU embedding engine error ({type(e).__name__})")
+        return {"registered": len(slots), "slots": slots}
+
     return app
 
 
@@ -5054,12 +5153,18 @@ def main() -> int:
     ap.add_argument("--fr-spec", type=int, default=1, choices=[0, 1], help="Enable 65K FR-Spec subset draft lm_head (default: 1)")
     ap.add_argument("--max-ctx", type=int, default=16384)
     ap.add_argument("--device", type=int, default=0)
+    ap.add_argument("--cpu-embd", action="store_true", help="Keep LLM input token_embd.weight in zero-copy pinned Host RAM (saves 546-985 MiB GPU VRAM, 0 bit diff)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--model-id", default="", help="Model ID exposed in /v1/models (default: filename stem)")
     ap.add_argument("--vocab-gguf", default="", help="Optional fallback GGUF for tokenizer metadata (not needed for RDNA-GGUF v3 models)")
     ap.add_argument("--phrase-rules", default="", help="Optional hot-reloaded JSON file for custom decoding-time phrase ban & TTS tag replacement rules")
     ap.add_argument("--rocm-bin", action="append", default=[], help="Optional ROCm DLL directory (repeatable or PATH-separated; also reads RDNA_ROCM_BIN)")
+    ap.add_argument("--embed-model", default="", help="Optional pure-CPU .remb embedding model for independent /v1/embeddings (0 MiB GPU VRAM)")
+    ap.add_argument("--embed-exe", default=str(KIT_DIR / "cpu_embed_engine" / "rdna_embed_cpu.exe"), help="Path to rdna_embed_cpu.exe")
+    ap.add_argument("--embed-tokenizer", default="", help="Optional tokenizer.data / tokenizer.json path for --embed-model")
+    ap.add_argument("--embed-threads", type=int, default=8, help="CPU threads for independent embedding daemon (default: 8)")
+    ap.add_argument("--embed-model-id", default="", help="Embedding model ID exposed in /v1/models (default: .remb stem)")
     args = ap.parse_args()
 
     model_path = Path(args.model)
@@ -5069,17 +5174,43 @@ def main() -> int:
     vocab_fb = Path(args.vocab_gguf) if args.vocab_gguf and os.path.exists(args.vocab_gguf) else None
     phrase_rules_path = Path(args.phrase_rules) if args.phrase_rules else None
 
-    print(f"[RDNA-SERVER] Starting daemon: {exe_path.name} | model={model_path.name} | mtp={mtp_path.name if mtp_path else 'OFF'} (K={args.mtp_k}, fr_spec={args.fr_spec}) | kv={args.kv} | pp={args.pp_mode} | phrase_rules={phrase_rules_path.name if phrase_rules_path else 'OFF'}", file=sys.stderr, flush=True)
+    print(
+        f"[RDNA-SERVER] Starting daemon: {exe_path.name} | model={model_path.name} | cpu_embd={args.cpu_embd} | "
+        f"mtp={mtp_path.name if mtp_path else 'OFF'} (K={args.mtp_k}, fr_spec={args.fr_spec}) | kv={args.kv} | "
+        f"pp={args.pp_mode} | phrase_rules={phrase_rules_path.name if phrase_rules_path else 'OFF'} | "
+        f"cpu_embed={Path(args.embed_model).name if args.embed_model else 'OFF'}",
+        file=sys.stderr, flush=True,
+    )
     daemon = RDNADaemonClient(
         exe_path=exe_path, model_path=model_path, mtp_path=mtp_path,
         kv_mode=args.kv, pp_mode=args.pp_mode, max_ctx=args.max_ctx, device=args.device, mtp_k=args.mtp_k,
-        use_fr_spec=bool(args.fr_spec), rocm_bin_dirs=args.rocm_bin,
+        use_fr_spec=bool(args.fr_spec), rocm_bin_dirs=args.rocm_bin, cpu_embd=bool(args.cpu_embd),
     )
+    embed_engine = None
     try:
+        if args.embed_model:
+            embed_dir = KIT_DIR / "cpu_embed_engine"
+            if str(embed_dir) not in sys.path:
+                sys.path.insert(0, str(embed_dir))
+            from cpu_embed_engine import CpuEmbeddingEngine
+            embed_engine = CpuEmbeddingEngine(
+                remb_path=Path(args.embed_model),
+                tokenizer_path=args.embed_tokenizer,
+                exe_path=Path(args.embed_exe),
+                threads=args.embed_threads,
+            )
+            einfo = embed_engine.info()
+            print(
+                f"[RDNA-SERVER] Independent CPU Embedding ready: {Path(args.embed_model).name} | "
+                f"d={einfo['d_model']} isa={einfo['isa']} threads={einfo['threads']} prefixes={einfo['prefix_slots']}",
+                file=sys.stderr, flush=True,
+            )
         engine = RDNAInferenceEngine(daemon, model_path, model_id=model_id, vocab_fallback=vocab_fb, phrase_rules_path=phrase_rules_path)
-        app = create_app(engine)
+        app = create_app(engine, embed_engine=embed_engine, embed_model_id=args.embed_model_id)
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     finally:
+        if embed_engine is not None:
+            embed_engine.close()
         daemon.shutdown()
     return 0
 
