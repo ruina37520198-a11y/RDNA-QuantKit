@@ -146,7 +146,7 @@ private:
         for (;;) {
             int spins = 0;
             uint64_t g = gen_.load(std::memory_order_acquire);
-            while (g == seen && spins < 50000) {
+            while (g == seen && spins < 8000) {
                 _mm_pause();
                 ++spins;
                 g = gen_.load(std::memory_order_acquire);
@@ -885,6 +885,7 @@ static inline void fmadd128_avx512(float * out, const float * v, float w) {
 struct PrefixKVSlot {
     std::vector<int32_t> tokens;
     int len = 0;
+    uint64_t last_used = 0;
     std::vector<float> k_cache;
     std::vector<float> v_cache;
 };
@@ -893,6 +894,7 @@ struct EmbedEngine {
     RembModel m;
     std::unique_ptr<FastPool> pool;
     std::vector<PrefixKVSlot> prefixes;
+    uint64_t prefix_use_tick = 0;
     bool per_seq_compat = false;
     bool fp32_act_ref = false;
     static constexpr size_t MAX_PREFIX_SLOTS = 32;
@@ -1194,15 +1196,29 @@ struct EmbedEngine {
     int register_prefix(const std::vector<int32_t> & toks) {
         if (toks.empty() || toks.size() >= m.max_pos) return -1;
         for (size_t i = 0; i < prefixes.size(); ++i) {
-            if (prefixes[i].tokens == toks) return (int)i;
+            if (prefixes[i].tokens == toks) {
+                prefixes[i].last_used = ++prefix_use_tick;
+                return (int)i;
+            }
         }
-        if (prefixes.size() >= MAX_PREFIX_SLOTS) prefixes.erase(prefixes.begin());
         PrefixKVSlot slot;
         slot.tokens = toks;
+        slot.last_used = ++prefix_use_tick;
         SeqDesc sd{0, (int)toks.size(), -1, 0};
         if (!forward_packed(toks, {sd}, &slot, nullptr)) return -1;
-        prefixes.push_back(std::move(slot));
-        return (int)prefixes.size() - 1;
+        if (prefixes.size() < MAX_PREFIX_SLOTS) {
+            prefixes.push_back(std::move(slot));
+            return (int)prefixes.size() - 1;
+        }
+        // In-place LRU eviction: replace least-recently-used slot and return its real stable slot index.
+        size_t victim = 0;
+        for (size_t i = 1; i < prefixes.size(); ++i) {
+            if (prefixes[i].last_used < prefixes[victim].last_used) {
+                victim = i;
+            }
+        }
+        prefixes[victim] = std::move(slot);
+        return (int)victim;
     }
 
     bool embed_batch_auto(const std::vector<std::vector<int32_t>> & batch_toks,
@@ -1222,6 +1238,9 @@ struct EmbedEngine {
                     best_slot = (int)i;
                     best_len = pt.size();
                 }
+            }
+            if (best_slot >= 0) {
+                prefixes[(size_t)best_slot].last_used = ++prefix_use_tick;
             }
             SeqDesc sd;
             sd.tok_off = (int)packed.size();

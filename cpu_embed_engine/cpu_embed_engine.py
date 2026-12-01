@@ -53,7 +53,7 @@ class CpuEmbeddingEngine:
         remb_path: str | Path,
         tokenizer_path: str | Path = "",
         exe_path: str | Path = "",
-        threads: int = 8,
+        threads: int = 6,
         context_size: int = 512,
         preload_prefixes: Optional[Sequence[str]] = DEFAULT_AITABLE_PREFIXES,
         per_seq_compat: bool = False,
@@ -161,7 +161,11 @@ class CpuEmbeddingEngine:
             return dict(self._info)
 
     def register_prefix(self, prefix_text: str) -> int:
-        ids = self.tokenizer.encode(prefix_text, add_special_tokens=False).ids
+        # Strip trailing ASCII spaces before tokenizing: Qwen3 BPE merges a trailing space with
+        # the leading byte of the following EN/ZH/JA word, so caching a bare trailing-space token
+        # would cause real queries to miss the prefix KV cache.
+        clean_prefix = prefix_text.rstrip(" ") or prefix_text
+        ids = self.tokenizer.encode(clean_prefix, add_special_tokens=False).ids
         if not ids:
             return -1
         if len(ids) >= self.context_size:

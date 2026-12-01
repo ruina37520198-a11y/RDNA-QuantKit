@@ -6,7 +6,9 @@ pack_qwen3_embed_cpu.py — Zero-dependency packer converting Qwen3-Embedding-0.
 Features:
   - Pure Python stdlib + numpy (no `onnx` / `protobuf` pip dependency required).
   - Preserves exact INT8 weights, scales, U8 embeddings, RoPE caches, and RMSNorms from `model_int8.onnx`
-    so output vectors stay numerically aligned (cosine >= 0.9999) with AiTable's ONNX INT8 embedding space.
+    while `rdna_embed_cpu.exe` uses higher-precision per-token dynamic activation quantization
+    (closer to exact FP32 activation math than ONNX's per-sequence quantization; re-index existing
+    ONNX vector stores when migrating, or pass `--per-seq-compat` for closer ONNX alignment).
   - Fuses Q+K+V ([1024 -> 4096]) and Gate+Up ([1024 -> 6144]) into single VNNI-tiled [N/16, K/4, 16, 4]
     panels with precomputed int32 column sums for zero-overhead `vpdpbusd` execution.
 """
