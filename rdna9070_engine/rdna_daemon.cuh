@@ -37,6 +37,7 @@ enum DaemonOp : uint32_t {
     D_CMD_SET_DRAFT_TILES   = 15,
     D_CMD_TRUNK_VERIFY_K3   = 16,
     D_CMD_CKPT_DROP         = 17,
+    D_CMD_GET_LOGITS        = 18,
 };
 
 struct DaemonHdr {
@@ -263,8 +264,8 @@ static int run_daemon_loop(
                 mtp.loaded ? 1 : 0, (int32_t)st.kv_mode, effective_max_ctx
             };
             uint64_t gdn_b = (uint64_t)st.gdn_state_slab_bytes;
-            // Capability bits (v2.12.0): bit0=full_kv_ckpt, bit1=trunk_k3, bit2=ckpt_drop
-            uint32_t caps = 1u | (mw.trunk_k3_ready ? 2u : 0u) | 4u;
+            // Capability bits (v2.15.0): bit0=full_kv_ckpt, bit1=trunk_k3, bit2=ckpt_drop, bit3=cpu_embd
+            uint32_t caps = 1u | (mw.trunk_k3_ready ? 2u : 0u) | 4u | (model.token_embd_on_host ? 8u : 0u);
             memcpy(resp, vals, 32);
             memcpy(resp + 32, &gdn_b, 8);
             memcpy(resp + 40, &caps, 4);
@@ -1175,6 +1176,12 @@ static int run_daemon_loop(
             HIP_CHECK(hipStreamSynchronize(s));
             int32_t resp[4] = { n_acc, t0, t1, t2 };
             if (!daemon_write_frame(rpc_out, D_CMD_TRUNK_VERIFY_K3, resp, 16)) break;
+
+        } else if (hdr.op == D_CMD_GET_LOGITS) {
+            std::vector<float> h_logits((size_t)model.n_vocab);
+            HIP_CHECK(hipMemcpyAsync(h_logits.data(), st.d_logits, (size_t)model.n_vocab * sizeof(float), hipMemcpyDeviceToHost, s));
+            HIP_CHECK(hipStreamSynchronize(s));
+            if (!daemon_write_frame(rpc_out, D_CMD_GET_LOGITS, h_logits.data(), (uint32_t)(h_logits.size() * sizeof(float)))) break;
 
         } else if (hdr.op == D_CMD_SHUTDOWN) {
             int32_t ok = 0;

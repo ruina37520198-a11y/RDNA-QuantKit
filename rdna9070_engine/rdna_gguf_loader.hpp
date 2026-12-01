@@ -216,9 +216,12 @@ struct RDNAModel {
     const float * signs_ff   = nullptr;
 
     // Global weights
-    const uint32_t * token_embd_raw = nullptr; // row-major [n_vocab, n_embd/256, NW]
+    const uint32_t * token_embd_raw = nullptr; // row-major [n_vocab, n_embd/256, NW] (GPU VRAM or mapped Host RAM)
     uint32_t token_embd_type = 0;
     float token_embd_tscale = 1.0f;
+    void * host_embd_alloc = nullptr;          // pinned mapped Host RAM backing token_embd_raw when --cpu-embd is set
+    bool token_embd_on_host = false;
+    size_t total_host_weights = 0;
 
     const float * output_norm = nullptr;
     RDNAMatrix output_head;
@@ -256,6 +259,10 @@ struct RDNAModel {
     }
 
     ~RDNAModel() {
+        if (host_embd_alloc) {
+            (void)hipHostFree(host_embd_alloc);
+            host_embd_alloc = nullptr;
+        }
         for (void * p : device_allocations) {
             if (p) (void)hipFree(p);
         }
@@ -435,7 +442,7 @@ public:
     }
 };
 
-inline bool load_rdna_model(const char * gguf_path, RDNAModel & m, bool quiet = false) {
+inline bool load_rdna_model(const char * gguf_path, RDNAModel & m, bool quiet = false, bool cpu_embd = false) {
     RDNAGGUFFile gg;
     std::string err;
     if (!gg.open_and_parse(gguf_path, err)) {
@@ -471,7 +478,7 @@ inline bool load_rdna_model(const char * gguf_path, RDNAModel & m, bool quiet = 
         m.plan_alloc((size_t)m.n_embd * sizeof(float));
         if (m.gdn_d_inner != m.n_embd) m.plan_alloc((size_t)m.gdn_d_inner * sizeof(float));
         m.plan_alloc((size_t)m.n_ff * sizeof(float));
-        m.plan_alloc(emb_ti.n_bytes());
+        if (!cpu_embd) m.plan_alloc(emb_ti.n_bytes());
         m.plan_alloc((size_t)m.n_embd * sizeof(float));
         plan_mat(m.tied_output ? "token_embd.weight" : "output.weight");
         for (int il = 0; il < m.n_layer; ++il) {
@@ -670,12 +677,36 @@ inline bool load_rdna_model(const char * gguf_path, RDNAModel & m, bool quiet = 
         m.signs_ff   = up_sign(m.n_ff);
     }
 
-    // Load token_embd raw (for fast O(1) row lookup) + output head (SoA for fast LM head GEMV!)
+    // Load token_embd raw (for fast O(1) row lookup; GPU VRAM or zero-copy mapped Host RAM via --cpu-embd)
+    // + output head (SoA in GPU VRAM for fast LM head GEMV!)
     {
         size_t nb = emb_ti.n_bytes();
-        uint32_t * d_emb = m.alloc_gpu<uint32_t>(nb / 4);
-        read_to_gpu("token_embd.weight", d_emb, nb);
-        m.token_embd_raw = d_emb;
+        if (cpu_embd) {
+            void * h_emb = nullptr;
+            HIP_CHECK(hipHostMalloc(&h_emb, nb, hipHostMallocMapped));
+            _fseeki64(fp, (long long)(gg.data_offset + emb_ti.offset), SEEK_SET);
+            size_t rem = nb;
+            char * out = (char *)h_emb;
+            while (rem > 0) {
+                size_t take = std::min(rem, CHUNK_BYTES);
+                if (fread(out, 1, take, fp) != take) {
+                    fprintf(stderr, "Short read on token_embd.weight (cpu-embd)\n");
+                    exit(1);
+                }
+                out += take;
+                rem -= take;
+            }
+            void * d_mapped = nullptr;
+            HIP_CHECK(hipHostGetDevicePointer(&d_mapped, h_emb, 0));
+            m.host_embd_alloc = h_emb;
+            m.token_embd_on_host = true;
+            m.total_host_weights = nb;
+            m.token_embd_raw = (const uint32_t *)d_mapped;
+        } else {
+            uint32_t * d_emb = m.alloc_gpu<uint32_t>(nb / 4);
+            read_to_gpu("token_embd.weight", d_emb, nb);
+            m.token_embd_raw = d_emb;
+        }
         m.token_embd_type = emb_ti.type;
         m.token_embd_tscale = gg.get_tscale("token_embd.weight");
     }
@@ -717,9 +748,16 @@ inline bool load_rdna_model(const char * gguf_path, RDNAModel & m, bool quiet = 
     HIP_CHECK(hipHostFree(h_stage));
     fclose(fp);
     if (!quiet) {
-        printf("Loaded RDNA-GGUF (%d layers, d=%d, ff=%d, tied=%d, eos=%d, vocab_meta=%d, slabs=%zu): %.2f MiB GPU weights\n",
-               m.n_layer, m.n_embd, m.n_ff, (int)m.tied_output, m.eos_token_id, (int)m.has_tokenizer_vocab,
-               m.device_allocations.size(), m.total_vram_weights / (1024.0 * 1024.0));
+        if (m.token_embd_on_host) {
+            printf("Loaded RDNA-GGUF (%d layers, d=%d, ff=%d, tied=%d, eos=%d, vocab_meta=%d, slabs=%zu): %.2f MiB GPU weights + %.2f MiB Host-RAM embd\n",
+                   m.n_layer, m.n_embd, m.n_ff, (int)m.tied_output, m.eos_token_id, (int)m.has_tokenizer_vocab,
+                   m.device_allocations.size(), m.total_vram_weights / (1024.0 * 1024.0),
+                   m.total_host_weights / (1024.0 * 1024.0));
+        } else {
+            printf("Loaded RDNA-GGUF (%d layers, d=%d, ff=%d, tied=%d, eos=%d, vocab_meta=%d, slabs=%zu): %.2f MiB GPU weights\n",
+                   m.n_layer, m.n_embd, m.n_ff, (int)m.tied_output, m.eos_token_id, (int)m.has_tokenizer_vocab,
+                   m.device_allocations.size(), m.total_vram_weights / (1024.0 * 1024.0));
+        }
     }
     return true;
 }

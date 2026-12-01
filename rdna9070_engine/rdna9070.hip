@@ -3125,7 +3125,7 @@ static bool run_unit_tests(const RDNAArchInfo & arch) {
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     bool unit_test = false, bench_mode = false, profile_mode = false, use_graph = true, pp_verify = false, pp_fp8 = false;
-    bool no_eos_stop = false, bench_real_fill = false, arch_info_only = false, daemon_mode = false, use_fr_spec = true;
+    bool no_eos_stop = false, bench_real_fill = false, arch_info_only = false, daemon_mode = false, use_fr_spec = true, cpu_embd = false;
     std::string model_path, mtp_path, kv_str = "q8_0", dump_logits_path, pp_mode_str = "auto";
     std::vector<int32_t> prompt_tokens, stop_ids;
     int n_predict = 32, n_gen = 128, depth = 0, n_pp = 0, device_id = 0, max_ctx = 16384, mtp_k = 3;
@@ -3135,6 +3135,7 @@ int main(int argc, char ** argv) {
         if (a == "--unit-test") unit_test = true;
         else if (a == "--arch-info") arch_info_only = true;
         else if (a == "--daemon") daemon_mode = true;
+        else if (a == "--cpu-embd") cpu_embd = true;
         else if (a == "--mtp-k" && i + 1 < argc) mtp_k = atoi(argv[++i]);
         else if (a == "--fr-spec" && i + 1 < argc) use_fr_spec = (atoi(argv[++i]) != 0);
         else if (a == "--max-ctx" && i + 1 < argc) max_ctx = atoi(argv[++i]);
@@ -3204,7 +3205,7 @@ int main(int argc, char ** argv) {
     HIP_CHECK(hipMemGetInfo(&vram_free0, &vram_tot0));
     auto t0 = std::chrono::high_resolution_clock::now();
     RDNAModel model;
-    if (!load_rdna_model(model_path.c_str(), model)) return 1;
+    if (!load_rdna_model(model_path.c_str(), model, false, cpu_embd)) return 1;
     RDNAMTPModel mtp;
     if (!mtp_path.empty()) {
         if (!load_rdna_mtp_model(mtp_path.c_str(), mtp, model)) return 1;
