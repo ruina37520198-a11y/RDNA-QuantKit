@@ -11,7 +11,7 @@ param(
     [string]$Python         = "",
     [string]$EmbedModel     = "",
     [string]$EmbedTokenizer = "",
-    [int]$EmbedThreads      = 8,
+    [int]$EmbedThreads      = 6,
     [switch]$CpuEmbd,
     [switch]$NoMtp
 )

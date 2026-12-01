@@ -308,6 +308,41 @@ class TestFieldPathMatchingAndSchemaBan(unittest.TestCase):
             ],
         )
 
+        # Large maxLength (>= 200) under ban complement must NOT trigger llguidance LexerTooComplex
+        # when the model begins a partial ban prefix like "[c" (regression test for v2.15.0 Q13/Q21/Q22)
+        for max_l in (200, 500):
+            self._compile_and_check(
+                "perform_reply",
+                {
+                    "type": "object",
+                    "properties": {
+                        "segments": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 4,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "reply": {"type": "string", "minLength": 1, "maxLength": max_l},
+                                },
+                                "required": ["reply"],
+                            },
+                        }
+                    },
+                    "required": ["segments"],
+                },
+                ban=["[cues"],
+                fields=["reply"],
+                ok_samples=[
+                    '<tool_call>\n<function=perform_reply>\n<parameter=segments>\n[{"reply": "[cued: ok"}]\n</parameter>\n</function>\n</tool_call>',
+                    '<tool_call>\n<function=perform_reply>\n<parameter=segments>\n[{"reply": "[c] normal"}]\n</parameter>\n</function>\n</tool_call>',
+                ],
+                bad_samples=[
+                    '<tool_call>\n<function=perform_reply>\n<parameter=segments>\n[{"reply": "[cues:happy]"}]\n</parameter>\n</function>\n</tool_call>',
+                    '<tool_call>\n<function=perform_reply>\n<parameter=segments>\n[{"reply": ""}]\n</parameter>\n</function>\n</tool_call>',
+                ],
+            )
+
         # Invalid minLength > maxLength or negative/bool bounds must raise ValueError
         for bad_s in (
             {"type": "string", "minLength": 5, "maxLength": 2},
@@ -648,6 +683,46 @@ class TestAPIHealthHotReloadAndCancel(unittest.TestCase):
 
         stub_emb.fail = True
         self.assertEqual(c.post("/v1/embeddings", json={"input": "boom"}).status_code, 503)
+
+    def test_grammar_matcher_error_never_returns_stop(self) -> None:
+        eng = self._make_stub_engine()
+
+        def _err_gen(**kwargs):
+            yield {"type": "delta", "text": '<tool_call>\n<function=perform_reply>\n<parameter=segments>\n[{"reply": "[c'}
+            raise rs.GrammarMatcherError("Grammar matcher error (LexerTooComplex)")
+
+        eng.compile_grammar = lambda *a, **kw: None  # type: ignore[method-assign]
+        eng.generate_stream = _err_gen  # type: ignore[method-assign]
+        c = TestClient(rs.create_app(eng))
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "perform_reply",
+                "parameters": {"type": "object", "properties": {"segments": {"type": "array"}}, "required": ["segments"]},
+            },
+        }]
+        req_body = {
+            "model": "stub-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools,
+            "tool_choice": "required",
+        }
+        # 1. Non-streaming must return HTTP 500 grammar_error (NEVER HTTP 200 finish_reason='stop' with partial XML!)
+        r_sync = c.post("/v1/chat/completions", json={**req_body, "stream": False})
+        self.assertEqual(r_sync.status_code, 500)
+        j_sync = r_sync.json()
+        self.assertEqual(j_sync["error"]["type"], "grammar_error")
+        self.assertIn("LexerTooComplex", j_sync["error"]["message"])
+        self.assertNotIn("<tool_call>", j_sync["error"]["message"])
+
+        # 2. SSE streaming must emit explicit error frame and NEVER emit finish_reason='stop' or dump partial XML!
+        r_sse = c.post("/v1/chat/completions", json={**req_body, "stream": True})
+        self.assertEqual(r_sse.status_code, 200)
+        body = r_sse.text
+        self.assertIn('"error"', body)
+        self.assertIn("LexerTooComplex", body)
+        self.assertNotIn('"finish_reason": "stop"', body)
+        self.assertNotIn("<tool_call>", body)
 
     def test_put_phrase_rules_atomic_save_and_hot_reload_and_error_handling(self) -> None:
         # 1. Without --phrase-rules, save=True must return 400 (no silent no-op!)

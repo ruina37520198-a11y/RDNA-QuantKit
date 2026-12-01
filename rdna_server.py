@@ -114,6 +114,20 @@ def _mask_to_u32_bytes(bm: Optional[bytes], max_words: int = 0) -> Tuple[bytes, 
     return bm, n_words
 
 
+class GrammarMatcherError(RuntimeError):
+    """Raised when llguidance enters an internal lexer/parser error state mid-generation."""
+
+
+def _assert_matcher_ok(matcher: Any) -> None:
+    """Fail loudly (privacy-safe) if llguidance entered an error state instead of faking finish_reason='stop'."""
+    if matcher is not None and matcher.is_error():
+        try:
+            reason = str(matcher.stop_reason())
+        except Exception:
+            reason = "GrammarError"
+        raise GrammarMatcherError(f"Grammar matcher error ({reason})")
+
+
 def _mask_allows(bm: Optional[bytes], tok: int) -> bool:
     """Check if tok is permitted by llguidance little-endian bitmask BEFORE calling consume_token()."""
     if bm is None:
@@ -817,11 +831,15 @@ def _emit_json_schema_rule_with_ban(
             str_expr = '"\\"\\""'
             rules_out.append(f'{rule_name}: {str_expr} | "null"' if nullable else f"{rule_name}: {str_expr}")
             return
-        if max_l is not None:
+        # Cap bounded repetition under `& ~(...)` ban complement to 32 chars: larger bounded counts
+        # (e.g. maxLength=200/500) multiply with Brzozowski derivative ban states across the 248K vocab trie
+        # and trigger llguidance `LexerTooComplex` when a partial ban prefix (e.g. "[c") is generated.
+        _BAN_REGEX_MAX_REPEAT = 32
+        if max_l is not None and max_l <= _BAN_REGEX_MAX_REPEAT:
             q = f"{{{min_l},{max_l}}}" if min_l != max_l else f"{{{min_l}}}"
-        elif min_l > 1:
+        elif min_l > 1 and min_l <= _BAN_REGEX_MAX_REPEAT:
             q = f"{{{min_l},}}"
-        elif min_l == 1:
+        elif min_l >= 1:
             q = "+"
         else:
             q = "*"
@@ -3135,6 +3153,7 @@ class RDNAInferenceEngine:
                         out_s, st_hit = push_text(piece)
                         ds_out = [out_s] if out_s else []
                         if st_hit or (matcher is not None and matcher.is_stopped()):
+                            _assert_matcher_ok(matcher)
                             finish_reason = "stop"
                             return tok, ds_out, True
                         if emitted_count >= max_tokens:
@@ -3472,6 +3491,7 @@ class RDNAInferenceEngine:
                     committed_tokens.extend(batch)
                     h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
                     bm = matcher.compute_bitmask()
+                    _assert_matcher_ok(matcher)
                     if temperature > 0.0:
                         ff_rng_counter += 1
                         ff_seed = (use_seed ^ ((ff_rng_counter * 0x9E3779B1) & 0x7FFFFFFF)) & 0x7FFFFFFF
@@ -3502,8 +3522,10 @@ class RDNAInferenceEngine:
                 if not stopped and cur_tok is None:
                     h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
                     bm0 = matcher.compute_bitmask() if matcher is not None else None
+                    _assert_matcher_ok(matcher)
                     first_tok = d.cmd_sample_last(sp, bm0, h_ids, h_cnts, nh)
                     if matcher is not None and not matcher.consume_token(first_tok):
+                        _assert_matcher_ok(matcher)
                         finish_reason = "stop"
                         stopped = True
                     elif first_tok in self.default_stop_ids:
@@ -3660,6 +3682,7 @@ class RDNAInferenceEngine:
                                 break
                             # Speculative 3-slot grammar lookahead (zero GPU sync, < 5 us CPU!)
                             bm0 = matcher.compute_bitmask()
+                            _assert_matcher_ok(matcher)
                             bm1 = None
                             bm2 = None
                             if (d1 not in self.default_stop_ids) and _mask_allows(bm0, d1) and matcher.consume_token(d1):
@@ -3885,6 +3908,7 @@ class RDNAInferenceEngine:
                         else:
                             # GRAMMAR-CONSTRAINED MTP2 + compute_ff_tokens() FAST-FORWARD!
                             bm0 = matcher.compute_bitmask()
+                            _assert_matcher_ok(matcher)
                             bm1 = None
                             if (draft_tok not in self.default_stop_ids) and _mask_allows(bm0, draft_tok) and matcher.consume_token(draft_tok):
                                 if not matcher.is_stopped():
@@ -4128,6 +4152,7 @@ class RDNAInferenceEngine:
                                         spec_max_acc = 1
                             else:
                                 bm0 = matcher.compute_bitmask()
+                                _assert_matcher_ok(matcher)
                                 if len(ff_cur) in (2, 3) and rem >= 3:
                                     # Direct 2-token FF bundling inside ONE K=3 verify!
                                     f0, f1 = ff_cur[0], ff_cur[1]
@@ -4263,6 +4288,7 @@ class RDNAInferenceEngine:
                                     break
                         h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
                         bm = bm0 if bm0 is not None else (matcher.compute_bitmask() if matcher is not None else None)
+                        _assert_matcher_ok(matcher)
                         if redir is not None and redir.suppress_next_toks and not redir.holding:
                             bm = _mask_ban_tokens(bm, d.n_vocab, redir.suppress_next_toks)
                         nxt = d.cmd_step_k1(cur_tok, trunk_pos, True, sp, bm, h_ids, h_cnts, nh)
@@ -4302,12 +4328,16 @@ class RDNAInferenceEngine:
 
                 # Flush any held phrase prefix + trailing stop-buffer text cleanly
                 if not cancelled:
+                    _assert_matcher_ok(matcher)
                     if redir is not None and redir.holding:
                         for s_out in finalize_held_on_stop():
                             yield {"type": "delta", "text": s_out}
                     tail = pending_text
                     if tail:
                         yield {"type": "delta", "text": tail}
+            except GrammarMatcherError:
+                # Pure llguidance error: GPU daemon & committed_tokens remain healthy (keep prefix cache intact!).
+                raise
             except Exception:
                 daemon_failed = True
                 raise
@@ -4931,6 +4961,12 @@ def create_app(
                 res = await asyncio.to_thread(run_sync)
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
+            except GrammarMatcherError as e:
+                print(f"[RDNA-SERVER] ERROR: {e}", file=sys.stderr, flush=True)
+                return JSONResponse(
+                    status_code=500,
+                    content={"error": {"type": "grammar_error", "message": str(e)}},
+                )
             except (RuntimeError, OSError) as e:
                 print(f"[RDNA-SERVER] ERROR: Generation failed ({type(e).__name__})", file=sys.stderr, flush=True)
                 return JSONResponse(
@@ -4960,6 +4996,9 @@ def create_app(
                     if cancel_ev.is_set():
                         break
             except ValueError as exc:
+                _safe_put({"type": "error", "error": str(exc)})
+            except GrammarMatcherError as exc:
+                print(f"[RDNA-SERVER] ERROR: {exc}", file=sys.stderr, flush=True)
                 _safe_put({"type": "error", "error": str(exc)})
             except Exception as exc:
                 print(f"[RDNA-SERVER] ERROR: Stream producer failed ({type(exc).__name__})", file=sys.stderr, flush=True)
@@ -5163,7 +5202,7 @@ def main() -> int:
     ap.add_argument("--embed-model", default="", help="Optional pure-CPU .remb embedding model for independent /v1/embeddings (0 MiB GPU VRAM)")
     ap.add_argument("--embed-exe", default=str(KIT_DIR / "cpu_embed_engine" / "rdna_embed_cpu.exe"), help="Path to rdna_embed_cpu.exe")
     ap.add_argument("--embed-tokenizer", default="", help="Optional tokenizer.data / tokenizer.json path for --embed-model")
-    ap.add_argument("--embed-threads", type=int, default=8, help="CPU threads for independent embedding daemon (default: 8)")
+    ap.add_argument("--embed-threads", type=int, default=6, help="CPU threads for independent embedding daemon (default: 6; reserves 2 cores for GPU HIP polling)")
     ap.add_argument("--embed-model-id", default="", help="Embedding model ID exposed in /v1/models (default: .remb stem)")
     args = ap.parse_args()
 

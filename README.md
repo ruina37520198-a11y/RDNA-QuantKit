@@ -76,8 +76,8 @@
 Copy-Item .\phrase_rules.example.json .\phrase_rules.json
 .\quickstart.ps1 -Quant Q6-E8 -PhraseRules .\phrase_rules.json
 
-# Optional: also enable pure-CPU Qwen3-Embedding-0.6B (/v1/embeddings, 0 MiB GPU VRAM)
-.\quickstart.ps1 -Quant Q6-E8 -EmbedModel ".\models_embed\Qwen3-Embedding-0.6B-INT8.remb" -EmbedThreads 8
+# Optional: also enable pure-CPU Qwen3-Embedding-0.6B (/v1/embeddings, 0 MiB GPU VRAM; default 6 threads reserves 2 cores for GPU HIP)
+.\quickstart.ps1 -Quant Q6-E8 -EmbedModel ".\models_embed\Qwen3-Embedding-0.6B-INT8.remb" -EmbedThreads 6
 ```
 
 ### Option B — Manual Launch (Already Downloaded Weights / 手動啟動)
@@ -91,7 +91,7 @@ python -m venv server_venv
   -Port 8090 -MaxCtx 16384 -CpuEmbd -NoMtp `
   -PhraseRules ".\phrase_rules.example.json" `
   -EmbedModel ".\models_embed\Qwen3-Embedding-0.6B-INT8.remb" `
-  -EmbedThreads 8
+  -EmbedThreads 6
 ```
 
 ---
@@ -163,20 +163,25 @@ Invoke-RestMethod -Method Put -Uri http://127.0.0.1:8090/v1/phrase-rules `
 | **`Q5_M-E8`** (`--cpu-embd`) | `6.312 GiB` | `5,455.9 MiB` (`+985.2`) | `6,292.4 MiB` | `94.36 tok/s` | **`0.2274` (`-29.1%`)** | **`0.0559` (`-66.7%`)** | **`0.3169` (`-26.4%`)** | `19/20` |
 | **`Q6-E8`** (`--cpu-embd`) | `6.769 GiB` | `5,923.9 MiB` (`+985.2`) | `6,760.4 MiB` | `88.30 tok/s` (`98.6` live No-MTP K=3) | **`0.1566` (`-51.2%`)** | **`0.0288` (`-82.9%`)** | `0.3295` | **`20/20`** |
 
-- **Additional Verified `Q4_M` System Metrics**: Prefill `3,000–4,755 tok/s` (WMMA INT8), 8-slot Host-RAM prefix cache `19–45 ms` (`96.9%` hit), structured tool-calling Direct-FF `153–260 tok/s`, independent 58-task tool-calling audit **`55/58`** (`0` format rejections).
+- **Independent 58-Task Tool Calling Audit (3 Seeds: `42 / 7 / 1`)**:
+  - **`Q6-E8` (`--cpu-embd`)**: **`55 / 55 / 55`** (`0` format rejections, zero cross-seed variance; `88.1 tok/s` warm decode).
+  - **`Q4_M`**: **`55 / 54 / 55`** clean (`95.5–106 tok/s`, fastest daily driver; prefill `3,000–4,755 tok/s`, warm prefix cache `19–45 ms`, Direct-FF structured tool calls `153–260 tok/s`).
+  - **`Q5_M-E8` (`--cpu-embd`)**: `52 / 56 / 53` (`91.3–94.4 tok/s`).
 
 ### 2. Pure-CPU `rdna_embed_cpu.exe` (`Qwen3-Embedding-0.6B-INT8.remb`, Ryzen 7 9800X3D)
 
 | Metric | ONNX Runtime CPU (`model_int8.onnx`) | `rdna_embed_cpu.exe` (Zen 5 AVX-512 VNNI) | Improvement |
 |---|---:|---:|---|
 | **GPU VRAM Usage** | `0 MiB` | **`0 MiB`** | Zero GPU contention |
-| **Cold Load Time** | `546 ms` | **`6.3–28.8 ms`** (mmap) | **`19–86×` faster** |
-| **Fidelity vs Exact FP32 Activations** | `0.8581` (per-seq quant) | **`0.9868`** (per-token quant) | **`10.7×` lower error** (`--per-seq-compat` available) |
-| **Single Query (`39` tok, Prefix-KV hit)** | `18.22 ms` | **`8.86 ms`** (8T) | **`2.06×` faster** |
-| **Batch=32 (`35–65` tok varlen)** | `583 ms` (`18.22 ms/item`) | **`201.8 ms` (`6.31 ms/item`)** (12T) | **`2.89×` faster** (`0.00e+00` single-vs-batch diff) |
-| **Concurrent w/ RX 9070 LLM Streaming** | — | **`98.6 tok/s` GPU + `11.4 ms` single / `7.03 ms/item` batch=16 CPU** | **Zero GPU/CPU stall** |
+| **Cold Load Time** | `546–1,250 ms` | **`6.3–28.8 ms`** (mmap) | **`19–86×` faster** |
+| **Fidelity vs Exact FP32 Activations** | `0.8581` (per-seq quant) | **`0.9868`** (per-token quant) | **`10.7×` lower error** |
+| **Independent 20-Query Retrieval Top-1** | `17/20` (`15.2 ms` single) | **`20/20`** (`8.9–9.7 ms` single w/ Prefix-KV) | **Higher accuracy & `1.6–2.1×` faster** |
+| **Batch Throughput** | `583 ms` (`batch=32`, `18.2 ms/item`) | **`201.8 ms` (`batch=32`), `803 ms` (`batch=1024`)** | **`2.89×` faster** (`0.00e+00` single-vs-batch diff) |
+| **Concurrent w/ RX 9070 LLM (`6` threads, Keep-Alive)** | — | **`9.5 ms` median (`10.7 ms` max) + `0` LLM slowdown** | **Zero GPU/CPU stall** |
 
-- **Automated Verification**: `29/29` server unit/property tests + `73/73` HIP kernel `--unit-test` + `0` VGPR/SGPR spills across all `6,526` kernel instantiations (13 RDNA archs) + concurrent GPU/CPU HTTP E2E PASS.
+> **Migration Note**: Because `rdna_embed_cpu.exe` uses higher-precision per-token dynamic activation quantization (whereas ONNX `model_int8.onnx` uses per-sequence quantization), its embeddings lie closer to exact FP32 but in a distinct vector space (`~0.87` avg cosine vs ONNX; `~0.935` with `--per-seq-compat`). **Re-index existing ONNX vector databases** when switching to `rdna_embed_cpu.exe`.
+
+- **Automated Verification**: `30/30` server unit/property tests (including `maxLength=200/500` ban regression & `GrammarMatcherError` isolation) + `73/73` HIP kernel `--unit-test` + `0` VGPR/SGPR spills across all `6,526` kernel instantiations (13 RDNA archs) + live concurrent GPU/CPU HTTP E2E PASS.
 
 ---
 
