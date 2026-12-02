@@ -45,7 +45,7 @@ import struct
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import BinaryIO, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -56,6 +56,8 @@ if str(KIT_DIR) not in sys.path:
 
 from pack_rdna_gguf import (
     E4M4_BIAS,
+    E4M4_LUT_F32,
+    E4M4_MIDS_F32,
     GGML_TYPE_F32,
     RDNA_TYPE_Q3A,
     RDNA_TYPE_Q3G_PERM,
@@ -160,48 +162,134 @@ def fit_gaussian_codebooks(seed: int = 20261128, device: torch.device = torch.de
     }
 
 
+_E4M4_CACHE: Dict[torch.device, Tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_e4m4_lut(device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Cached exact 256-code E4M4 LUT + 255 linear midpoints on `device`."""
+    pair = _E4M4_CACHE.get(device)
+    if pair is None:
+        lut = torch.from_numpy(E4M4_LUT_F32).to(device=device, dtype=torch.float32)
+        mids = torch.from_numpy(E4M4_MIDS_F32).to(device=device, dtype=torch.float32)
+        pair = (lut, mids)
+        _E4M4_CACHE[device] = pair
+    return pair
+
+
 def quantize_e4m4_tensor(d: torch.Tensor, fixed_t_scale: Optional[float] = None) -> Tuple[torch.Tensor, torch.Tensor, float]:
+    """Exact nearest-value E4M4 encoder across all 256 codes (fixes code 0<->1 false zeroing)."""
     df = d.detach().float().reshape(-1)
     if fixed_t_scale is not None and fixed_t_scale > 0.0:
         t_scale = float(fixed_t_scale)
     else:
         pos = df[df > 1e-12]
         t_scale = max(float(pos.median().item()) if pos.numel() > 0 else 1.0, 1e-12)
-    r = d.detach().float() / t_scale
-    zero_mask = r <= (2.0 ** (-E4M4_BIAS - 0.5))
-    r_safe = torch.clamp(r, min=2.0 ** (-E4M4_BIAS), max=(2.0 ** (15 - E4M4_BIAS)) * (31.0 / 16.0))
-    exp = torch.floor(torch.log2(r_safe))
-    mant = torch.round((r_safe / torch.pow(2.0, exp) - 1.0) * 16.0)
-    carry = mant >= 16.0
-    exp = torch.where(carry, exp + 1.0, exp)
-    mant = torch.where(carry, torch.zeros_like(mant), mant)
-    e_int = torch.clamp(exp + E4M4_BIAS, 0.0, 15.0).to(torch.int32)
-    m_int = torch.clamp(mant, 0.0, 15.0).to(torch.int32)
-    code = torch.where(zero_mask, torch.zeros_like(e_int), (e_int << 4) | m_int)
-    r_deq = torch.where(
-        code == 0,
-        torch.zeros_like(r_safe),
-        torch.pow(2.0, e_int.float() - float(E4M4_BIAS)) * (1.0 + m_int.float() / 16.0),
-    )
+    lut, mids = _get_e4m4_lut(d.device)
+    r = torch.nan_to_num(
+        d.detach().float() / t_scale,
+        nan=0.0,
+        posinf=float(E4M4_LUT_F32[-1]),
+        neginf=0.0,
+    ).clamp(min=0.0)
+    code = torch.bucketize(r, mids)
+    r_deq = lut[code]
     return (r_deq * t_scale).to(d.dtype), code.to(torch.uint8), t_scale
 
 
 @torch.no_grad()
-def quantize_group64_df(
+def _estimate_raw_group_scales(
+    w_rot: torch.Tensor,
+    fmt: str,
+    cb: Dict[str, torch.Tensor],
+    n_iters: int = 1,
+) -> torch.Tensor:
+    """Compute raw per-group scales `d` (row-independent) for streaming global t_scale estimation."""
+    wf = w_rot.detach().float()
+    if fmt in ("rdna_q4a", "rdna_q5a", "rdna_q3a"):
+        qmax = {"rdna_q4a": 15, "rdna_q5a": 31, "rdna_q3a": 7}[fmt]
+        g = wf.reshape(-1, 32)
+        nz = g.abs().amax(dim=1, keepdim=True) > 1e-12
+        mn = g.amin(dim=1, keepdim=True).clamp(max=0.0)
+        mx = g.amax(dim=1, keepdim=True).clamp(min=0.0)
+        d = torch.clamp((mx - mn) / float(qmax), min=1e-8)
+        for _ in range(min(n_iters, 2)):
+            q = torch.clamp(torch.round((g - mn) / d), 0.0, float(qmax))
+            qm = q.mean(dim=1, keepdim=True)
+            gm = g.mean(dim=1, keepdim=True)
+            dq_c = q - qm
+            denom = (dq_c * dq_c).sum(dim=1, keepdim=True)
+            d_new = ((g - gm) * dq_c).sum(dim=1, keepdim=True) / (denom + 1e-12)
+            d = torch.where(denom > 1e-6, torch.clamp(d_new, min=1e-8), d)
+            mn = torch.clamp(gm - d * qm, min=-d * float(qmax), max=torch.zeros_like(d))
+        return torch.where(nz, d, torch.zeros_like(d)).reshape(-1)
+    if fmt == "rdna_q6i":
+        g = wf.reshape(-1, 32)
+        amax = g.abs().amax(dim=1, keepdim=True)
+        nz = amax > 1e-12
+        d = torch.clamp(amax / 31.0, min=1e-8)
+        for _ in range(min(n_iters, 1)):
+            q = torch.clamp(torch.round(g / d), -32.0, 31.0)
+            d = torch.clamp((g * q).sum(dim=1, keepdim=True) / ((q * q).sum(dim=1, keepdim=True) + 1e-12), min=1e-8)
+        return torch.where(nz, d, torch.zeros_like(d)).reshape(-1)
+    if fmt == "rdna_q8i":
+        g = wf.reshape(-1, 64)
+        amax = g.abs().amax(dim=1, keepdim=True)
+        nz = amax > 1e-12
+        return torch.where(nz, torch.clamp(amax / 127.0, min=1e-8), torch.zeros_like(amax)).reshape(-1)
+    if fmt == "rdna_q4i":
+        g = wf.reshape(-1, 64)
+        amax = g.abs().amax(dim=1, keepdim=True)
+        nz = amax > 1e-12
+        d = torch.clamp(amax / 7.0, min=1e-8)
+        for _ in range(min(n_iters, 2)):
+            q = torch.clamp(torch.round(g / d), -7.0, 7.0)
+            d = torch.clamp((g * q).sum(dim=1, keepdim=True) / ((q * q).sum(dim=1, keepdim=True) + 1e-12), min=1e-8)
+        return torch.where(nz, d, torch.zeros_like(d)).reshape(-1)
+    if fmt == "rdna_q3g_perm":
+        lut = torch.tensor(Q3G_LUT_F32, device=wf.device, dtype=torch.float32)
+        mids = torch.tensor(Q3G_MID_F32, device=wf.device, dtype=torch.float32)
+        g = wf.reshape(-1, 64)
+        nz = g.abs().amax(dim=1, keepdim=True) > 1e-12
+        d = torch.clamp(g.abs().amax(dim=1, keepdim=True) / 127.0, min=1e-8)
+        for _ in range(n_iters):
+            qi = torch.bucketize(g / d, mids)
+            q = lut[qi]
+            d = torch.clamp((g * q).sum(dim=1, keepdim=True) / ((q * q).sum(dim=1, keepdim=True) + 1e-12), min=1e-8)
+        return torch.where(nz, d, torch.zeros_like(d)).reshape(-1)
+    if fmt == "rdna_s4_8b":
+        S = (2.0 * cb["s4_8b_b"].float() + 1.0).to(wf.device)
+        Sn2 = (S * S).sum(dim=1)
+        s_rms = math.sqrt(float(Sn2.mean().item()) / 4.0)
+        g = wf.reshape(-1, 16, 4)
+        ag, sg = g.abs(), torch.where(g < 0.0, -1.0, 1.0)
+        d = torch.clamp(torch.sqrt((g * g).mean(dim=(1, 2), keepdim=True)) / s_rms, min=1e-8)
+        for _ in range(n_iters):
+            dots = torch.matmul(ag, S.t())
+            idx = ((d * d) * Sn2[None, None, :] - 2.0 * d * dots).argmin(dim=-1)
+            q = S[idx] * sg
+            d = torch.clamp((g * q).sum(dim=(1, 2), keepdim=True) / ((q * q).sum(dim=(1, 2), keepdim=True) + 1e-12), min=0.0)
+        return d.reshape(-1)
+    raise ValueError(f"Unsupported format: {fmt}")
+
+
+@torch.no_grad()
+def _quantize_group64_df_stats(
     w_rot: torch.Tensor,
     fmt: str,
     cb: Dict[str, torch.Tensor],
     n_iters: int = 2,
     fixed_t_scale: Optional[float] = None,
-) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], float, float]:
-    """Data-free quantization (g=32 for Q4A/Q6I/Q5A/Q3A, g=64 for Q8I/Q4I/Q3G/S4).
-    Returns (codes_np, sc_u8_np, zp_u8_np_or_None, t_scale, rel_rmse)."""
+    joint_search: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], float, float, float]:
+    """Data-free quantization returning exact (codes, sc_u8, zp_u8, t_scale, err_sq_sum, w_sq_sum)."""
     M, K = w_rot.shape
     wf = w_rot.detach().float()
-    w_norm = float(torch.linalg.vector_norm(wf).item()) + 1e-12
+    w_sq_sum = float((wf * wf).sum(dtype=torch.float64).item())
 
     if fmt in ("rdna_q4a", "rdna_q5a", "rdna_q3a"):
         qmax, z_scale = {"rdna_q4a": (15, 8), "rdna_q5a": (31, 4), "rdna_q3a": (7, 16)}[fmt]
+        inv_z_scale = 1.0 / float(z_scale)
+        z_max = qmax * z_scale
         g = wf.reshape(-1, 32)
         amax = g.abs().amax(dim=1, keepdim=True)
         nz = amax > 1e-12
@@ -219,16 +307,65 @@ def quantize_group64_df(
             mn = torch.clamp(gm - d * qm, min=-d * float(qmax), max=torch.zeros_like(d))
         d = torch.where(nz, d, torch.zeros_like(d))
         dq, sc_u8, t_sc = quantize_e4m4_tensor(d, fixed_t_scale=fixed_t_scale)
+        act0 = nz & (sc_u8 > 0)
         dq_safe = torch.clamp(dq, min=1e-12)
         z_u8 = torch.where(
-            nz,
-            torch.clamp(torch.round((-mn / dq_safe) * float(z_scale)), 0.0, float(qmax * z_scale)),
+            act0,
+            torch.clamp(torch.round((-mn / dq_safe) * float(z_scale)), 0.0, float(z_max)),
             torch.zeros_like(dq),
         ).to(torch.uint8)
-        mn_q = -dq * (z_u8.float() / float(z_scale))
-        qi = torch.where(nz, torch.clamp(torch.round((g - mn_q) / dq_safe), 0.0, float(qmax)), torch.zeros_like(g)).to(torch.uint8)
-        wq = ((qi.float() - z_u8.float() / float(z_scale)) * dq).reshape(M, K)
-        rel_rmse = float(torch.linalg.vector_norm(wf - wq).item()) / w_norm
+        mn_q = -dq * (z_u8.float() * inv_z_scale)
+        qi = torch.where(act0, torch.clamp(torch.round((g - mn_q) / dq_safe), 0.0, float(qmax)), torch.zeros_like(g)).to(torch.uint8)
+        wq = (qi.float() - z_u8.float() * inv_z_scale) * dq
+        best_sse = ((g - wq) ** 2).sum(dim=1)
+
+        if joint_search:
+            # A2: Vectorized discrete (sc +/- 1) x (z_u8 +/- 1) + exact-zero integer-ZP candidate search.
+            # Baseline is kept as initial best so per-group SSE is strictly monotonically non-increasing.
+            lut, _ = _get_e4m4_lut(wf.device)
+            sc_base = sc_u8.to(torch.int32)
+            z_base = z_u8.to(torch.int32)
+            best_sc = sc_base.clone()
+            best_z = z_base.clone()
+            best_qi = qi.clone()
+
+            # Build candidate (sc, z) pairs: 8 neighbors around (sc_base, z_base) + nearest integer-ZP snap
+            cand_pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
+            for ds in (-1, 0, 1):
+                sc_c = torch.where(nz, (sc_base + ds).clamp(0, 255), torch.zeros_like(sc_base))
+                for dz in (-1, 0, 1):
+                    if ds == 0 and dz == 0:
+                        continue
+                    z_c = torch.where(nz & (sc_c > 0), (z_base + dz).clamp(0, z_max), torch.zeros_like(z_base))
+                    cand_pairs.append((sc_c, z_c))
+            z_int_snap = torch.clamp(torch.round(z_base.float() * inv_z_scale) * float(z_scale), 0.0, float(z_max)).to(torch.int32)
+            cand_pairs.append((sc_base, torch.where(act0, z_int_snap, torch.zeros_like(z_base))))
+
+            for sc_c, z_c in cand_pairs:
+                act_c = nz & (sc_c > 0)
+                dq_c = lut[sc_c.long()] * float(t_sc)
+                dq_c_safe = torch.clamp(dq_c, min=1e-12)
+                zf_c = z_c.float() * inv_z_scale
+                mn_c = -dq_c * zf_c
+                qi_c = torch.where(
+                    act_c,
+                    torch.clamp(torch.round((g - mn_c) / dq_c_safe), 0.0, float(qmax)),
+                    torch.zeros_like(g),
+                ).to(torch.uint8)
+                wq_c = (qi_c.float() - zf_c) * dq_c
+                sse_c = ((g - wq_c) ** 2).sum(dim=1)
+                better = sse_c < best_sse
+                if bool(better.any().item()):
+                    best_sse = torch.where(better, sse_c, best_sse)
+                    b1 = better[:, None]
+                    best_sc = torch.where(b1, sc_c, best_sc)
+                    best_z = torch.where(b1, z_c, best_z)
+                    best_qi = torch.where(b1, qi_c, best_qi)
+            sc_u8 = best_sc.to(torch.uint8)
+            z_u8 = best_z.to(torch.uint8)
+            qi = best_qi
+
+        err_sq_sum = float(best_sse.sum(dtype=torch.float64).item())
         if fmt == "rdna_q4a":
             qu4 = qi.reshape(M, K // 2, 2)
             packed = (qu4[..., 0] | (qu4[..., 1] << 4)).cpu().numpy()
@@ -241,7 +378,7 @@ def quantize_group64_df(
             B = s[..., 2] | (s[..., 3] << 3) | (((s[..., 6] >> 2) & 0x01010101) << 6) | ((s[..., 7] & 0x01010101) << 7)
             C = s[..., 4] | (s[..., 5] << 3) | (((s[..., 7] >> 1) & 0x03030303) << 6)
             packed = torch.stack([A, B, C], dim=-1).cpu().numpy().astype(np.uint32)
-        return packed, sc_u8.reshape(-1).cpu().numpy(), z_u8.reshape(-1).cpu().numpy(), float(t_sc), rel_rmse
+        return packed, sc_u8.reshape(-1).cpu().numpy(), z_u8.reshape(-1).cpu().numpy(), float(t_sc), err_sq_sum, w_sq_sum
 
     if fmt == "rdna_q6i":
         g = wf.reshape(-1, 32)
@@ -253,23 +390,44 @@ def quantize_group64_df(
             d = torch.clamp((g * q).sum(dim=1, keepdim=True) / ((q * q).sum(dim=1, keepdim=True) + 1e-12), min=1e-8)
         d = torch.where(nz, d, torch.zeros_like(d))
         dq, sc_u8, t_sc = quantize_e4m4_tensor(d, fixed_t_scale=fixed_t_scale)
-        qi = torch.where(nz, torch.clamp(torch.round(g / torch.clamp(dq, min=1e-12)), -32.0, 31.0), torch.zeros_like(g))
-        wq = (qi * dq).reshape(M, K)
-        rel_rmse = float(torch.linalg.vector_norm(wf - wq).item()) / w_norm
+        act0 = nz & (sc_u8 > 0)
+        qi = torch.where(act0, torch.clamp(torch.round(g / torch.clamp(dq, min=1e-12)), -32.0, 31.0), torch.zeros_like(g))
+        best_sse = ((g - qi * dq) ** 2).sum(dim=1)
+        if joint_search:
+            lut, _ = _get_e4m4_lut(wf.device)
+            sc_base = sc_u8.to(torch.int32)
+            best_sc = sc_base.clone()
+            best_qi = qi.clone()
+            for ds in (-1, 1):
+                sc_c = torch.where(nz, (sc_base + ds).clamp(0, 255), torch.zeros_like(sc_base))
+                act_c = nz & (sc_c > 0)
+                dq_c = lut[sc_c.long()] * float(t_sc)
+                qi_c = torch.where(act_c, torch.clamp(torch.round(g / torch.clamp(dq_c, min=1e-12)), -32.0, 31.0), torch.zeros_like(g))
+                sse_c = ((g - qi_c * dq_c) ** 2).sum(dim=1)
+                better = sse_c < best_sse
+                if bool(better.any().item()):
+                    best_sse = torch.where(better, sse_c, best_sse)
+                    b1 = better[:, None]
+                    best_sc = torch.where(b1, sc_c, best_sc)
+                    best_qi = torch.where(b1, qi_c, best_qi)
+            sc_u8 = best_sc.to(torch.uint8)
+            qi = best_qi
+        err_sq_sum = float(best_sse.sum(dtype=torch.float64).item())
         qu6 = (qi + 32.0).to(torch.uint8).reshape(M, K).cpu().numpy()
-        return qu6, sc_u8.reshape(-1).cpu().numpy(), None, float(t_sc), rel_rmse
+        return qu6, sc_u8.reshape(-1).cpu().numpy(), None, float(t_sc), err_sq_sum, w_sq_sum
 
     if fmt == "rdna_q8i":
         g = wf.reshape(-1, 64)
         amax = g.abs().amax(dim=1, keepdim=True)
         nz = amax > 1e-12
-        # Pure symmetric tail-preserving absmax [-127..127] (rel_rmse ~0.0068, 0 tail clipping!)
+        # Pure symmetric tail-preserving absmax [-127..127] (0 tail clipping)
         d = torch.where(nz, torch.clamp(amax / 127.0, min=1e-8), torch.zeros_like(amax))
         dq, sc_u8, t_sc = quantize_e4m4_tensor(d, fixed_t_scale=fixed_t_scale)
-        qi = torch.where(nz, torch.clamp(torch.round(g / torch.clamp(dq, min=1e-8)), -127.0, 127.0), torch.zeros_like(g)).to(torch.int8)
+        act0 = nz & (sc_u8 > 0)
+        qi = torch.where(act0, torch.clamp(torch.round(g / torch.clamp(dq, min=1e-12)), -127.0, 127.0), torch.zeros_like(g)).to(torch.int8)
         wq = (qi.float() * dq).reshape(M, K)
-        rel_rmse = float(torch.linalg.vector_norm(wf - wq).item()) / w_norm
-        return qi.reshape(M, K).cpu().numpy(), sc_u8.reshape(-1).cpu().numpy(), None, float(t_sc), rel_rmse
+        err_sq_sum = float(((wf - wq) ** 2).sum(dtype=torch.float64).item())
+        return qi.reshape(M, K).cpu().numpy(), sc_u8.reshape(-1).cpu().numpy(), None, float(t_sc), err_sq_sum, w_sq_sum
 
     if fmt == "rdna_q4i":
         g = wf.reshape(-1, 64)
@@ -281,35 +439,75 @@ def quantize_group64_df(
             d = torch.clamp((g * q).sum(dim=1, keepdim=True) / ((q * q).sum(dim=1, keepdim=True) + 1e-12), min=1e-8)
         d = torch.where(nz, d, torch.zeros_like(d))
         dq, sc_u8, t_sc = quantize_e4m4_tensor(d, fixed_t_scale=fixed_t_scale)
-        qi = torch.where(nz, torch.clamp(torch.round(g / torch.clamp(dq, min=1e-8)), -7.0, 7.0), torch.zeros_like(g)).to(torch.int8)
-        wq = (qi.float() * dq).reshape(M, K)
-        rel_rmse = float(torch.linalg.vector_norm(wf - wq).item()) / w_norm
+        act0 = nz & (sc_u8 > 0)
+        qi = torch.where(act0, torch.clamp(torch.round(g / torch.clamp(dq, min=1e-12)), -7.0, 7.0), torch.zeros_like(g)).to(torch.int8)
+        best_sse = ((g - qi.float() * dq) ** 2).sum(dim=1)
+        if joint_search:
+            lut, _ = _get_e4m4_lut(wf.device)
+            sc_base = sc_u8.to(torch.int32)
+            best_sc = sc_base.clone()
+            best_qi = qi.clone()
+            for ds in (-1, 1):
+                sc_c = torch.where(nz, (sc_base + ds).clamp(0, 255), torch.zeros_like(sc_base))
+                act_c = nz & (sc_c > 0)
+                dq_c = lut[sc_c.long()] * float(t_sc)
+                qi_c = torch.where(act_c, torch.clamp(torch.round(g / torch.clamp(dq_c, min=1e-12)), -7.0, 7.0), torch.zeros_like(g)).to(torch.int8)
+                sse_c = ((g - qi_c.float() * dq_c) ** 2).sum(dim=1)
+                better = sse_c < best_sse
+                if bool(better.any().item()):
+                    best_sse = torch.where(better, sse_c, best_sse)
+                    b1 = better[:, None]
+                    best_sc = torch.where(b1, sc_c, best_sc)
+                    best_qi = torch.where(b1, qi_c, best_qi)
+            sc_u8 = best_sc.to(torch.uint8)
+            qi = best_qi
+        err_sq_sum = float(best_sse.sum(dtype=torch.float64).item())
         qu4 = (qi + 8).to(torch.uint8).reshape(M, K // 2, 2)
         packed = (qu4[..., 0] | (qu4[..., 1] << 4)).cpu().numpy()
-        return packed, sc_u8.reshape(-1).cpu().numpy(), None, float(t_sc), rel_rmse
+        return packed, sc_u8.reshape(-1).cpu().numpy(), None, float(t_sc), err_sq_sum, w_sq_sum
 
     if fmt == "rdna_q3g_perm":
-        lut = torch.tensor(Q3G_LUT_F32, device=wf.device, dtype=torch.float32)
-        mids = torch.tensor(Q3G_MID_F32, device=wf.device, dtype=torch.float32)
+        lut_q3 = torch.tensor(Q3G_LUT_F32, device=wf.device, dtype=torch.float32)
+        mids_q3 = torch.tensor(Q3G_MID_F32, device=wf.device, dtype=torch.float32)
         g = wf.reshape(-1, 64)
         nz = g.abs().amax(dim=1, keepdim=True) > 1e-12
         d = torch.clamp(g.abs().amax(dim=1, keepdim=True) / 127.0, min=1e-8)
         for _ in range(n_iters):
-            qi = torch.bucketize(g / d, mids)
-            q = lut[qi]
+            qi = torch.bucketize(g / d, mids_q3)
+            q = lut_q3[qi]
             d = torch.clamp((g * q).sum(dim=1, keepdim=True) / ((q * q).sum(dim=1, keepdim=True) + 1e-12), min=1e-8)
         d = torch.where(nz, d, torch.zeros_like(d))
         dq, sc_u8, t_sc = quantize_e4m4_tensor(d, fixed_t_scale=fixed_t_scale)
-        qi = torch.where(nz, torch.bucketize(g / torch.clamp(dq, min=1e-8), mids), torch.full_like(g, 4, dtype=torch.long)).to(torch.int64)
-        wq = (lut[qi] * dq).reshape(M, K)
-        rel_rmse = float(torch.linalg.vector_norm(wf - wq).item()) / w_norm
+        act0 = nz & (sc_u8 > 0)
+        qi = torch.where(act0, torch.bucketize(g / torch.clamp(dq, min=1e-12), mids_q3), torch.full_like(g, 4, dtype=torch.long)).to(torch.int64)
+        best_sse = ((g - lut_q3[qi] * dq) ** 2).sum(dim=1)
+        if joint_search:
+            e4_lut, _ = _get_e4m4_lut(wf.device)
+            sc_base = sc_u8.to(torch.int32)
+            best_sc = sc_base.clone()
+            best_qi = qi.clone()
+            for ds in (-1, 1):
+                sc_c = torch.where(nz, (sc_base + ds).clamp(0, 255), torch.zeros_like(sc_base))
+                act_c = nz & (sc_c > 0)
+                dq_c = e4_lut[sc_c.long()] * float(t_sc)
+                qi_c = torch.where(act_c, torch.bucketize(g / torch.clamp(dq_c, min=1e-12), mids_q3), torch.full_like(g, 4, dtype=torch.long)).to(torch.int64)
+                sse_c = ((g - lut_q3[qi_c] * dq_c) ** 2).sum(dim=1)
+                better = sse_c < best_sse
+                if bool(better.any().item()):
+                    best_sse = torch.where(better, sse_c, best_sse)
+                    b1 = better[:, None]
+                    best_sc = torch.where(b1, sc_c, best_sc)
+                    best_qi = torch.where(b1, qi_c, best_qi)
+            sc_u8 = best_sc.to(torch.uint8)
+            qi = best_qi
+        err_sq_sum = float(best_sse.sum(dtype=torch.float64).item())
         q8x4 = qi.reshape(M, K // 32, 8, 4)
         s = (q8x4[..., 0] | (q8x4[..., 1] << 8) | (q8x4[..., 2] << 16) | (q8x4[..., 3] << 24))
         A = s[..., 0] | (s[..., 1] << 3) | ((s[..., 6] & 0x03030303) << 6)
         B = s[..., 2] | (s[..., 3] << 3) | (((s[..., 6] >> 2) & 0x01010101) << 6) | ((s[..., 7] & 0x01010101) << 7)
         C = s[..., 4] | (s[..., 5] << 3) | (((s[..., 7] >> 1) & 0x03030303) << 6)
         abc = torch.stack([A, B, C], dim=-1).cpu().numpy().astype(np.uint32)
-        return abc, sc_u8.reshape(-1).cpu().numpy(), None, float(t_sc), rel_rmse
+        return abc, sc_u8.reshape(-1).cpu().numpy(), None, float(t_sc), err_sq_sum, w_sq_sum
 
     if fmt == "rdna_s4_8b":
         S = (2.0 * cb["s4_8b_b"].float() + 1.0).to(wf.device)
@@ -327,13 +525,49 @@ def quantize_group64_df(
         dq3 = dq[:, None, None]
         dots = torch.matmul(ag, S.t())
         idx = ((dq3 * dq3) * Sn2[None, None, :] - 2.0 * dq3 * dots).argmin(dim=-1).to(torch.uint8)
-        wq = (S[idx.long()] * sg * dq3).reshape(M, K)
-        rel_rmse = float(torch.linalg.vector_norm(wf - wq).item()) / w_norm
+        best_sse = ((g - S[idx.long()] * sg * dq3) ** 2).sum(dim=(1, 2))
+        if joint_search:
+            e4_lut, _ = _get_e4m4_lut(wf.device)
+            nz1 = g.abs().amax(dim=(1, 2)) > 1e-12
+            sc_base = sc_u8.to(torch.int32)
+            best_sc = sc_base.clone()
+            best_idx = idx.clone()
+            for ds in (-1, 1):
+                sc_c = torch.where(nz1, (sc_base + ds).clamp(0, 255), torch.zeros_like(sc_base))
+                dq_c3 = (e4_lut[sc_c.long()] * float(t_sc))[:, None, None]
+                idx_c = ((dq_c3 * dq_c3) * Sn2[None, None, :] - 2.0 * dq_c3 * dots).argmin(dim=-1).to(torch.uint8)
+                sse_c = ((g - S[idx_c.long()] * sg * dq_c3) ** 2).sum(dim=(1, 2))
+                better = sse_c < best_sse
+                if bool(better.any().item()):
+                    best_sse = torch.where(better, sse_c, best_sse)
+                    best_sc = torch.where(better, sc_c, best_sc)
+                    best_idx = torch.where(better[:, None], idx_c, best_idx)
+            sc_u8 = best_sc.to(torch.uint8)
+            idx = best_idx
+        err_sq_sum = float(best_sse.sum(dtype=torch.float64).item())
         sgn4 = ((g < 0.0).to(torch.uint8) * torch.tensor([1, 2, 4, 8], device=wf.device, dtype=torch.uint8)).sum(dim=-1).to(torch.uint8)
         code8 = (idx | (sgn4 << 4)).reshape(M, K // 4).cpu().numpy()
-        return code8, sc_u8.reshape(-1).cpu().numpy(), None, float(t_sc), rel_rmse
+        return code8, sc_u8.reshape(-1).cpu().numpy(), None, float(t_sc), err_sq_sum, w_sq_sum
 
     raise ValueError(f"Unsupported format: {fmt}")
+
+
+@torch.no_grad()
+def quantize_group64_df(
+    w_rot: torch.Tensor,
+    fmt: str,
+    cb: Dict[str, torch.Tensor],
+    n_iters: int = 2,
+    fixed_t_scale: Optional[float] = None,
+    joint_search: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], float, float]:
+    """Data-free quantization (g=32 for Q4A/Q6I/Q5A/Q3A, g=64 for Q8I/Q4I/Q3G/S4).
+    Returns (codes_np, sc_u8_np, zp_u8_np_or_None, t_scale, rel_rmse)."""
+    codes, sc_u8, zp_u8, t_sc, err_sq_sum, w_sq_sum = _quantize_group64_df_stats(
+        w_rot, fmt, cb, n_iters=n_iters, fixed_t_scale=fixed_t_scale, joint_search=joint_search
+    )
+    rel_rmse = math.sqrt(err_sq_sum) / (math.sqrt(w_sq_sum) + 1e-12)
+    return codes, sc_u8, zp_u8, t_sc, rel_rmse
 
 
 # ============================================================================
@@ -432,6 +666,61 @@ def _detect_lm_prefix(reader: SafetensorsDirReader) -> str:
     raise KeyError("Cannot find embed_tokens.weight in safetensors (tried model.language_model., model.)")
 
 
+def _estimate_global_tscale_streaming(
+    reader: SafetensorsDirReader,
+    key: str,
+    fmt: str,
+    signs_d: torch.Tensor,
+    codebooks: Dict[str, torch.Tensor],
+    device: torch.device,
+    row_chunk: int = 16384,
+    n_bins: int = 2048,
+    log2_min: float = -36.0,
+    log2_max: float = 12.0,
+) -> float:
+    """A5: Full-matrix row-order-invariant streaming log2 histogram median for global t_scale."""
+    M, _ = reader.shape_of(key)
+    hist = np.zeros(n_bins, dtype=np.int64)
+    n_under = 0
+    n_over = 0
+    inv_bw = float(n_bins) / (log2_max - log2_min)
+    for r0 in range(0, M, row_chunk):
+        r1 = min(M, r0 + row_chunk)
+        ws = reader.load_rows(key, r0, r1).to(device=device, dtype=torch.float32)
+        wr = fwht_block(ws * signs_d[None, :], 512)
+        d = _estimate_raw_group_scales(wr, fmt, codebooks, n_iters=1)
+        pos = d[d > 1e-12]
+        if pos.numel() > 0:
+            l2 = torch.log2(pos.to(torch.float64))
+            under_m = l2 < log2_min
+            over_m = l2 >= log2_max
+            n_under += int(under_m.sum().item())
+            n_over += int(over_m.sum().item())
+            in_r = l2[(~under_m) & (~over_m)]
+            if in_r.numel() > 0:
+                bins = torch.floor((in_r - log2_min) * inv_bw).to(torch.int64).clamp(0, n_bins - 1)
+                hist += np.bincount(bins.cpu().numpy(), minlength=n_bins)
+        del ws, wr, d, pos
+
+    total = int(n_under + int(hist.sum()) + n_over)
+    if total == 0:
+        return 1.0
+    target = 0.5 * float(total)
+    if target <= float(n_under):
+        return max(2.0 ** log2_min, 1e-12)
+    if target > float(n_under + int(hist.sum())):
+        return 2.0 ** log2_max
+    rem = target - float(n_under)
+    csum = np.cumsum(hist, dtype=np.int64)
+    b = int(np.searchsorted(csum, rem, side="left"))
+    b = min(max(b, 0), n_bins - 1)
+    prev_c = float(csum[b - 1]) if b > 0 else 0.0
+    cnt_b = max(float(hist[b]), 1.0)
+    frac = min(max((rem - prev_c) / cnt_b, 0.0), 1.0)
+    log2_med = log2_min + (float(b) + frac) * ((log2_max - log2_min) / float(n_bins))
+    return max(float(2.0 ** log2_med), 1e-12)
+
+
 def _quantize_big_2d_chunked(
     reader: SafetensorsDirReader,
     key: str,
@@ -441,45 +730,47 @@ def _quantize_big_2d_chunked(
     device: torch.device,
     row_chunk: int = 16384,
     n_iters: int = 2,
+    joint_search: bool = True,
+    out_stream: Optional[BinaryIO] = None,
+    fixed_g_scale: Optional[float] = None,
 ) -> Tuple[bytes, float, float]:
-    """Quantize large 2D matrix (embed_tokens / lm_head) in row chunks with a single fixed global t_scale (0 renorm drift!)."""
+    """Quantize large 2D matrix (embed_tokens / lm_head) in row chunks:
+    - A5: Full-matrix streaming log2 histogram global t_scale (row-order & chunk-size invariant).
+    - A6: Direct per-chunk layout packing (zero full-matrix code/scale concat peak RAM; streams to `out_stream` if provided).
+    - A4: Exact whole-matrix relative RMSE = sqrt(sum(err^2)) / (sqrt(sum(w^2)) + 1e-12)."""
     M, K = reader.shape_of(key)
-    # Estimate global t_scale from up to 4 evenly spaced 2048-row slices so all chunks share 1 exact E4M4 grid!
-    sample_scales: List[float] = []
-    n_probes = min(4, max(1, M // 2048))
-    for pi in range(n_probes):
-        r0 = (pi * M) // n_probes
-        r1 = min(M, r0 + min(2048, M - r0))
-        ws = reader.load_rows(key, r0, r1).to(device=device, dtype=torch.float32)
-        wr = fwht_block(ws * signs_d[None, :], 512)
-        _, _, _, tsc_p, _ = quantize_group64_df(wr, fmt, codebooks, n_iters=1)
-        if tsc_p > 1e-12:
-            sample_scales.append(tsc_p)
-        del ws, wr
-    g_scale = float(np.median(sample_scales)) if sample_scales else 1.0
+    if fixed_g_scale is not None and fixed_g_scale > 0.0:
+        g_scale = float(fixed_g_scale)
+    else:
+        g_scale = _estimate_global_tscale_streaming(
+            reader, key, fmt, signs_d, codebooks, device, row_chunk=row_chunk
+        )
 
-    codes_chunks: List[np.ndarray] = []
-    sc_chunks: List[np.ndarray] = []
-    zp_chunks: List[np.ndarray] = []
-    rmses: List[float] = []
+    row_bytes = (K // 256) * FMT_INFO[fmt][1]
+    out_buf: Optional[bytearray] = None if out_stream is not None else bytearray(M * row_bytes)
+    total_err_sq = 0.0
+    total_w_sq = 0.0
     for r0 in range(0, M, row_chunk):
         r1 = min(M, r0 + row_chunk)
         w_sub = reader.load_rows(key, r0, r1).to(device=device, dtype=torch.float32)
         w_rot = fwht_block(w_sub * signs_d[None, :], 512)
-        codes, sc_u8, zp_u8, _, rmse = quantize_group64_df(
-            w_rot, fmt, codebooks, n_iters=n_iters, fixed_t_scale=g_scale
+        codes, sc_u8, zp_u8, _, err_sq, w_sq = _quantize_group64_df_stats(
+            w_rot, fmt, codebooks, n_iters=n_iters, fixed_t_scale=g_scale, joint_search=joint_search
         )
-        codes_chunks.append(codes)
-        sc_chunks.append(sc_u8)
-        if zp_u8 is not None:
-            zp_chunks.append(zp_u8)
-        rmses.append(rmse)
-        del w_sub, w_rot
-    sc_all = np.concatenate(sc_chunks, axis=0)
-    codes_all = np.concatenate(codes_chunks, axis=0)
-    zp_all = np.concatenate(zp_chunks, axis=0) if zp_chunks else None
-    _, blob = pack_meta_blob(fmt, codes_all, sc_all, zp_all)
-    return blob, g_scale, float(np.mean(rmses))
+        total_err_sq += err_sq
+        total_w_sq += w_sq
+        _, chunk_blob = pack_meta_blob(fmt, codes, sc_u8, zp_u8)
+        exp_chunk_bytes = (r1 - r0) * row_bytes
+        assert len(chunk_blob) == exp_chunk_bytes, f"Chunk byte mismatch: {len(chunk_blob)} != {exp_chunk_bytes}"
+        if out_stream is not None:
+            out_stream.write(chunk_blob)
+        else:
+            assert out_buf is not None
+            out_buf[r0 * row_bytes : r1 * row_bytes] = chunk_blob
+        del w_sub, w_rot, codes, sc_u8, zp_u8, chunk_blob
+
+    whole_rmse = math.sqrt(total_err_sq) / (math.sqrt(total_w_sq) + 1e-12)
+    return (b"" if out_stream is not None else bytes(out_buf)), g_scale, whole_rmse
 
 
 def _export_mtp_sidecar_if_present(
@@ -614,6 +905,7 @@ def quantize_hf_to_rdna_gguf(
     device_str: str = "cpu",
     n_iters: int = 2,
     export_mtp: bool = True,
+    joint_search: bool = True,
 ) -> Path:
     t_all = time.time()
     explicit_embd_fmt = embd_fmt is not None
@@ -913,18 +1205,33 @@ def quantize_hf_to_rdna_gguf(
                 if kind == "big2d":
                     _, hkey, qfmt = spec
                     t_b = time.time()
-                    blob, g_sc, rmse = _quantize_big_2d_chunked(
-                        reader, hkey, qfmt, signs_t[d_model], codebooks, device, row_chunk=16384, n_iters=n_iters
+                    pos_before = out.tell()
+                    _, g_sc, rmse = _quantize_big_2d_chunked(
+                        reader,
+                        hkey,
+                        qfmt,
+                        signs_t[d_model],
+                        codebooks,
+                        device,
+                        row_chunk=16384,
+                        n_iters=n_iters,
+                        joint_search=joint_search,
+                        out_stream=out,
                     )
+                    written = out.tell() - pos_before
+                    assert written == nbytes, f"Byte size mismatch on {gname}: {written} != {nbytes}"
                     tscale_vals[tscale_idx[gname]] = g_sc
                     rmses_all.append(rmse)
                     print(f"  [BIG2D] {gname:22s} ({qfmt}) | rel_rmse={rmse:.5f} | {time.time()-t_b:.1f}s", flush=True)
+                    blob = None
                 elif kind == "lin2d":
                     _, hkey, qfmt = spec
                     w = reader.load_tensor(hkey).to(device=device, dtype=torch.float32)
                     K_l = int(w.shape[1])
                     w_rot = fwht_block(w * signs_t[K_l][None, :], 512)
-                    codes, sc_u8, zp_u8, t_sc, rmse = quantize_group64_df(w_rot, qfmt, codebooks, n_iters=n_iters)
+                    codes, sc_u8, zp_u8, t_sc, rmse = quantize_group64_df(
+                        w_rot, qfmt, codebooks, n_iters=n_iters, joint_search=joint_search
+                    )
                     _, blob = pack_meta_blob(qfmt, codes, sc_u8, zp_u8)
                     tscale_vals[tscale_idx[gname]] = t_sc
                     rmses_all.append(rmse)
@@ -944,8 +1251,9 @@ def quantize_hf_to_rdna_gguf(
                 else:
                     raise ValueError(kind)
 
-                assert len(blob) == nbytes, f"Byte size mismatch on {gname}: {len(blob)} != {nbytes}"
-                out.write(blob)
+                if blob is not None:
+                    assert len(blob) == nbytes, f"Byte size mismatch on {gname}: {len(blob)} != {nbytes}"
+                    out.write(blob)
 
                 if gname.startswith("blk.") and gname.endswith("post_attention_norm.weight"):
                     il_now = int(gname.split(".")[1])
@@ -1042,6 +1350,7 @@ def main() -> int:
     ap.add_argument("--device", type=str, default="cpu", choices=["cpu", "cuda", "auto"], help="Compute device (default: cpu)")
     ap.add_argument("--threads", type=int, default=0, help="Optional CPU thread cap for torch (0 = default)")
     ap.add_argument("--iters", type=int, default=2, help="Per-group MSE refinement iterations (default: 2)")
+    ap.add_argument("--no-joint-search", action="store_true", help="Disable discrete (sc, zp) joint neighborhood search (A2)")
     ap.add_argument("--no-mtp", action="store_true", help="Skip exporting MTP-Q4I sidecar even if mtp.* exists")
     ap.add_argument("--self-test", action="store_true", help="Run built-in CPU self-test and exit")
     args = ap.parse_args()
@@ -1075,6 +1384,7 @@ def main() -> int:
         device_str=args.device,
         n_iters=args.iters,
         export_mtp=not args.no_mtp,
+        joint_search=not args.no_joint_search,
     )
     return 0
 

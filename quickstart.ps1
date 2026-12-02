@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    One-click Quickstart for RDNA-QuantKit v2.15.0 (Windows x64 + AMD RDNA / ROCm HIP + CPU Embeddings).
+    One-click Quickstart for RDNA-QuantKit v2.16.0 (Windows x64 + AMD RDNA / ROCm HIP + Native DFlash + CPU Embeddings).
 .DESCRIPTION
     1. Creates local Python virtualenv (`server_venv`) and installs `requirements.txt`.
     2. Downloads prebuilt `rdna9070.exe` + `rdna_embed_cpu.exe` + matched ROCm 7 DLLs from GitHub Releases if missing.
     3. Downloads the selected Ornith-1.5-9B RDNA-GGUF (`Q4_M`, `Q5_M-E8`, or `Q6-E8`) from Hugging Face if `-Model` is not provided.
-    4. Starts the OpenAI-compatible resident server (`http://127.0.0.1:8090`), automatically enabling `-CpuEmbd` for `-E8` models.
+    4. Starts the OpenAI-compatible resident server (`http://127.0.0.1:8090`), automatically enabling `-CpuEmbd` for `-E8` models and optional `-DFlash` sidecar acceleration.
 #>
 param(
     [string]$Model          = "",
@@ -13,7 +13,8 @@ param(
     [string]$Quant          = "Q4_M",
     [string]$HfRepo         = "Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M",
     [string]$HfFile         = "",
-    [string]$ReleaseTag     = "v2.15.0",
+    [string]$DFlash         = "",
+    [string]$ReleaseTag     = "v2.16.0",
     [string]$GhRepo         = "ruina37520198-a11y/RDNA-QuantKit",
     [int]$Port              = 8090,
     [int]$MaxCtx            = 16384,
@@ -25,6 +26,7 @@ param(
     [string]$EmbedTokenizer = "",
     [int]$EmbedThreads      = 6,
     [switch]$CpuEmbd,
+    [switch]$NoDFlashAutoK1,
     [switch]$SkipDownload,
     [switch]$NoStart
 )
@@ -197,6 +199,8 @@ $startArgs = @{
     NoMtp  = $true
 }
 if ($useCpuEmbd)              { $startArgs["CpuEmbd"]        = $true }
+if ($DFlash -ne "")           { $startArgs["DFlash"]         = $DFlash }
+if ($NoDFlashAutoK1)          { $startArgs["NoDFlashAutoK1"] = $true }
 if ($PhraseRules -ne "")      { $startArgs["PhraseRules"]    = $PhraseRules }
 if ($RocmBin -ne "")          { $startArgs["RocmBin"]        = $RocmBin }
 if ($EmbedModel -ne "")       { $startArgs["EmbedModel"]     = $EmbedModel; $startArgs["EmbedThreads"] = $EmbedThreads }

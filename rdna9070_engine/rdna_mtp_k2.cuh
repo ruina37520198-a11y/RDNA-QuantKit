@@ -1497,6 +1497,20 @@ struct MTPWorkspace {
         }
     }
 
+    // B12: Single-page async snapshot/restore for per-page CoW checkpoints
+    void snapshot_kv_page_to_host(int page_idx, std::vector<uint8_t> & h_buf, hipStream_t s) const {
+        if (page_idx < 0 || page_idx >= allocated_pages || kv_pg_bytes == 0) { h_buf.clear(); return; }
+        h_buf.resize(kv_pg_bytes);
+        HIP_CHECK(hipMemcpyAsync(h_buf.data(), h_pages[page_idx], kv_pg_bytes, hipMemcpyDeviceToHost, s));
+    }
+
+    void restore_kv_page_from_host(int page_idx, const std::vector<uint8_t> & h_buf, hipStream_t s) {
+        if (page_idx < 0 || !d_page_table || kv_pg_bytes == 0) return;
+        ensure_pages(page_idx + 1);
+        if (h_buf.size() < kv_pg_bytes) return;
+        HIP_CHECK(hipMemcpyAsync(h_pages[page_idx], h_buf.data(), kv_pg_bytes, hipMemcpyHostToDevice, s));
+    }
+
     ~MTPWorkspace() {
         auto dg = [](hipGraph_t & g, hipGraphExec_t & e) {
             if (e) { (void)hipGraphExecDestroy(e); e = nullptr; }

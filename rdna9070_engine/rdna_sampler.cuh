@@ -1,6 +1,9 @@
 #pragma once
+#ifndef RDNA_SAMPLER_HOST_ONLY
 #include <hip/hip_runtime.h>
+#endif
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -8,9 +11,13 @@
 #include <vector>
 
 // ============================================================================
-// RDNA-QuantKit GPU Sampler, 31KB Grammar Bitmask & Lossless MTP2 Rejection Sampling
+// RDNA-QuantKit GPU Sampler, 31KB Grammar Bitmask & Lossless MTP2/MTP3 Rejection Sampling
 //   - Zero 1 MB logit PCIe copies in common path: GPU compacts candidates >= max + T*ln(min_p)
-//     (typically 5-200 tokens = ~1 KB DMA -> exact top_k / top_p / min_p / Leviathan K=2 in <50 us!)
+//     (typically 5-200 tokens = ~1 KB DMA -> exact top_k / top_p / min_p / Leviathan K=2/3 in <50 us!)
+//   - B1: Expected O(|P|+|Q|) open-addressing token-ID index for residual sampling when |Q| > 32
+//         (preserving exact P iteration order and bitwise-identical probabilities/draws!)
+//   - B2: Partial nth_element top-k selection when |cands| > 4 * top_k (preserving exact tie-breaking!)
+//   - B3: Host telemetry tracking compaction overflow rate, candidate counts, and PCIe bytes
 //   - Zero VGPR/SGPR Spill, Zero ScratchSize across all RDNA 1/2/3/3.5/4 targets
 //   - ~0.12 MiB total GPU workspace (pinned host buffers for async DMA)
 // ============================================================================
@@ -39,7 +46,32 @@ struct SparseDist {
     }
 };
 
-// Simple deterministic splitmix64 + xoshiro256** host PRNG (fast, statistical-grade)
+// B3: Compaction & fallback telemetry (zero GPU cost; host counters only)
+struct SamplerTelemetry {
+    uint64_t total_samples        = 0;
+    uint64_t overflow_count       = 0;
+    uint64_t total_cands_sum      = 0;
+    uint32_t max_cands_seen       = 0;
+    uint64_t total_compact_bytes  = 0;
+    uint64_t total_fallback_bytes = 0;
+
+    void reset() {
+        total_samples = 0;
+        overflow_count = 0;
+        total_cands_sum = 0;
+        max_cands_seen = 0;
+        total_compact_bytes = 0;
+        total_fallback_bytes = 0;
+    }
+    double overflow_rate() const {
+        return total_samples ? ((double)overflow_count / (double)total_samples) : 0.0;
+    }
+    double avg_cands() const {
+        return total_samples ? ((double)total_cands_sum / (double)total_samples) : 0.0;
+    }
+};
+
+// Simple deterministic splitmix64 host PRNG (fast, statistical-grade)
 struct FastRng64 {
     uint64_t s = 0x9E3779B97F4A7C15ULL;
     void seed(uint64_t v) { s = v ? v : 0x9E3779B97F4A7C15ULL; }
@@ -54,6 +86,227 @@ struct FastRng64 {
         return (float)(next_u64() >> 40) * (1.0f / 16777216.0f);
     }
 };
+
+// B2: Exact comparator (descending value, ascending token ID tie-break) + partial nth_element top-k
+inline bool rdna_cand_better(const CandPair & a, const CandPair & b) {
+    return (a.val != b.val) ? (a.val > b.val) : (a.id < b.id);
+}
+
+inline void rdna_select_and_sort_top_k(std::vector<CandPair> & cands, int32_t top_k) {
+    if (top_k > 0 && (int)cands.size() > top_k) {
+        if ((int)cands.size() > top_k * 4) {
+            std::nth_element(cands.begin(), cands.begin() + top_k, cands.end(), rdna_cand_better);
+            cands.resize((size_t)top_k);
+            std::sort(cands.begin(), cands.end(), rdna_cand_better);
+            return;
+        }
+        std::sort(cands.begin(), cands.end(), rdna_cand_better);
+        cands.resize((size_t)top_k);
+        return;
+    }
+    std::sort(cands.begin(), cands.end(), rdna_cand_better);
+}
+
+// Pure-host distribution builder shared by GPU finalize_sparse_dist and CPU unit tests
+inline void rdna_build_sparse_dist_from_cands(
+        std::vector<CandPair> & cands,
+        const SamplerConfig & cfg,
+        int32_t fallback_argmax,
+        SparseDist & out_dist) {
+    out_dist.items.clear();
+    if (cfg.temperature <= 0.0f || cands.empty()) {
+        out_dist.items.push_back({fallback_argmax, 1.0f});
+        return;
+    }
+
+    // 1. Exact top_k (uses O(N) nth_element when N > 4*k, preserving exact tie-breaking!)
+    rdna_select_and_sort_top_k(cands, cfg.top_k);
+
+    // 2. Softmax with temperature + exact min_p
+    float inv_t = 1.0f / cfg.temperature;
+    float top_val = cands[0].val;
+    double sum_p = 0.0;
+    size_t keep = 0;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        float rel = expf((cands[i].val - top_val) * inv_t);
+        if (cfg.min_p > 0.0f && i > 0 && rel < cfg.min_p) break;
+        cands[i].val = rel;
+        sum_p += (double)rel;
+        keep = i + 1;
+    }
+    cands.resize(keep);
+    if (sum_p <= 0.0) {
+        out_dist.items.push_back({fallback_argmax, 1.0f});
+        return;
+    }
+    for (auto & c : cands) c.val = (float)((double)c.val / sum_p);
+
+    // 3. Exact top_p (nucleus)
+    if (cfg.top_p > 0.0f && cfg.top_p < 1.0f && cands.size() > 1) {
+        double cum = 0.0;
+        size_t n_keep = 0;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            cum += (double)cands[i].val;
+            n_keep = i + 1;
+            if (cum >= (double)cfg.top_p) break;
+        }
+        cands.resize(n_keep);
+        double norm = 0.0;
+        for (const auto & c : cands) norm += (double)c.val;
+        for (auto & c : cands) c.val = (float)((double)c.val / norm);
+    }
+    out_dist.items = std::move(cands);
+}
+
+// B1: Adaptive O(1)-expected token-ID lookup for SparseDist (linear scan for |Q|<=32, hash index for |Q|>32)
+struct SparseDistLookup {
+    static constexpr size_t  LINEAR_THRESHOLD = 32;
+    static constexpr int32_t EMPTY_KEY        = INT32_MIN;
+
+    const SparseDist * src = nullptr;
+    std::vector<int32_t> keys;
+    std::vector<float>   vals;
+    uint32_t mask = 0;
+    bool use_hash = false;
+
+    explicit SparseDistLookup(const SparseDist & dist, bool force_hash = false) : src(&dist) {
+        const size_t n = dist.items.size();
+        if (!force_hash && n <= LINEAR_THRESHOLD) {
+            use_hash = false;
+            return;
+        }
+        if (n == 0) {
+            use_hash = false;
+            return;
+        }
+        size_t cap = 64;
+        while (cap < n * 2) cap <<= 1;
+        keys.assign(cap, EMPTY_KEY);
+        vals.assign(cap, 0.0f);
+        mask = (uint32_t)(cap - 1);
+        use_hash = true;
+        for (const auto & c : dist.items) {
+            if (c.id == EMPTY_KEY) continue;
+            uint32_t slot = ((uint32_t)c.id * 2654435761u) & mask;
+            while (keys[slot] != EMPTY_KEY) {
+                if (keys[slot] == c.id) break; // preserve first-match semantics of linear scan
+                slot = (slot + 1u) & mask;
+            }
+            if (keys[slot] == EMPTY_KEY) {
+                keys[slot] = c.id;
+                vals[slot] = c.val;
+            }
+        }
+    }
+
+    inline float prob_of(int32_t tid) const {
+        if (!use_hash) return src->prob_of(tid);
+        if (tid == EMPTY_KEY) return src->prob_of(tid);
+        uint32_t slot = ((uint32_t)tid * 2654435761u) & mask;
+        while (true) {
+            int32_t k = keys[slot];
+            if (k == tid) return vals[slot];
+            if (k == EMPTY_KEY) return 0.0f;
+            slot = (slot + 1u) & mask;
+        }
+    }
+};
+
+inline int32_t rdna_draw_from_dist(const SparseDist & dist, FastRng64 & rng) {
+    if (dist.items.empty()) return 0;
+    if (dist.items.size() == 1) return dist.items[0].id;
+    float u = rng.uniform01();
+    double acc = 0.0;
+    for (const auto & c : dist.items) {
+        acc += (double)c.val;
+        if ((double)u <= acc) return c.id;
+    }
+    return dist.items.back().id;
+}
+
+inline int32_t rdna_sample_residual_dist(
+        const SparseDist & pt,
+        const SparseDist & qt,
+        FastRng64 & rng,
+        bool force_hash = false) {
+    SparseDistLookup q_lookup(qt, force_hash);
+    SparseDist resid;
+    resid.items.reserve(pt.items.size());
+    double rsum = 0.0;
+    for (const auto & c : pt.items) {
+        float diff = c.val - q_lookup.prob_of(c.id);
+        if (diff > 0.0f) {
+            resid.items.push_back({c.id, diff});
+            rsum += (double)diff;
+        }
+    }
+    if (rsum > 1e-12) {
+        for (auto & c : resid.items) c.val = (float)((double)c.val / rsum);
+        return rdna_draw_from_dist(resid, rng);
+    }
+    return rdna_draw_from_dist(pt, rng);
+}
+
+// Exact Lossless Leviathan et al. K=2 Rejection Sampling (handles both greedy & stochastic!)
+inline bool rdna_leviathan_verify_k2(
+        int32_t draft_tok,
+        const SparseDist & q_draft,
+        const SparseDist & p0_target,
+        const SparseDist & p1_bonus,
+        FastRng64 & rng,
+        int32_t & out_tv,
+        int32_t & out_tb) {
+    float p0_d = p0_target.prob_of(draft_tok);
+    float q_d  = q_draft.prob_of(draft_tok);
+    bool accept = false;
+    if (q_d <= 0.0f) {
+        accept = false;
+    } else if (p0_d >= q_d) {
+        accept = true;
+    } else {
+        float u = rng.uniform01();
+        accept = (u * q_d <= p0_d);
+    }
+    if (accept) {
+        out_tv = draft_tok;
+        out_tb = rdna_draw_from_dist(p1_bonus, rng);
+        return true;
+    }
+    out_tv = rdna_sample_residual_dist(p0_target, q_draft, rng);
+    out_tb = -1;
+    return false;
+}
+
+// Exact Lossless Leviathan et al. K=3 (2-draft) Rejection Sampling!
+// Returns n_acc in {0, 1, 2} and emits (n_acc + 1) exact target-distributed tokens in out_t0/t1/t2.
+inline int rdna_leviathan_verify_k3(
+        int32_t d1, int32_t d2,
+        const SparseDist & q1, const SparseDist & q2,
+        const SparseDist & p0, const SparseDist & p1, const SparseDist & p2,
+        FastRng64 & rng,
+        int32_t & out_t0, int32_t & out_t1, int32_t & out_t2) {
+    auto check_acc = [&](int32_t tok, const SparseDist & pt, const SparseDist & qt) -> bool {
+        float pv = pt.prob_of(tok), qv = qt.prob_of(tok);
+        if (qv <= 0.0f) return false;
+        if (pv >= qv) return true;
+        return (rng.uniform01() * qv <= pv);
+    };
+    out_t1 = -1; out_t2 = -1;
+    if (!check_acc(d1, p0, q1)) {
+        out_t0 = rdna_sample_residual_dist(p0, q1, rng);
+        return 0;
+    }
+    out_t0 = d1;
+    if (!check_acc(d2, p1, q2)) {
+        out_t1 = rdna_sample_residual_dist(p1, q2, rng);
+        return 1;
+    }
+    out_t1 = d2;
+    out_t2 = rdna_draw_from_dist(p2, rng);
+    return 2;
+}
+
+#ifndef RDNA_SAMPLER_HOST_ONLY
 
 // 1. Apply repeat / frequency / presence penalties to deduplicated recent token IDs (< 2 us)
 __global__ __launch_bounds__(256, 4)
@@ -246,6 +499,7 @@ struct SamplerWorkspace {
 
     // Fallback full-vocab buffer only allocated if compaction ever overflows MAX_CANDS
     std::vector<float> h_full_fallback;
+    SamplerTelemetry telemetry;
 
     void init(int vocab) {
         n_vocab = vocab;
@@ -401,6 +655,11 @@ struct SamplerWorkspace {
         }
         int cnt = h_cnt2[slot];
         float max_l = h_max2[slot];
+        telemetry.total_samples++;
+        if (cnt > 0) {
+            telemetry.total_cands_sum += (uint64_t)cnt;
+            if ((uint32_t)cnt > telemetry.max_cands_seen) telemetry.max_cands_seen = (uint32_t)cnt;
+        }
         std::vector<CandPair> cands;
         if (cnt <= 0) {
             out_dist.items.push_back({out_argmax, 1.0f});
@@ -412,10 +671,13 @@ struct SamplerWorkspace {
                 HIP_CHECK(hipMemcpyAsync(hc, dc, (size_t)cnt * sizeof(CandPair), hipMemcpyDeviceToHost, s));
                 HIP_CHECK(hipStreamSynchronize(s));
             }
+            telemetry.total_compact_bytes += (uint64_t)cnt * sizeof(CandPair);
             cands.assign(hc, hc + cnt);
         } else {
             // Rare overflow (e.g. very high temp + min_p=0): exact full-buffer fallback
             int n_elems = (h_tile_ids_opt && n_sub_opt > 0) ? n_sub_opt : n_vocab;
+            telemetry.overflow_count++;
+            telemetry.total_fallback_bytes += (uint64_t)n_elems * sizeof(float);
             h_full_fallback.resize(n_elems);
             HIP_CHECK(hipMemcpy(h_full_fallback.data(), d_logits, (size_t)n_elems * sizeof(float), hipMemcpyDeviceToHost));
             cands.reserve(4096);
@@ -428,70 +690,13 @@ struct SamplerWorkspace {
                 }
             }
         }
-        if (cands.empty()) {
-            out_dist.items.push_back({out_argmax, 1.0f});
-            return;
-        }
-
-        // Exact descending sort (typically 5-200 items -> < 5 us!)
-        std::sort(cands.begin(), cands.end(), [](const CandPair & a, const CandPair & b) {
-            return (a.val != b.val) ? (a.val > b.val) : (a.id < b.id);
-        });
-
-        // 1. Exact top_k
-        if (cfg.top_k > 0 && (int)cands.size() > cfg.top_k) {
-            cands.resize(cfg.top_k);
-        }
-
-        // 2. Softmax with temperature + exact min_p
-        float inv_t = 1.0f / cfg.temperature;
-        float top_val = cands[0].val;
-        double sum_p = 0.0;
-        size_t keep = 0;
-        for (size_t i = 0; i < cands.size(); ++i) {
-            float rel = expf((cands[i].val - top_val) * inv_t);
-            if (cfg.min_p > 0.0f && i > 0 && rel < cfg.min_p) break;
-            cands[i].val = rel;
-            sum_p += (double)rel;
-            keep = i + 1;
-        }
-        cands.resize(keep);
-        if (sum_p <= 0.0) {
-            out_dist.items.push_back({out_argmax, 1.0f});
-            return;
-        }
-        for (auto & c : cands) c.val = (float)((double)c.val / sum_p);
-
-        // 3. Exact top_p (nucleus)
-        if (cfg.top_p > 0.0f && cfg.top_p < 1.0f && cands.size() > 1) {
-            double cum = 0.0;
-            size_t n_keep = 0;
-            for (size_t i = 0; i < cands.size(); ++i) {
-                cum += (double)cands[i].val;
-                n_keep = i + 1;
-                if (cum >= (double)cfg.top_p) break;
-            }
-            cands.resize(n_keep);
-            double norm = 0.0;
-            for (const auto & c : cands) norm += (double)c.val;
-            for (auto & c : cands) c.val = (float)((double)c.val / norm);
-        }
-        out_dist.items = std::move(cands);
+        rdna_build_sparse_dist_from_cands(cands, cfg, out_argmax, out_dist);
     }
 
     static int32_t draw_from_dist(const SparseDist & dist, FastRng64 & rng) {
-        if (dist.items.empty()) return 0;
-        if (dist.items.size() == 1) return dist.items[0].id;
-        float u = rng.uniform01();
-        double acc = 0.0;
-        for (const auto & c : dist.items) {
-            acc += (double)c.val;
-            if ((double)u <= acc) return c.id;
-        }
-        return dist.items.back().id;
+        return rdna_draw_from_dist(dist, rng);
     }
 
-    // Exact Lossless Leviathan et al. K=2 Rejection Sampling (handles both greedy & stochastic!)
     static bool leviathan_verify_k2(
             int32_t draft_tok,
             const SparseDist & q_draft,
@@ -500,83 +705,17 @@ struct SamplerWorkspace {
             FastRng64 & rng,
             int32_t & out_tv,
             int32_t & out_tb) {
-        float p0_d = p0_target.prob_of(draft_tok);
-        float q_d  = q_draft.prob_of(draft_tok);
-        bool accept = false;
-        if (q_d <= 0.0f) {
-            accept = false;
-        } else if (p0_d >= q_d) {
-            accept = true;
-        } else {
-            float u = rng.uniform01();
-            accept = (u * q_d <= p0_d);
-        }
-        if (accept) {
-            out_tv = draft_tok;
-            out_tb = draw_from_dist(p1_bonus, rng);
-            return true;
-        }
-        // Rejected: sample exact residual norm(max(0, p0 - q))
-        SparseDist resid;
-        resid.items.reserve(p0_target.items.size());
-        double rsum = 0.0;
-        for (const auto & c : p0_target.items) {
-            float diff = c.val - q_draft.prob_of(c.id);
-            if (diff > 0.0f) {
-                resid.items.push_back({c.id, diff});
-                rsum += (double)diff;
-            }
-        }
-        if (rsum > 1e-12) {
-            for (auto & c : resid.items) c.val = (float)((double)c.val / rsum);
-            out_tv = draw_from_dist(resid, rng);
-        } else {
-            out_tv = draw_from_dist(p0_target, rng);
-        }
-        out_tb = -1;
-        return false;
+        return rdna_leviathan_verify_k2(draft_tok, q_draft, p0_target, p1_bonus, rng, out_tv, out_tb);
     }
 
-    // Exact Lossless Leviathan et al. K=3 (2-draft) Rejection Sampling!
-    // Returns n_acc in {0, 1, 2} and emits (n_acc + 1) exact target-distributed tokens in out_t0/t1/t2.
     static int leviathan_verify_k3(
             int32_t d1, int32_t d2,
             const SparseDist & q1, const SparseDist & q2,
             const SparseDist & p0, const SparseDist & p1, const SparseDist & p2,
             FastRng64 & rng,
             int32_t & out_t0, int32_t & out_t1, int32_t & out_t2) {
-        auto sample_resid = [&](const SparseDist & pt, const SparseDist & qt) -> int32_t {
-            SparseDist resid;
-            resid.items.reserve(pt.items.size());
-            double rsum = 0.0;
-            for (const auto & c : pt.items) {
-                float diff = c.val - qt.prob_of(c.id);
-                if (diff > 0.0f) { resid.items.push_back({c.id, diff}); rsum += (double)diff; }
-            }
-            if (rsum > 1e-12) {
-                for (auto & c : resid.items) c.val = (float)((double)c.val / rsum);
-                return draw_from_dist(resid, rng);
-            }
-            return draw_from_dist(pt, rng);
-        };
-        auto check_acc = [&](int32_t tok, const SparseDist & pt, const SparseDist & qt) -> bool {
-            float pv = pt.prob_of(tok), qv = qt.prob_of(tok);
-            if (qv <= 0.0f) return false;
-            if (pv >= qv) return true;
-            return (rng.uniform01() * qv <= pv);
-        };
-        out_t1 = -1; out_t2 = -1;
-        if (!check_acc(d1, p0, q1)) {
-            out_t0 = sample_resid(p0, q1);
-            return 0;
-        }
-        out_t0 = d1;
-        if (!check_acc(d2, p1, q2)) {
-            out_t1 = sample_resid(p1, q2);
-            return 1;
-        }
-        out_t1 = d2;
-        out_t2 = draw_from_dist(p2, rng);
-        return 2;
+        return rdna_leviathan_verify_k3(d1, d2, q1, q2, p0, p1, p2, rng, out_t0, out_t1, out_t2);
     }
 };
+
+#endif // RDNA_SAMPLER_HOST_ONLY

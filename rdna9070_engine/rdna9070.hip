@@ -456,6 +456,26 @@ struct InferenceState {
         }
     }
 
+    // B12: Single-page async snapshot/restore for per-page CoW checkpoints (caller syncs stream once)
+    void snapshot_fa_kv_page_to_host(int page_idx, std::vector<uint8_t> & h_buf) const {
+        if (page_idx < 0 || page_idx >= allocated_pages) { h_buf.clear(); return; }
+        size_t pg_b = kv_page_bytes();
+        h_buf.resize((size_t)n_fa_layers * pg_b);
+        for (int i = 0; i < n_fa_layers; ++i) {
+            HIP_CHECK(hipMemcpyAsync(h_buf.data() + (size_t)i * pg_b, h_pages[i][page_idx], pg_b, hipMemcpyDeviceToHost, stream));
+        }
+    }
+
+    void restore_fa_kv_page_from_host(int page_idx, const std::vector<uint8_t> & h_buf) {
+        if (page_idx < 0) return;
+        ensure_pages(page_idx + 1);
+        size_t pg_b = kv_page_bytes();
+        if (h_buf.size() < (size_t)n_fa_layers * pg_b) return;
+        for (int i = 0; i < n_fa_layers; ++i) {
+            HIP_CHECK(hipMemcpyAsync(h_pages[i][page_idx], h_buf.data() + (size_t)i * pg_b, pg_b, hipMemcpyHostToDevice, stream));
+        }
+    }
+
     ~InferenceState() {
         if (graph_exec) (void)hipGraphExecDestroy(graph_exec);
         if (graph) (void)hipGraphDestroy(graph);
@@ -466,12 +486,17 @@ struct InferenceState {
     }
 };
 
+#include "rdna_dflash.cuh"
+
 struct StageProfile {
     float embed_us = 0, norm_fwht_us = 0, qkv_us = 0, gdn_us = 0, fa_us = 0;
     float out_proj_us = 0, ffn_gu_us = 0, ffn_down_us = 0, lm_head_us = 0, argmax_us = 0;
 };
 
-static void dispatch_forward_pass(const RDNAModel & m, InferenceState & st, const RDNAArchInfo & arch, bool record_tok, bool do_argmax, StageProfile * prof) {
+static void dispatch_forward_pass(
+        const RDNAModel & m, InferenceState & st, const RDNAArchInfo & arch,
+        bool record_tok, bool do_argmax, StageProfile * prof,
+        const DFlashK1Capture * k1_cap = nullptr) {
     hipStream_t s = st.stream;
     int cu = arch.cu_count;
     struct Ev { hipEvent_t e0, e1; float * acc; };
@@ -616,6 +641,13 @@ static void dispatch_forward_pass(const RDNAModel & m, InferenceState & st, cons
         tic();
         dispatch_rdna_gemv<GEMV_ADD_RESIDUAL>(lw.ffn_down, st.d_q8_ff, m, st.d_x, st.d_splitk_part, cu, s);
         toc(prof ? &prof->ffn_down_us : nullptr);
+
+        if (k1_cap && k1_cap->layer_to_slot && k1_cap->layer_to_slot[il] >= 0) {
+            int d4 = m.n_embd >> 2;
+            dflash_k1_capture_hidden_kernel<<<(d4 + 255) / 256, 256, 0, s>>>(
+                st.d_x, k1_cap->d_ctx_hidden, st.d_step, k1_cap->max_slots,
+                m.n_embd, k1_cap->n_capture_layers, k1_cap->layer_to_slot[il]);
+        }
     }
 
     // Output norm + LM head
@@ -653,7 +685,8 @@ struct PrefillProfile {
 
 static void dispatch_prefill_chunk(
         const RDNAModel & m, InferenceState & st, const RDNAArchInfo & arch, PrefillWorkspace & pw,
-        const int32_t * d_toks, int N, int pos0, bool compute_last_logits, PrefillProfile * pprof = nullptr) {
+        const int32_t * d_toks, int N, int pos0, bool compute_last_logits, PrefillProfile * pprof = nullptr,
+        const DFlashVerifyHook * df_hook = nullptr) {
     hipStream_t s = st.stream;
     struct Ev { hipEvent_t e0, e1; float * acc; };
     std::vector<Ev> evs;
@@ -703,6 +736,11 @@ static void dispatch_prefill_chunk(
             toc(pprof ? &pprof->gdn_ab_ms : nullptr);
 
             tic();
+            if (df_hook && df_hook->record_gdn) {
+                HIP_CHECK(hipMemcpyAsync(df_hook->d_rec_qkv[gdn_idx],  pw.d_gdn_qkv,  (size_t)N * m.gdn_conv_channels * 4, hipMemcpyDeviceToDevice, s));
+                HIP_CHECK(hipMemcpyAsync(df_hook->d_rec_g[gdn_idx],    pw.d_gdn_g,    (size_t)N * m.gdn_num_v_heads * 4,   hipMemcpyDeviceToDevice, s));
+                HIP_CHECK(hipMemcpyAsync(df_hook->d_rec_beta[gdn_idx], pw.d_gdn_beta, (size_t)N * m.gdn_num_v_heads * 4,   hipMemcpyDeviceToDevice, s));
+            }
             batched_gdn_conv1d_silu_qk_l2_kernel<<<dim3(m.gdn_conv_channels / 128, N), 128, 0, s>>>(
                 pw.d_gdn_qkv, lw.ssm_conv1d, st.d_conv_states[gdn_idx], pw.d_gdn_qkv_conv,
                 m.gdn_conv_channels, 2 * m.gdn_num_k_heads, N, m.rms_eps);
@@ -757,7 +795,7 @@ static void dispatch_prefill_chunk(
                 batched_fa_qknorm_rope_kvstore_kernel<KVK><<<dim3(m.n_head + m.n_head_kv, N), 32, 0, s>>>(
                     pw.d_fa_q, pw.d_fa_k, pw.d_fa_v, lw.attn_q_norm, lw.attn_k_norm, pos0, pw.d_fa_q_rot,
                     st.d_page_tables[fa_idx], m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
-                if (arch.has_hw_fp8 && N >= 16) {
+                if (arch.has_hw_fp8 && N >= 16 && !df_hook) {
                     if ((gqa % 6) == 0) {
                         batched_fa_causal_prefill_wmma_rdna4_kernel<KVK, 6, 2><<<dim3(m.n_head / 6, (N + 31) / 32), 384, 0, s>>>(
                             pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N);
@@ -817,9 +855,22 @@ static void dispatch_prefill_chunk(
         tic();
         dispatch_rdna_gemm(lw.ffn_down, m, pw, pw.d_x, N, true, s);
         toc(pprof ? &pprof->ffn_down_ms : nullptr);
+
+        if (df_hook && df_hook->capture_hidden && df_hook->layer_to_slot && df_hook->layer_to_slot[il] >= 0) {
+            int slot = df_hook->layer_to_slot[il];
+            int d4 = m.n_embd >> 2;
+            dflash_capture_hidden_kernel<<<dim3((d4 + 255) / 256, N), 256, 0, s>>>(
+                pw.d_x, df_hook->d_ctx_hidden, N, m.n_embd, df_hook->n_capture_layers, slot);
+        }
     }
 
-    if (compute_last_logits) {
+    if (df_hook && df_hook->all_logits && df_hook->d_verify_logits) {
+        tic();
+        batched_rmsnorm_scale_kernel<false><<<N, 256, 0, s>>>(pw.d_x, m.output_norm, nullptr, pw.d_rms_scales, m.n_embd, m.rms_eps);
+        prepare_rotated_x_prefill<true>(pw.d_x, m.output_norm, m.signs_embd, pw.d_rms_scales, pw, N, m.n_embd, s);
+        dispatch_rdna_gemm(m.output_head, m, pw, df_hook->d_verify_logits, N, false, s);
+        toc(pprof ? &pprof->lm_head_ms : nullptr);
+    } else if (compute_last_logits) {
         tic();
         const float * x_last = pw.d_x + (size_t)(N - 1) * m.n_embd;
         rmsnorm_scale_generic_kernel<false><<<1, 256, 0, s>>>(x_last, m.output_norm, nullptr, st.d_rms_scale, m.n_embd, m.rms_eps);
@@ -835,6 +886,329 @@ static void dispatch_prefill_chunk(
             (void)hipEventDestroy(r.e0); (void)hipEventDestroy(r.e1);
         }
     }
+}
+
+static void run_dflash_generate(
+        const RDNAModel & model, const RDNADFlashModel & df, InferenceState & st,
+        const RDNAArchInfo & arch, PrefillWorkspace & pw, DFlashWorkspace & dw,
+        const std::vector<int32_t> & prompt_tokens, int n_predict,
+        const std::vector<int32_t> & stop_ids, const DFlashConfig & cfg,
+        std::vector<int32_t> & out_toks, int & stopped_eos_id, DFlashStats & stats,
+        int override_max_k = -1) {
+    hipStream_t s = st.stream;
+    out_toks.clear();
+    out_toks.reserve(n_predict);
+    stopped_eos_id = -1;
+    stats = DFlashStats{};
+
+    int n_prompt = (int)prompt_tokens.size();
+    int eff_max_k = (override_max_k > 0) ? override_max_k : std::min(cfg.max_k, df.block_size);
+    int need_pages = (n_prompt + n_predict + df.block_size + KV_PAGE_SIZE + 4) / KV_PAGE_SIZE;
+    st.ensure_pages(need_pages);
+    st.reset(model);
+    dw.reset();
+
+    auto is_stop_tok = [&](int32_t t) -> bool {
+        return std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end();
+    };
+
+    int32_t * d_ptoks = nullptr;
+    HIP_CHECK(hipMalloc(&d_ptoks, (size_t)std::max(1, n_prompt) * 4));
+    HIP_CHECK(hipMemcpy(d_ptoks, prompt_tokens.data(), (size_t)n_prompt * 4, hipMemcpyHostToDevice));
+
+    // 1. Prompt Prefill + Chunked 8-Layer Target Hidden Ingestion into Draft KV
+    auto tp0 = std::chrono::high_resolution_clock::now();
+    for (int pos0 = 0; pos0 < n_prompt; pos0 += DFlashWorkspace::FC_CHUNK) {
+        int take = std::min(DFlashWorkspace::FC_CHUNK, n_prompt - pos0);
+        bool is_last = (pos0 + take >= n_prompt);
+        DFlashVerifyHook phook;
+        phook.layer_to_slot = dw.h_layer_to_slot.data();
+        phook.n_capture_layers = (int)df.target_layer_ids.size();
+        phook.d_ctx_hidden = dw.d_ctx_hidden;
+        phook.capture_hidden = (eff_max_k > 1);
+        dispatch_prefill_chunk(model, st, arch, pw, d_ptoks + pos0, take, pos0, is_last, nullptr, &phook);
+        if (eff_max_k > 1) {
+            dispatch_dflash_ingest_context(model, df, pw, dw, dw.d_ctx_hidden, take, pos0, s);
+        }
+    }
+    dflash_logits_argmax_lse_stage1_kernel<<<dim3(256, 1), 256, 0, s>>>(
+        st.d_logits, model.n_vocab, dw.d_part_m, dw.d_part_l, dw.d_part_idx);
+    dflash_logits_argmax_lse_stage2_kernel<<<1, 256, 0, s>>>(
+        dw.d_part_m, dw.d_part_l, dw.d_part_idx, 256, dw.d_out_toks, nullptr);
+    HIP_CHECK(hipMemcpyAsync(dw.h_toks_pin, dw.d_out_toks, 4, hipMemcpyDeviceToHost, s));
+    HIP_CHECK(hipStreamSynchronize(s));
+    HIP_CHECK(hipFree(d_ptoks));
+    stats.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp0).count();
+
+    int32_t first_tok = dw.h_toks_pin[0];
+    if (!stop_ids.empty() && is_stop_tok(first_tok)) {
+        stopped_eos_id = first_tok;
+        return;
+    }
+    if (n_predict > 0) out_toks.push_back(first_tok);
+    if ((int)out_toks.size() >= n_predict) return;
+
+    // 2. Lossless DFlash Block-Diffusion Speculative Decode Loop (+ Automatic Graphed K=1 Circuit Breaker)
+    auto ensure_k1_graph = [&]() {
+        if (dw.k1_graph_exec) return;
+        DFlashK1Capture k1c;
+        k1c.layer_to_slot = dw.h_layer_to_slot.data();
+        k1c.n_capture_layers = (int)df.target_layer_ids.size();
+        k1c.max_slots = DFlashWorkspace::FC_CHUNK;
+        k1c.d_ctx_hidden = dw.d_ctx_hidden;
+        HIP_CHECK(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal));
+        dispatch_forward_pass(model, st, arch, true, true, nullptr, &k1c);
+        HIP_CHECK(hipStreamEndCapture(s, &dw.k1_graph));
+        HIP_CHECK(hipGraphInstantiate(&dw.k1_graph_exec, dw.k1_graph, nullptr, nullptr, 0));
+    };
+    if (cfg.auto_k1 && eff_max_k > 1) ensure_k1_graph();
+
+    int start = n_prompt;
+    int32_t cur_tok = first_tok;
+    bool stopped = false;
+    float ema_tau = 2.5f;
+    int df_streak = 0;
+    std::vector<int32_t> draft_toks(df.block_size, 0);
+    std::vector<int32_t> block_ids(df.block_size, 0);
+
+    while ((int)out_toks.size() < n_predict && !stopped) {
+        int need_more = n_predict - (int)out_toks.size();
+
+        // Automatic Circuit Breaker: when rolling acceptance rate drops below breakeven (e.g. high-entropy
+        // casual zh-TW prose), seamlessly burst in Graphed K=1 (~105 tok/s) while capturing 8-layer target
+        // hidden states inside the hipGraph for 0-recompute Draft KV sync!
+        if (cfg.auto_k1 && eff_max_k > 1 && df_streak >= 6 && ema_tau < cfg.k1_tau_thresh && need_more >= 4) {
+            int burst = std::min({cfg.k1_burst, DFlashWorkspace::FC_CHUNK, st.max_out_toks, need_more});
+            int32_t zero_step = 0;
+            auto tk1_0 = std::chrono::high_resolution_clock::now();
+            HIP_CHECK(hipMemcpyAsync(st.d_tok,  &cur_tok,   4, hipMemcpyHostToDevice, s));
+            HIP_CHECK(hipMemcpyAsync(st.d_pos,  &start,     4, hipMemcpyHostToDevice, s));
+            HIP_CHECK(hipMemcpyAsync(st.d_step, &zero_step, 4, hipMemcpyHostToDevice, s));
+            int k1_done = 0;
+            while (k1_done < burst && !stopped) {
+                int sub = std::min({8, dw.max_block, burst - k1_done});
+                for (int j = 0; j < sub; ++j) {
+                    HIP_CHECK(hipGraphLaunch(dw.k1_graph_exec, s));
+                }
+                HIP_CHECK(hipMemcpyAsync(dw.h_toks_pin, st.d_out_toks + k1_done, (size_t)sub * 4, hipMemcpyDeviceToHost, s));
+                HIP_CHECK(hipStreamSynchronize(s));
+                for (int j = 0; j < sub; ++j) {
+                    int32_t next_t = dw.h_toks_pin[j];
+                    k1_done++;
+                    if (!stop_ids.empty() && is_stop_tok(next_t)) {
+                        stopped_eos_id = next_t;
+                        stopped = true;
+                        break;
+                    }
+                    out_toks.push_back(next_t);
+                    stats.total_produced++;
+                    stats.k1_fallback_toks++;
+                    if ((int)out_toks.size() >= n_predict) break;
+                }
+                if ((int)out_toks.size() >= n_predict) break;
+            }
+            if (!stopped && (int)out_toks.size() < n_predict && k1_done > 0) {
+                dispatch_dflash_ingest_context(model, df, pw, dw, dw.d_ctx_hidden, k1_done, start, s);
+                HIP_CHECK(hipStreamSynchronize(s));
+            }
+            stats.k1_fallback_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tk1_0).count();
+            if (!stopped && (int)out_toks.size() < n_predict) {
+                cur_tok = out_toks.back();
+                start += k1_done;
+                df_streak = 0;
+                ema_tau = 1.75f;
+            }
+            continue;
+        }
+
+        int K_draft = std::min({eff_max_k, df.block_size, need_more});
+        int K_verify = 1;
+        block_ids[0] = cur_tok;
+
+        if (K_draft > 1) {
+            auto td0 = std::chrono::high_resolution_clock::now();
+            K_verify = dispatch_dflash_draft_block(
+                model, df, pw, dw, cur_tok, start, K_draft, cfg,
+                draft_toks.data(), nullptr, s);
+            stats.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - td0).count();
+            for (int i = 1; i < K_verify; ++i) block_ids[i] = draft_toks[i - 1];
+        }
+
+        // Snapshot GDN state before verify block (if K_verify > 1)
+        auto tv0 = std::chrono::high_resolution_clock::now();
+        if (K_verify > 1) dispatch_dflash_snapshot_gdn(st, dw, s);
+
+        HIP_CHECK(hipMemcpyAsync(dw.d_block_toks, block_ids.data(), (size_t)K_verify * 4, hipMemcpyHostToDevice, s));
+        DFlashVerifyHook vhook;
+        vhook.layer_to_slot = dw.h_layer_to_slot.data();
+        vhook.n_capture_layers = (int)df.target_layer_ids.size();
+        vhook.d_ctx_hidden = dw.d_ctx_hidden;
+        vhook.capture_hidden = (eff_max_k > 1);
+        vhook.record_gdn = (K_verify > 1);
+        vhook.d_rec_qkv  = dw.d_rec_qkv.data();
+        vhook.d_rec_g    = dw.d_rec_g.data();
+        vhook.d_rec_beta = dw.d_rec_beta.data();
+        vhook.all_logits = true;
+        vhook.d_verify_logits = dw.d_verify_logits;
+
+        dispatch_prefill_chunk(model, st, arch, pw, dw.d_block_toks, K_verify, start, false, nullptr, &vhook);
+        dflash_logits_argmax_lse_stage1_kernel<<<dim3(256, K_verify), 256, 0, s>>>(
+            dw.d_verify_logits, model.n_vocab, dw.d_part_m, dw.d_part_l, dw.d_part_idx);
+        dflash_logits_argmax_lse_stage2_kernel<<<K_verify, 256, 0, s>>>(
+            dw.d_part_m, dw.d_part_l, dw.d_part_idx, 256, dw.d_out_toks, nullptr);
+        HIP_CHECK(hipMemcpyAsync(dw.h_toks_pin, dw.d_out_toks, (size_t)K_verify * 4, hipMemcpyDeviceToHost, s));
+        HIP_CHECK(hipStreamSynchronize(s));
+        stats.verify_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tv0).count();
+
+        int acc = 0;
+        while (acc < K_verify - 1 && block_ids[1 + acc] == dw.h_toks_pin[acc]) acc++;
+        int32_t bonus = dw.h_toks_pin[acc];
+
+        int produced = std::min(acc + 1, need_more);
+        int emitted_now = 0;
+        for (int k = 0; k < produced; ++k) {
+            int32_t tok_k = (k < acc) ? block_ids[1 + k] : bonus;
+            if (!stop_ids.empty() && is_stop_tok(tok_k)) {
+                stopped_eos_id = tok_k;
+                stopped = true;
+                produced = k + 1;
+                break;
+            }
+            out_toks.push_back(tok_k);
+            emitted_now++;
+        }
+
+        stats.steps++;
+        stats.total_produced += emitted_now;
+        stats.total_verify_toks += K_verify;
+        int hbin = std::min(32, std::max(1, produced));
+        stats.hist[hbin]++;
+        ema_tau = 0.75f * ema_tau + 0.25f * (float)produced;
+        df_streak++;
+
+        if ((int)out_toks.size() >= n_predict || stopped) break;
+
+        // Bit-exact GDN rollback + replay when produced < K_verify, and ingest accepted hidden states into Draft KV
+        auto tr0 = std::chrono::high_resolution_clock::now();
+        if (produced < K_verify) {
+            dispatch_dflash_rollback_gdn(model, st, pw, dw, produced, K_verify, s);
+        }
+        if (eff_max_k > 1) {
+            dispatch_dflash_ingest_context(model, df, pw, dw, dw.d_ctx_hidden, produced, start, s);
+        }
+        HIP_CHECK(hipStreamSynchronize(s));
+        stats.rollback_ms += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tr0).count();
+
+        cur_tok = out_toks.back();
+        start += produced;
+    }
+}
+
+// Fast native 8-layer target hidden dumper for offline ZH-TW DFlash distillation (`train_dflash_zhtw.py`)!
+// Reads comma-separated token sequences from `in_seq_path` (one sequence per line), runs RDNA 4 prefill,
+// and writes compact binary `.dfbin`:
+//   Header: magic="DFBF"(4B), version=1(u32), n_seqs(u32), n_cap(u32), hidden_size(u32), target_layer_ids[n_cap](i32)
+//   Per seq: seq_len(u32), token_ids[seq_len](i32), hidden_f16[seq_len * n_cap * hidden_size](u16)
+static bool run_dflash_dump_features(
+        const RDNAModel & model, const RDNADFlashModel & df, InferenceState & st,
+        const RDNAArchInfo & arch, PrefillWorkspace & pw, DFlashWorkspace & dw,
+        const std::string & in_seq_path, const std::string & out_bin_path) {
+    FILE * fin = fopen(in_seq_path.c_str(), "r");
+    if (!fin) { fprintf(stderr, "[DFLASH-DUMP] Cannot open input sequence file: %s\n", in_seq_path.c_str()); return false; }
+    std::vector<std::vector<int32_t>> seqs;
+    std::string line;
+    char buf[4096];
+    while (fgets(buf, sizeof(buf), fin)) {
+        line += buf;
+        if (!line.empty() && line.back() == '\n') {
+            std::vector<int32_t> seq;
+            std::stringstream ss(line);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                size_t p0 = item.find_first_not_of(" \t\r\n");
+                if (p0 == std::string::npos) continue;
+                seq.push_back(atoi(item.c_str() + p0));
+            }
+            if (seq.size() >= 8) seqs.push_back(std::move(seq));
+            line.clear();
+        }
+    }
+    if (!line.empty()) {
+        std::vector<int32_t> seq;
+        std::stringstream ss(line);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            size_t p0 = item.find_first_not_of(" \t\r\n");
+            if (p0 == std::string::npos) continue;
+            seq.push_back(atoi(item.c_str() + p0));
+        }
+        if (seq.size() >= 8) seqs.push_back(std::move(seq));
+    }
+    fclose(fin);
+
+    FILE * fout = fopen(out_bin_path.c_str(), "wb");
+    if (!fout) { fprintf(stderr, "[DFLASH-DUMP] Cannot create output file: %s\n", out_bin_path.c_str()); return false; }
+
+    uint32_t ver = 1, n_seqs = (uint32_t)seqs.size(), n_cap = (uint32_t)df.target_layer_ids.size(), hdim = (uint32_t)df.hidden_size;
+    fwrite("DFBF", 1, 4, fout);
+    fwrite(&ver, 4, 1, fout);
+    fwrite(&n_seqs, 4, 1, fout);
+    fwrite(&n_cap, 4, 1, fout);
+    fwrite(&hdim, 4, 1, fout);
+    std::vector<int32_t> lids(df.target_layer_ids.begin(), df.target_layer_ids.end());
+    fwrite(lids.data(), 4, lids.size(), fout);
+
+    size_t chunk_elems = (size_t)DFlashWorkspace::FC_CHUNK * df.fc_in_dim;
+    __half * d_ctx_f16 = nullptr;
+    HIP_CHECK(hipMalloc(&d_ctx_f16, chunk_elems * sizeof(__half)));
+    std::vector<uint16_t> h_ctx_f16(chunk_elems);
+
+    int32_t * d_toks = nullptr;
+    int d_toks_cap = 0;
+    size_t total_toks = 0;
+    auto t0 = std::chrono::high_resolution_clock::now();
+
+    for (size_t si = 0; si < seqs.size(); ++si) {
+        const auto & seq = seqs[si];
+        int L = (int)seq.size();
+        st.ensure_pages((L + KV_PAGE_SIZE + 4) / KV_PAGE_SIZE);
+        st.reset(model);
+        if (L > d_toks_cap) {
+            if (d_toks) HIP_CHECK(hipFree(d_toks));
+            d_toks_cap = std::max(L, 1024);
+            HIP_CHECK(hipMalloc(&d_toks, (size_t)d_toks_cap * 4));
+        }
+        HIP_CHECK(hipMemcpy(d_toks, seq.data(), (size_t)L * 4, hipMemcpyHostToDevice));
+
+        uint32_t uL = (uint32_t)L;
+        fwrite(&uL, 4, 1, fout);
+        fwrite(seq.data(), 4, L, fout);
+
+        for (int pos0 = 0; pos0 < L; pos0 += DFlashWorkspace::FC_CHUNK) {
+            int take = std::min(DFlashWorkspace::FC_CHUNK, L - pos0);
+            DFlashVerifyHook phook;
+            phook.layer_to_slot = dw.h_layer_to_slot.data();
+            phook.n_capture_layers = (int)df.target_layer_ids.size();
+            phook.d_ctx_hidden = dw.d_ctx_hidden;
+            phook.capture_hidden = true;
+            dispatch_prefill_chunk(model, st, arch, pw, d_toks + pos0, take, pos0, false, nullptr, &phook);
+            size_t elems = (size_t)take * df.fc_in_dim;
+            f32_to_f16_kernel<<<(int)((elems + 255) / 256), 256, 0, st.stream>>>(dw.d_ctx_hidden, d_ctx_f16, elems);
+            HIP_CHECK(hipMemcpyAsync(h_ctx_f16.data(), d_ctx_f16, elems * 2, hipMemcpyDeviceToHost, st.stream));
+            HIP_CHECK(hipStreamSynchronize(st.stream));
+            fwrite(h_ctx_f16.data(), 2, elems, fout);
+        }
+        total_toks += (size_t)L;
+    }
+
+    double sec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
+    printf("DFLASH_DUMP_OK: seqs=%u total_toks=%zu time=%.2fs (%.1f tok/s) -> %s\n",
+           n_seqs, total_toks, sec, sec > 0 ? total_toks / sec : 0.0, out_bin_path.c_str());
+
+    if (d_toks) HIP_CHECK(hipFree(d_toks));
+    HIP_CHECK(hipFree(d_ctx_f16));
+    fclose(fout);
+    return true;
 }
 
 static void capture_decode_graph(const RDNAModel & m, InferenceState & st, const RDNAArchInfo & arch, bool record_tok, bool do_argmax = true) {
@@ -2503,7 +2877,6 @@ static bool run_unit_tests(const RDNAArchInfo & arch) {
             HIP_CHECK(hipDeviceSynchronize());
             std::vector<float> h_ysw((size_t)N_i8 * M_i8);
             HIP_CHECK(hipMemcpy(h_ysw.data(), d_yi8, h_ysw.size() * 4, hipMemcpyDeviceToHost));
-            HIP_CHECK(hipFree(d_rg)); HIP_CHECK(hipFree(d_sg_soa)); HIP_CHECK(hipFree(d_ru)); HIP_CHECK(hipFree(d_su_soa));
             double e2 = 0, r2 = 0, mabs = 0;
             for (int n = 0; n < N_i8; ++n) {
                 for (int r = 0; r < M_i8; ++r) {
@@ -2521,7 +2894,54 @@ static bool run_unit_tests(const RDNAArchInfo & arch) {
             double rel = sqrt(e2 / (r2 + 1e-18));
             bool ok_sw = (rel < 1e-5);
             printf("  [Fused SwiGLU WMMA %-8s] rel_err=%.3e (max_abs=%.3e)  %s\n", fnames_i8[fi], rel, mabs, ok_sw ? "PASS" : "FAIL");
-            if (!ok_sw) return false;
+            if (!ok_sw) { HIP_CHECK(hipFree(d_rg)); HIP_CHECK(hipFree(d_sg_soa)); HIP_CHECK(hipFree(d_ru)); HIP_CHECK(hipFree(d_su_soa)); return false; }
+
+            // Also verify Small-Batch N<=16 (N_s=11) 32M x 16N Split-K WMMA GEMM & SwiGLU parity!
+            const int N_s = 11;
+            dim3 gr_n16(M_i8 / 32, 1);
+            if      (fmt == RDNA_TYPE_V4_64)    fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_V4_64>   <<<gr_n16, 128>>>(d_sg_soa, d_l32_i8, d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, false);
+            else if (fmt == RDNA_TYPE_Q2U)      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q2U>     <<<gr_n16, 128>>>(d_sg_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, false);
+            else if (fmt == RDNA_TYPE_S4_8B)    fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_S4_8B>   <<<gr_n16, 128>>>(d_sg_soa, d_s16_i8, d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, false);
+            else if (fmt == RDNA_TYPE_Q4I)      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q4I>     <<<gr_n16, 128>>>(d_sg_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, false);
+            else if (fmt == RDNA_TYPE_Q8I)      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q8I>     <<<gr_n16, 128>>>(d_sg_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, false);
+            else if (fmt == RDNA_TYPE_Q4A)      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q4A>     <<<gr_n16, 128>>>(d_sg_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, false);
+            else if (fmt == RDNA_TYPE_Q6I)      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q6I>     <<<gr_n16, 128>>>(d_sg_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, false);
+            else if (fmt == RDNA_TYPE_Q5A)      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q5A>     <<<gr_n16, 128>>>(d_sg_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, false);
+            else if (fmt == RDNA_TYPE_Q3A)      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q3A>     <<<gr_n16, 128>>>(d_sg_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, false);
+            else                                fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q3G_PERM><<<gr_n16, 128>>>(d_sg_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, false);
+            HIP_CHECK(hipDeviceSynchronize());
+            std::vector<float> h_yn16((size_t)N_s * M_i8);
+            HIP_CHECK(hipMemcpy(h_yn16.data(), d_yi8, h_yn16.size() * 4, hipMemcpyDeviceToHost));
+            double ge2 = 0, gr2 = 0;
+            for (int n = 0; n < N_s; ++n) for (int r = 0; r < M_i8; ++r) {
+                double ag = 0.0;
+                for (int k = 0; k < K_i8; ++k) ag += (double)h_wg[(size_t)r * K_i8 + k] * (double)h_xi8_tok[(size_t)n * K_i8 + k] * (double)h_xsc_tok[n];
+                double d = (double)h_yn16[(size_t)n * M_i8 + r] - ag;
+                ge2 += d * d; gr2 += ag * ag;
+            }
+            if      (fmt == RDNA_TYPE_V4_64)    fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_V4_64>   <<<gr_n16, 128>>>(d_sg_soa, d_su_soa, d_l32_i8, d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, t_su);
+            else if (fmt == RDNA_TYPE_Q2U)      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q2U>     <<<gr_n16, 128>>>(d_sg_soa, d_su_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, t_su);
+            else if (fmt == RDNA_TYPE_S4_8B)    fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_S4_8B>   <<<gr_n16, 128>>>(d_sg_soa, d_su_soa, d_s16_i8, d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, t_su);
+            else if (fmt == RDNA_TYPE_Q4I)      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q4I>     <<<gr_n16, 128>>>(d_sg_soa, d_su_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, t_su);
+            else if (fmt == RDNA_TYPE_Q8I)      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q8I>     <<<gr_n16, 128>>>(d_sg_soa, d_su_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, t_su);
+            else if (fmt == RDNA_TYPE_Q4A)      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q4A>     <<<gr_n16, 128>>>(d_sg_soa, d_su_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, t_su);
+            else if (fmt == RDNA_TYPE_Q6I)      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q6I>     <<<gr_n16, 128>>>(d_sg_soa, d_su_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, t_su);
+            else if (fmt == RDNA_TYPE_Q5A)      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q5A>     <<<gr_n16, 128>>>(d_sg_soa, d_su_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, t_su);
+            else if (fmt == RDNA_TYPE_Q3A)      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q3A>     <<<gr_n16, 128>>>(d_sg_soa, d_su_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, t_su);
+            else                                fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q3G_PERM><<<gr_n16, 128>>>(d_sg_soa, d_su_soa, nullptr,  d_xi8_t, d_xsc_t, d_yi8, M_i8, N_s, K_i8, t_sg, t_su);
+            HIP_CHECK(hipDeviceSynchronize());
+            HIP_CHECK(hipMemcpy(h_yn16.data(), d_yi8, h_yn16.size() * 4, hipMemcpyDeviceToHost));
+            double se2 = 0, sr2 = 0;
+            for (int n = 0; n < N_s; ++n) for (int r = 0; r < M_i8; ++r) {
+                double ref = (double)h_ysw[(size_t)n * M_i8 + r];
+                double d = (double)h_yn16[(size_t)n * M_i8 + r] - ref;
+                se2 += d * d; sr2 += ref * ref;
+            }
+            double grel_n16 = sqrt(ge2 / (gr2 + 1e-18)), srel_n16 = sqrt(se2 / (sr2 + 1e-18));
+            bool ok_n16 = (grel_n16 < 1e-5 && srel_n16 < 1e-5);
+            printf("  [Fused N16 WMMA    %-8s] gemm_rel=%.3e swiglu_rel=%.3e  %s\n", fnames_i8[fi], grel_n16, srel_n16, ok_n16 ? "PASS" : "FAIL");
+            HIP_CHECK(hipFree(d_rg)); HIP_CHECK(hipFree(d_sg_soa)); HIP_CHECK(hipFree(d_ru)); HIP_CHECK(hipFree(d_su_soa));
+            if (!ok_n16) return false;
         }
         HIP_CHECK(hipFree(d_xi8_t)); HIP_CHECK(hipFree(d_xsc_t));
 
@@ -3126,7 +3546,10 @@ int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     bool unit_test = false, bench_mode = false, profile_mode = false, use_graph = true, pp_verify = false, pp_fp8 = false;
     bool no_eos_stop = false, bench_real_fill = false, arch_info_only = false, daemon_mode = false, use_fr_spec = true, cpu_embd = false;
-    std::string model_path, mtp_path, kv_str = "q8_0", dump_logits_path, pp_mode_str = "auto";
+    bool dflash_verify = false, bench_dflash = false;
+    std::string model_path, mtp_path, dflash_path, dflash_dump_seq, dflash_dump_out, dflash_batch_gen, dflash_batch_out;
+    std::string kv_str = "q8_0", dump_logits_path, pp_mode_str = "auto";
+    DFlashConfig df_cfg;
     std::vector<int32_t> prompt_tokens, stop_ids;
     int n_predict = 32, n_gen = 128, depth = 0, n_pp = 0, device_id = 0, max_ctx = 16384, mtp_k = 3;
 
@@ -3149,6 +3572,20 @@ int main(int argc, char ** argv) {
         else if (a == "--bench-real-fill") bench_real_fill = true;
         else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
+        else if (a == "--dflash" && i + 1 < argc) dflash_path = argv[++i];
+        else if (a == "--dflash-verify") dflash_verify = true;
+        else if (a == "--bench-dflash") bench_dflash = true;
+        else if (a == "--dflash-adaptive" && i + 1 < argc) df_cfg.adaptive = (atoi(argv[++i]) != 0);
+        else if (a == "--dflash-conf" && i + 1 < argc) df_cfg.conf_thresh = (float)atof(argv[++i]);
+        else if (a == "--dflash-min-k" && i + 1 < argc) df_cfg.min_k = atoi(argv[++i]);
+        else if (a == "--dflash-max-k" && i + 1 < argc) df_cfg.max_k = atoi(argv[++i]);
+        else if (a == "--dflash-auto-k1" && i + 1 < argc) df_cfg.auto_k1 = (atoi(argv[++i]) != 0);
+        else if (a == "--dflash-k1-thresh" && i + 1 < argc) df_cfg.k1_tau_thresh = (float)atof(argv[++i]);
+        else if (a == "--dflash-k1-burst" && i + 1 < argc) df_cfg.k1_burst = atoi(argv[++i]);
+        else if (a == "--dflash-dump-seq" && i + 1 < argc) dflash_dump_seq = argv[++i];
+        else if (a == "--dflash-dump-out" && i + 1 < argc) dflash_dump_out = argv[++i];
+        else if (a == "--dflash-batch-gen" && i + 1 < argc) dflash_batch_gen = argv[++i];
+        else if (a == "--dflash-batch-out" && i + 1 < argc) dflash_batch_out = argv[++i];
         else if (a == "--kv" && i + 1 < argc) kv_str = argv[++i];
         else if (a == "--dump-step0-logits" && i + 1 < argc) dump_logits_path = argv[++i];
         else if (a == "--n-predict" && i + 1 < argc) n_predict = atoi(argv[++i]);
@@ -3210,9 +3647,19 @@ int main(int argc, char ** argv) {
     if (!mtp_path.empty()) {
         if (!load_rdna_mtp_model(mtp_path.c_str(), mtp, model)) return 1;
     }
-    printf("Load time: %.2f s | KV mode: %s | MTP: %s\n",
+    RDNADFlashModel df;
+    if (!dflash_path.empty()) {
+        if (mtp.loaded) {
+            fprintf(stderr, "ERROR: --mtp and --dflash are mutually exclusive; pass only one speculative sidecar.\n");
+            return 1;
+        }
+        if (!load_rdna_dflash_model(dflash_path.c_str(), df, model)) return 1;
+    }
+    printf("Load time: %.2f s | KV mode: %s | MTP: %s | DFlash: %s\n",
            std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count(),
-           kv_str.c_str(), mtp.loaded ? (mtp_k >= 3 ? "ON(Q4I-K3)" : "ON(Q4I-K2)") : "OFF");
+           kv_str.c_str(),
+           mtp.loaded ? (mtp_k >= 3 ? "ON(Q4I-K3)" : "ON(Q4I-K2)") : "OFF",
+           df.loaded ? (df_cfg.adaptive ? "ON(Adaptive-K)" : "ON(Fixed-K)") : "OFF");
 
     int total_len = std::max({(int)prompt_tokens.size() + n_predict, depth + n_gen, n_pp}) + 64;
     int eff_max_ctx = std::max(512, max_ctx);
@@ -3233,9 +3680,193 @@ int main(int argc, char ** argv) {
 
     // ---- Resident Binary RPC Daemon Mode (--daemon) ----
     if (daemon_mode) {
-        int rc = run_daemon_loop(rpc_in, rpc_out, model, mtp, st, arch, pp_mode_str, use_graph, max_pages, eff_max_ctx, use_fr_spec);
+        int rc = run_daemon_loop(rpc_in, rpc_out, model, mtp, df, st, arch, pp_mode_str, use_graph, max_pages, eff_max_ctx, use_fr_spec);
         if (rpc_out) fclose(rpc_out);
         return rc;
+    }
+
+    // ---- Native DFlash Modes: Feature Dump / Batch Rollout / Lossless Verify / Benchmark / Generate ----
+    if (df.loaded) {
+        if (!no_eos_stop) {
+            auto add_stop = [&](int id) {
+                if (id >= 0 && std::find(stop_ids.begin(), stop_ids.end(), id) == stop_ids.end())
+                    stop_ids.push_back(id);
+            };
+            add_stop(model.eos_token_id);
+            add_stop(model.eot_token_id);
+        }
+
+        int df_ctx_cap = std::min(eff_max_ctx, std::max(2048, total_len + 128));
+        PrefillWorkspace pw_df;
+        pw_df.init(model, st.stream, arch, DFlashWorkspace::FC_CHUNK, pp_mode_str,
+                   df.fc_in_dim, (size_t)df.fc.M * df.fc.K);
+        DFlashWorkspace dw;
+        dw.init(model, df, st, df_ctx_cap);
+        printf("[RDNA-DFLASH] backend=%s | ws=%.2f MiB | pw=%.2f MiB | adaptive=%d (conf=%.2f, min_k=%d, max_k=%d)\n",
+               prefill_backend_name(pw_df.backend), dw.total_bytes / (1024.0 * 1024.0),
+               pw_df.total_bytes / (1024.0 * 1024.0), (int)df_cfg.adaptive, df_cfg.conf_thresh,
+               df_cfg.min_k, std::min(df_cfg.max_k, df.block_size));
+
+        // Mode 1: Ultra-fast 8-layer target hidden feature dumper for offline ZH-TW DFlash training
+        if (!dflash_dump_seq.empty() && !dflash_dump_out.empty()) {
+            return run_dflash_dump_features(model, df, st, arch, pw_df, dw, dflash_dump_seq, dflash_dump_out) ? 0 : 1;
+        }
+
+        // Mode 2: Batch rollout generator (comma-separated prompt token lines -> prompt+completion token lines)
+        if (!dflash_batch_gen.empty() && !dflash_batch_out.empty()) {
+            FILE * fin = fopen(dflash_batch_gen.c_str(), "r");
+            if (!fin) { fprintf(stderr, "[DFLASH-GEN] Cannot open %s\n", dflash_batch_gen.c_str()); return 1; }
+            FILE * fout = fopen(dflash_batch_out.c_str(), "w");
+            if (!fout) { fclose(fin); fprintf(stderr, "[DFLASH-GEN] Cannot create %s\n", dflash_batch_out.c_str()); return 1; }
+            std::string line;
+            char buf[4096];
+            int idx_p = 0, tot_toks = 0;
+            auto tg0 = std::chrono::high_resolution_clock::now();
+            auto process_line = [&](const std::string & ln) {
+                std::vector<int32_t> ptoks;
+                std::stringstream ss(ln); std::string item;
+                while (std::getline(ss, item, ',')) {
+                    size_t p0 = item.find_first_not_of(" \t\r\n");
+                    if (p0 != std::string::npos) ptoks.push_back(atoi(item.c_str() + p0));
+                }
+                if (ptoks.empty()) return;
+                std::vector<int32_t> gen; int seos = -1; DFlashStats dst;
+                run_dflash_generate(model, df, st, arch, pw_df, dw, ptoks, n_predict, stop_ids, df_cfg, gen, seos, dst);
+                std::vector<int32_t> full = ptoks;
+                full.insert(full.end(), gen.begin(), gen.end());
+                for (size_t k = 0; k < full.size(); ++k) fprintf(fout, "%s%d", k ? "," : "", full[k]);
+                fprintf(fout, "\n");
+                tot_toks += (int)gen.size();
+                idx_p++;
+            };
+            while (fgets(buf, sizeof(buf), fin)) {
+                line += buf;
+                if (!line.empty() && line.back() == '\n') { process_line(line); line.clear(); }
+            }
+            if (!line.empty()) process_line(line);
+            fclose(fin); fclose(fout);
+            double sec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - tg0).count();
+            printf("DFLASH_BATCH_GEN_OK: prompts=%d gen_toks=%d time=%.2fs (%.1f tok/s) -> %s\n",
+                   idx_p, tot_toks, sec, sec > 0 ? tot_toks / sec : 0.0, dflash_batch_out.c_str());
+            return 0;
+        }
+
+        if (prompt_tokens.empty()) prompt_tokens = {9707,11,358,1079,264,5629,11017,13,358,646,1492,498,448,3897,323,2038,13,198,60,198,510,2208,29,198};
+
+        auto print_df_stats = [&](const char * tag, const DFlashStats & ds, double dec_ms) {
+            int df_toks = ds.total_produced - ds.k1_fallback_toks;
+            double mean_tau = ds.steps > 0 ? (double)df_toks / ds.steps : 0.0;
+            double mean_k   = ds.steps > 0 ? (double)ds.total_verify_toks / ds.steps : 0.0;
+            double tps      = dec_ms > 0.0 ? (ds.total_produced * 1000.0 / dec_ms) : 0.0;
+            printf("%s: toks=%d (df=%d k1_cb=%d) steps=%d mean_tau=%.3f mean_K=%.2f speed=%.2f t/s | draft=%.1fms verify=%.1fms rollback=%.1fms k1_cb=%.1fms\n",
+                   tag, ds.total_produced, df_toks, ds.k1_fallback_toks, ds.steps, mean_tau, mean_k, tps,
+                   ds.draft_ms, ds.verify_ms, ds.rollback_ms, ds.k1_fallback_ms);
+            printf("  HIST:");
+            for (int k = 1; k <= df.block_size; ++k) if (ds.hist[k] > 0) printf(" %d:%d", k, ds.hist[k]);
+            printf("\n");
+        };
+
+        // Mode 3: Lossless Parity Verification (--dflash-verify)
+        if (dflash_verify) {
+            int n_ver = std::max(32, n_predict);
+            std::vector<int32_t> ref_k1, out_fixed, out_adapt;
+            int eos_r = -1, eos_f = -1, eos_a = -1;
+            DFlashStats st_r, st_f, st_a;
+
+            // 1. Exact K=1 target verify reference (pure WMMA path, auto_k1=false for 0-ULP parity!)
+            DFlashConfig cfg_fix = df_cfg; cfg_fix.adaptive = false; cfg_fix.auto_k1 = false;
+            DFlashConfig cfg_adp = df_cfg; cfg_adp.adaptive = true;  cfg_adp.auto_k1 = false;
+            run_dflash_generate(model, df, st, arch, pw_df, dw, prompt_tokens, n_ver, stop_ids, cfg_fix, ref_k1, eos_r, st_r, 1);
+            // 2. DFlash Fixed K=16
+            run_dflash_generate(model, df, st, arch, pw_df, dw, prompt_tokens, n_ver, stop_ids, cfg_fix, out_fixed, eos_f, st_f);
+            double ms_f = st_f.draft_ms + st_f.verify_ms + st_f.rollback_ms + st_f.k1_fallback_ms;
+            // 3. DFlash Adaptive-K
+            run_dflash_generate(model, df, st, arch, pw_df, dw, prompt_tokens, n_ver, stop_ids, cfg_adp, out_adapt, eos_a, st_a);
+            double ms_a = st_a.draft_ms + st_a.verify_ms + st_a.rollback_ms + st_a.k1_fallback_ms;
+
+            auto count_match = [](const std::vector<int32_t> & a, const std::vector<int32_t> & b) -> int {
+                int m = 0, n = (int)std::min(a.size(), b.size());
+                for (int i = 0; i < n; ++i) { if (a[i] == b[i]) m++; else break; }
+                return m;
+            };
+            bool ok_fix = (ref_k1 == out_fixed && eos_r == eos_f);
+            bool ok_adp = (ref_k1 == out_adapt && eos_r == eos_a);
+            printf("DFLASH_VERIFY_FIXED: %d/%zu prefix match (exact=%s) | ",
+                   count_match(ref_k1, out_fixed), ref_k1.size(), ok_fix ? "PASS" : "FAIL");
+            print_df_stats("FIXED_K16", st_f, ms_f);
+            printf("DFLASH_VERIFY_ADAPT: %d/%zu prefix match (exact=%s) | ",
+                   count_match(ref_k1, out_adapt), ref_k1.size(), ok_adp ? "PASS" : "FAIL");
+            print_df_stats("ADAPTIVE_K", st_a, ms_a);
+            return (ok_fix && ok_adp) ? 0 : 1;
+        }
+
+        // Mode 4: Real RX 9070 A/B/C Benchmark (--bench-dflash or --bench --dflash)
+        if (bench_dflash || bench_mode) {
+            int n_b = std::max(32, n_gen);
+            // 4a. Baseline K=1 Graphed Decode on the exact same prompt
+            st.ensure_pages(((int)prompt_tokens.size() + n_b + KV_PAGE_SIZE + 4) / KV_PAGE_SIZE);
+            st.reset(model);
+            int32_t * d_pt = nullptr;
+            HIP_CHECK(hipMalloc(&d_pt, prompt_tokens.size() * 4));
+            HIP_CHECK(hipMemcpy(d_pt, prompt_tokens.data(), prompt_tokens.size() * 4, hipMemcpyHostToDevice));
+            for (int pos0 = 0; pos0 < (int)prompt_tokens.size(); pos0 += DFlashWorkspace::FC_CHUNK) {
+                int take = std::min(DFlashWorkspace::FC_CHUNK, (int)prompt_tokens.size() - pos0);
+                dispatch_prefill_chunk(model, st, arch, pw_df, d_pt + pos0, take, pos0, pos0 + take >= (int)prompt_tokens.size());
+            }
+            int32_t last_p = (int)prompt_tokens.size() - 1;
+            HIP_CHECK(hipMemcpyAsync(st.d_pos, &last_p, 4, hipMemcpyHostToDevice, st.stream));
+            argmax_stage1_kernel<<<256, 256, 0, st.stream>>>(st.d_logits, model.n_vocab, st.d_part_val, st.d_part_idx);
+            argmax_stage2_kernel<<<1, 256, 0, st.stream>>>(st.d_part_val, st.d_part_idx, 256, st.d_tok, st.d_pos, st.d_out_toks, st.d_step);
+            HIP_CHECK(hipStreamSynchronize(st.stream));
+            HIP_CHECK(hipFree(d_pt));
+            if (use_graph) capture_decode_graph(model, st, arch, true);
+            auto tk0 = std::chrono::high_resolution_clock::now();
+            for (int si = 1; si < n_b; ++si) {
+                if (use_graph) HIP_CHECK(hipGraphLaunch(st.graph_exec, st.stream));
+                else dispatch_forward_pass(model, st, arch, true, true, nullptr);
+            }
+            HIP_CHECK(hipStreamSynchronize(st.stream));
+            double k1_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tk0).count();
+            double k1_tps = (n_b - 1) * 1000.0 / std::max(1e-6, k1_ms);
+            printf("DFLASH_BENCH_BASELINE_K1(graph=%d): toks=%d in %.1f ms -> %.2f t/s\n", (int)use_graph, n_b - 1, k1_ms, k1_tps);
+
+            // Warmup + Fixed K=16 + Adaptive-K (+ Auto-K1 Circuit Breaker)
+            std::vector<int32_t> out_w, out_f, out_a;
+            int ew = -1, ef = -1, ea = -1;
+            DFlashStats sw, sf, sa;
+            DFlashConfig cfix = df_cfg; cfix.adaptive = false; cfix.auto_k1 = false;
+            DFlashConfig cadp = df_cfg; cadp.adaptive = true;
+            run_dflash_generate(model, df, st, arch, pw_df, dw, prompt_tokens, std::min(32, n_b), stop_ids, cfix, out_w, ew, sw);
+
+            run_dflash_generate(model, df, st, arch, pw_df, dw, prompt_tokens, n_b, stop_ids, cfix, out_f, ef, sf);
+            double sf_ms = sf.draft_ms + sf.verify_ms + sf.rollback_ms + sf.k1_fallback_ms;
+            double sf_tps = sf_ms > 0 ? sf.total_produced * 1000.0 / sf_ms : 0.0;
+            print_df_stats("DFLASH_BENCH_FIXED_K16", sf, sf_ms);
+            printf("  SPEEDUP_VS_K1(FIXED_K16): %.2fx\n", k1_tps > 0 ? sf_tps / k1_tps : 0.0);
+
+            run_dflash_generate(model, df, st, arch, pw_df, dw, prompt_tokens, n_b, stop_ids, cadp, out_a, ea, sa);
+            double sa_ms = sa.draft_ms + sa.verify_ms + sa.rollback_ms + sa.k1_fallback_ms;
+            double sa_tps = sa_ms > 0 ? sa.total_produced * 1000.0 / sa_ms : 0.0;
+            print_df_stats("DFLASH_BENCH_ADAPTIVE_K", sa, sa_ms);
+            printf("  SPEEDUP_VS_K1(ADAPTIVE_K): %.2fx\n", k1_tps > 0 ? sa_tps / k1_tps : 0.0);
+            return 0;
+        }
+
+        // Mode 5: Standard Generation with DFlash
+        std::vector<int32_t> out_toks;
+        int stopped_eos_id = -1;
+        DFlashStats ds;
+        run_dflash_generate(model, df, st, arch, pw_df, dw, prompt_tokens, n_predict, stop_ids, df_cfg, out_toks, stopped_eos_id, ds);
+        double dec_ms = ds.draft_ms + ds.verify_ms + ds.rollback_ms + ds.k1_fallback_ms;
+        print_df_stats("DFLASH_STATS", ds, dec_ms);
+        printf("GENERATED_TOKENS(%zu):", out_toks.size());
+        for (size_t i = 0; i < out_toks.size(); ++i) printf("%s%d", i ? "," : " ", out_toks[i]);
+        if (stopped_eos_id >= 0) printf("\nSTOP_REASON: eos(id=%d)\n", stopped_eos_id);
+        else printf("\nSTOP_REASON: length\n");
+        printf("DECODE_SPEED: %d toks in %.4f s -> %.2f t/s (graph=0, dflash=1)\n",
+               std::max(1, ds.total_produced), dec_ms / 1000.0,
+               (ds.total_produced > 0 && dec_ms > 0.0) ? (ds.total_produced * 1000.0 / dec_ms) : 0.0);
+        return 0;
     }
 
     // ---- Batched Prefill Parity Verification (--pp-verify) ----

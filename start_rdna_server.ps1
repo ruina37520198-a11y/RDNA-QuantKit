@@ -1,6 +1,7 @@
 param(
     [string]$Model       = "",
     [string]$Mtp         = "",
+    [string]$DFlash      = "",
     [string]$Kv          = "q8_0",
     [string]$PpMode      = "auto",
     [int]$MaxCtx         = 16384,
@@ -13,7 +14,8 @@ param(
     [string]$EmbedTokenizer = "",
     [int]$EmbedThreads      = 6,
     [switch]$CpuEmbd,
-    [switch]$NoMtp
+    [switch]$NoMtp,
+    [switch]$NoDFlashAutoK1
 )
 $kit = Split-Path -Parent $MyInvocation.MyCommand.Path
 $py  = if ($Python -ne "") { $Python } else { Join-Path $kit "server_venv\Scripts\python.exe" }
@@ -73,13 +75,23 @@ if ($EmbedModel -ne "") {
         $argsList += @("--embed-tokenizer", $EmbedTokenizer)
     }
 }
-$useMtp = (-not $NoMtp) -and ($Mtp -ne "") -and (Test-Path $Mtp)
+if ($DFlash -ne "" -and (-not (Test-Path $DFlash))) {
+    [Console]::Error.WriteLine("[RDNA-SERVER] ERROR: DFlash sidecar not found: $DFlash")
+    exit 1
+}
+$useMtp = (-not $NoMtp) -and ($DFlash -eq "") -and ($Mtp -ne "") -and (Test-Path $Mtp)
 if ($useMtp -and -not $mtpExplicit -and ($Model -notmatch "27B")) {
     # Guard against accidentally attaching the default 27B MTP sidecar to a non-27B model (e.g. 9B/0.8B)
     $useMtp = $false
 }
 if ($useMtp) {
     $argsList += @("--mtp", $Mtp)
+}
+if ($DFlash -ne "") {
+    $argsList += @("--dflash", $DFlash)
+    if ($NoDFlashAutoK1) {
+        $argsList += @("--dflash-auto-k1", "0")
+    }
 }
 & $py @argsList
 exit $LASTEXITCODE

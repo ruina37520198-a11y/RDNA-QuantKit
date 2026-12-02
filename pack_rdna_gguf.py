@@ -40,6 +40,20 @@ GGML_TYPE_F32      = 0
 
 E4M4_BIAS = 8
 
+# Exact 256-code E4M4 relative-scale lookup table matching rdna9070.hip (`decode_e4m4_rel`):
+# code 0 -> 0.0, code c (1..255) -> 2^((c>>4) - 8) * (1 + (c&15)/16)
+_e4m4_codes = np.arange(256, dtype=np.uint32)
+_e4m4_bits = np.where(_e4m4_codes == 0, np.uint32(0), (_e4m4_codes << np.uint32(19)) + np.uint32(119 << 23))
+E4M4_LUT_F32 = _e4m4_bits.view(np.float32).copy()
+E4M4_MIDS_F32 = (0.5 * (E4M4_LUT_F32[:-1].astype(np.float64) + E4M4_LUT_F32[1:].astype(np.float64))).astype(np.float32)
+
+
+def encode_e4m4_np(rel_scales: np.ndarray) -> np.ndarray:
+    """Encode non-negative relative scales to exact nearest-value E4M4 uint8 code [0..255]."""
+    r = np.nan_to_num(np.asarray(rel_scales, dtype=np.float32), nan=0.0, posinf=float(E4M4_LUT_F32[-1]), neginf=0.0)
+    r = np.maximum(r, np.float32(0.0))
+    return np.searchsorted(E4M4_MIDS_F32, r, side="left").astype(np.uint8)
+
 
 def _kv_u32(k: str, v: int) -> bytes:
     kb = k.encode("utf-8")
@@ -286,17 +300,7 @@ def renormalize_chunked_scales(sc_u8: np.ndarray, t_scale_chunks: List[float], M
         d[r0:r1] *= float(tsc)
     pos = d[d > 1e-12]
     g_scale = max(float(np.median(pos)) if pos.size > 0 else 1.0, 1e-12)
-    r = d / g_scale
-    zmask = r <= (2.0 ** (-E4M4_BIAS - 0.5))
-    r_safe = np.clip(r, 2.0 ** (-E4M4_BIAS), (2.0 ** (15 - E4M4_BIAS)) * (31.0 / 16.0))
-    exp = np.floor(np.log2(r_safe))
-    mant = np.round((r_safe / (2.0 ** exp) - 1.0) * 16.0)
-    carry = mant >= 16.0
-    exp = np.where(carry, exp + 1.0, exp)
-    mant = np.where(carry, 0.0, mant)
-    ei = np.clip(exp + E4M4_BIAS, 0, 15).astype(np.int32)
-    mi = np.clip(mant, 0, 15).astype(np.int32)
-    out_sc = np.where(zmask, 0, (ei << 4) | mi).astype(np.uint8).reshape(-1)
+    out_sc = encode_e4m4_np(d / g_scale).reshape(-1)
     return out_sc, g_scale
 
 

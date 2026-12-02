@@ -2330,7 +2330,8 @@ struct PrefillWorkspace {
     }
 
     // mode_str: "auto" | "i8-fused" | "i8" | "fp8" | "fused" | "fp8-fused" | "fp8-lt" | "hipblaslt" | "fp16" | "native"
-    void init(const RDNAModel & m, hipStream_t stream, const RDNAArchInfo & arch, int chunk = 512, const std::string & mode_str = "auto") {
+    void init(const RDNAModel & m, hipStream_t stream, const RDNAArchInfo & arch, int chunk = 512,
+              const std::string & mode_str = "auto", int extra_max_k = 0, size_t extra_max_mat = 0) {
         if (!is_valid_pp_mode(mode_str)) {
             fprintf(stderr, "Error: Unknown --pp-mode '%s' (valid: auto | i8-fused | i8 | fp8-fused | fp8 | fp8-lt | fp16 | native)\n", mode_str.c_str());
             exit(1);
@@ -2390,14 +2391,14 @@ struct PrefillWorkspace {
         bool need_w_slab = (backend != PP_BACKEND_FP8_FUSED && backend != PP_BACKEND_I8_FUSED);
         bool need_lt_ws  = (backend == PP_BACKEND_FP8);
 
-        size_t max_mat = 0;
+        size_t max_mat = extra_max_mat;
         for (const auto & lw : m.layers) {
             auto chk = [&](const RDNAMatrix & mt) { max_mat = std::max(max_mat, (size_t)mt.M * mt.K); };
             if (!lw.is_fa) { chk(lw.attn_qkv); chk(lw.attn_gate); chk(lw.ssm_out); }
             else { chk(lw.attn_q); chk(lw.attn_k); chk(lw.attn_v); chk(lw.attn_output); }
             chk(lw.ffn_gate); chk(lw.ffn_up); chk(lw.ffn_down);
         }
-        int max_k = std::max({2 * m.n_embd, m.gdn_d_inner, m.n_ff, m.n_head * m.head_dim});
+        int max_k = std::max({2 * m.n_embd, m.gdn_d_inner, m.n_ff, m.n_head * m.head_dim, extra_max_k});
 
         // Split PrefillWorkspace into WDDM-friendly sub-slabs.
         // In PP_BACKEND_FP8_FUSED / PP_BACKEND_I8_FUSED, d_w_slab & d_lt_ws are COMPLETELY ELIMINATED!
@@ -2613,6 +2614,22 @@ static inline bool dispatch_rdna_ffn_swiglu_fused(
         PrefillWorkspace & pw, float * d_mid_f32, int N, hipStream_t s) {
     if (gate.type != up.type || gate.M != up.M || gate.K != up.K) return false;
     if (pw.backend == PP_BACKEND_I8_FUSED) {
+        if (N <= 16) {
+            dim3 gr(gate.M / 32, 1);
+            switch (gate.type) {
+                case RDNA_TYPE_V4_64:    fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_V4_64>   <<<gr, 128, 0, s>>>(gate.soa, up.soa, m.d_v4_64_lut32_i8,   pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
+                case RDNA_TYPE_Q2U:      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q2U>     <<<gr, 128, 0, s>>>(gate.soa, up.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
+                case RDNA_TYPE_S4_8B:    fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_S4_8B>   <<<gr, 128, 0, s>>>(gate.soa, up.soa, m.d_s4_8b_shape16_i8, pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
+                case RDNA_TYPE_Q4I:      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q4I>     <<<gr, 128, 0, s>>>(gate.soa, up.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
+                case RDNA_TYPE_Q3G_PERM: fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q3G_PERM><<<gr, 128, 0, s>>>(gate.soa, up.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
+                case RDNA_TYPE_Q8I:      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q8I>     <<<gr, 128, 0, s>>>(gate.soa, up.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
+                case RDNA_TYPE_Q4A:      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q4A>     <<<gr, 128, 0, s>>>(gate.soa, up.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
+                case RDNA_TYPE_Q6I:      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q6I>     <<<gr, 128, 0, s>>>(gate.soa, up.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
+                case RDNA_TYPE_Q5A:      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q5A>     <<<gr, 128, 0, s>>>(gate.soa, up.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
+                case RDNA_TYPE_Q3A:      fused_rdna_wmma_i8_swiglu_n16_kernel<RDNA_TYPE_Q3A>     <<<gr, 128, 0, s>>>(gate.soa, up.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
+                default: return false;
+            }
+        }
         dim3 gr((gate.M + 63) / 64, (N + 63) / 64);
         switch (gate.type) {
             case RDNA_TYPE_V4_64:    fused_rdna_wmma_i8_swiglu_kernel<RDNA_TYPE_V4_64>   <<<gr, 128, 0, s>>>(gate.soa, up.soa, m.d_v4_64_lut32_i8,   pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
@@ -2651,6 +2668,23 @@ static inline void dispatch_rdna_gemm(
         const RDNAMatrix & mat, const RDNAModel & m,
         PrefillWorkspace & pw, float * d_y_f32, int N, bool add_residual, hipStream_t s) {
     if (pw.backend == PP_BACKEND_I8_FUSED) {
+        if (N <= 16) {
+            dim3 gr(mat.M / 32, 1);
+            switch (mat.type) {
+                case RDNA_TYPE_V4_64:    fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_V4_64>   <<<gr, 128, 0, s>>>(mat.soa, m.d_v4_64_lut32_i8,   pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
+                case RDNA_TYPE_Q2U:      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q2U>     <<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
+                case RDNA_TYPE_S4_8B:    fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_S4_8B>   <<<gr, 128, 0, s>>>(mat.soa, m.d_s4_8b_shape16_i8, pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
+                case RDNA_TYPE_Q4I:      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q4I>     <<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
+                case RDNA_TYPE_Q3G_PERM: fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q3G_PERM><<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
+                case RDNA_TYPE_Q8I:      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q8I>     <<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
+                case RDNA_TYPE_Q4A:      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q4A>     <<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
+                case RDNA_TYPE_Q6I:      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q6I>     <<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
+                case RDNA_TYPE_Q5A:      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q5A>     <<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
+                case RDNA_TYPE_Q3A:      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q3A>     <<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
+                default: fprintf(stderr, "Unsupported matrix type %u in Fused INT8 WMMA N16\n", mat.type); exit(1);
+            }
+            return;
+        }
         dim3 gr((mat.M + 127) / 128, (N + 63) / 64);
         switch (mat.type) {
             case RDNA_TYPE_V4_64:    fused_rdna_wmma_i8_gemm_kernel<RDNA_TYPE_V4_64,    false><<<gr, 128, 0, s>>>(mat.soa, m.d_v4_64_lut32_i8,   pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;

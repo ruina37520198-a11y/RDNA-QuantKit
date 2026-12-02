@@ -972,3 +972,318 @@ void fused_rdna_wmma_i8_swiglu_kernel(
     }
 #endif
 }
+
+// ============================================================================
+// 4. Small-Batch (N <= 16) 32M x 16N 4-Wave Split-K Exact INT8 WMMA GEMM (RDNA 4)
+//    - Designed for DFlash verify/draft blocks (N = 1..16):
+//      * 4x more CTAs (M/32 vs M/128) -> saturates all 56 CUs even at M=4096 / M=1024!
+//      * NT=1 (16N) -> 4x fewer WMMAs, -48 VGPR accumulators, 0 spills, high occupancy!
+//      * Zero __syncthreads() inside the K-loop (private 1 KB s_x per wave)!
+//    - grid = dim3(M / 32, 1), block = 128
+// ============================================================================
+template <uint32_t FMT>
+__global__ __launch_bounds__(128, 6)
+void fused_rdna_wmma_i8_gemm_n16_kernel(
+        const uint32_t * __restrict__ W_soa,    // [M/32, K/256, NW, 32]
+        const uint32_t * __restrict__ lut_i8,   // V4_64: 32 u32 odd-i8; S4_8B: 16 u32 odd-i8; else nullptr
+        const int8_t   * __restrict__ X_i8,     // [N, K] row-major signed int8 (N <= 16)
+        const float    * __restrict__ X_sc,     // [N] per-token scale
+        float          * __restrict__ Y_f32,    // [N, M] row-major FP32
+        int M, int N, int K, float t_scale, bool add_residual) {
+#if defined(__HIP_DEVICE_COMPILE__) && RDNA_HAS_HW_FP8
+    constexpr int NW = rdna_nw_v<FMT>;
+    constexpr int GW = rdna_gw_v<FMT>;
+    constexpr int NC_META = 4 * GW;
+
+    int m_tile32 = blockIdx.x;
+    int tid      = threadIdx.x;
+    int wid      = tid >> 5;
+    int lane     = tid & 31;
+
+    uint32_t v_lut_i8 = 0u;
+    if constexpr (FMT == RDNA_TYPE_V4_64)      v_lut_i8 = lut_i8[lane];
+    else if constexpr (FMT == RDNA_TYPE_S4_8B) v_lut_i8 = lut_i8[lane & 15];
+
+    rdna_v8f acc_top = {0,0,0,0,0,0,0,0};
+    rdna_v8f acc_bot = {0,0,0,0,0,0,0,0};
+
+    alignas(16) __shared__ union {
+        uint4 s_x[4][16][4];     // 4,096 B: 1 private 16x64 tile per wave -> 0 CTA barriers in K-loop!
+        float s_red[4][16][32];  // 8,192 B: final 4-wave K reduction
+    } smem;
+
+    int n256     = K >> 8;
+    int ln_m     = lane & 15;
+    int ln_k     = lane >> 4;
+    int col_base = ln_k * 2;
+    int n_off    = ln_k * 8;
+    int swz_ld   = (ln_m & 2) | ((ln_m >> 2) & 1);
+
+    int x_nr     = lane >> 1; // 0..15
+    int half_k   = lane & 1;  // 0 (bytes 0..31) or 1 (bytes 32..63)
+    int swz_st   = (x_nr & 2) | ((x_nr >> 2) & 1);
+    bool x_valid = (x_nr < N);
+    const int8_t * x_ptr = X_i8 + (size_t)(x_valid ? x_nr : 0) * K + half_k * 32;
+    const uint32_t * w_tile_base = W_soa + ((size_t)m_tile32 * n256) * (NW * 32) + lane;
+    const rdna_v8i z = {0,0,0,0,0,0,0,0};
+
+#pragma nounroll
+    for (int kb = wid; kb < n256; kb += 4) {
+        const uint32_t * w_kb = w_tile_base + (size_t)kb * (NW * 32);
+        uint32_t sc_word0 = rdna_is_g32_v<FMT> ? w_kb[(NC_META + 0) * 32] : w_kb[(NW - 1) * 32];
+        uint32_t sc_word1 = rdna_is_g32_v<FMT> ? w_kb[(NC_META + 1) * 32] : sc_word0;
+        uint32_t zp_word0 = rdna_is_asym_v<FMT> ? w_kb[(NC_META + 2) * 32] : 0u;
+        uint32_t zp_word1 = rdna_is_asym_v<FMT> ? w_kb[(NC_META + 3) * 32] : 0u;
+
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            int k_off = kb * 256 + g * 64;
+            uint4 v0 = x_valid ? *(const uint4 *)(x_ptr + k_off +  0) : make_uint4(0,0,0,0);
+            uint4 v1 = x_valid ? *(const uint4 *)(x_ptr + k_off + 16) : make_uint4(0,0,0,0);
+            smem.s_x[wid][x_nr][(0 + half_k) ^ swz_st] = make_uint4(v0.x, v0.y, v1.x, v1.y);
+            smem.s_x[wid][x_nr][(2 + half_k) ^ swz_st] = make_uint4(v0.z, v0.w, v1.z, v1.w);
+            __builtin_amdgcn_wave_barrier();
+
+            const uint32_t * wp = w_kb + g * (GW * 32);
+            uint32_t zp_pair = 0u;
+            if constexpr (rdna_is_asym_v<FMT>) {
+                uint32_t zw = (g < 2) ? zp_word0 : zp_word1;
+                zp_pair = (zw >> ((g & 1) * 16)) & 0xFFFFu;
+            }
+            rdna_v2i vw_top[4], vw_bot[4];
+            rdna_unpack_g64_to_i8_vw<FMT>(wp, v_lut_i8, ln_k, vw_top, vw_bot, zp_pair);
+
+            if constexpr (rdna_is_g32_v<FMT>) {
+                uint32_t scw = (g < 2) ? sc_word0 : sc_word1;
+                int sh = (g & 1) * 16;
+                uint32_t sc0 = (scw >> (sh + 0)) & 0xFFu;
+                uint32_t sc1 = (scw >> (sh + 8)) & 0xFFu;
+                float dw0 = (sc0 == 0u) ? 0.0f : __uint_as_float((((sc0 >> 4) + 119u) << 23) | ((sc0 & 0xFu) << 19));
+                float dw1 = (sc1 == 0u) ? 0.0f : __uint_as_float((((sc1 >> 4) + 119u) << 23) | ((sc1 & 0xFu) << 19));
+                float dw0_p = __shfl_xor(dw0, 16, 32), dw1_p = __shfl_xor(dw1, 16, 32);
+                float dw_t0 = (ln_k == 0) ? dw0 : dw0_p, dw_b0 = (ln_k == 0) ? dw0_p : dw0;
+                float dw_t1 = (ln_k == 0) ? dw1 : dw1_p, dw_b1 = (ln_k == 0) ? dw1_p : dw1;
+#pragma unroll
+                for (int kp = 0; kp < 2; ++kp) {
+                    rdna_v8i gt = z, gb = z;
+                    uint4 x0 = smem.s_x[wid][ln_m][(col_base + kp) ^ swz_ld];
+                    rdna_v2i vxa = {(int)x0.x, (int)x0.y};
+                    rdna_v2i vxb = {(int)x0.z, (int)x0.w};
+                    gt = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxa, true, vw_top[kp * 2 + 0], gt, false);
+                    gb = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxa, true, vw_bot[kp * 2 + 0], gb, false);
+                    gt = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxb, true, vw_top[kp * 2 + 1], gt, false);
+                    gb = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxb, true, vw_bot[kp * 2 + 1], gb, false);
+                    float dwt = (kp == 0) ? dw_t0 : dw_t1;
+                    float dwb = (kp == 0) ? dw_b0 : dw_b1;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        acc_top[i] = __fmaf_rn((float)gt[i], dwt, acc_top[i]);
+                        acc_bot[i] = __fmaf_rn((float)gb[i], dwb, acc_bot[i]);
+                    }
+                }
+            } else {
+                uint32_t sc = (sc_word0 >> (g * 8)) & 0xFFu;
+                float dw = (sc == 0u) ? 0.0f : __uint_as_float((((sc >> 4) + 119u) << 23) | ((sc & 0xFu) << 19));
+                float dw_peer = __shfl_xor(dw, 16, 32);
+                float dw_top = (ln_k == 0) ? dw : dw_peer;
+                float dw_bot = (ln_k == 0) ? dw_peer : dw;
+                rdna_v8i gt = z, gb = z;
+#pragma unroll
+                for (int kp = 0; kp < 2; ++kp) {
+                    uint4 x0 = smem.s_x[wid][ln_m][(col_base + kp) ^ swz_ld];
+                    rdna_v2i vxa = {(int)x0.x, (int)x0.y};
+                    rdna_v2i vxb = {(int)x0.z, (int)x0.w};
+                    gt = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxa, true, vw_top[kp * 2 + 0], gt, false);
+                    gb = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxa, true, vw_bot[kp * 2 + 0], gb, false);
+                    gt = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxb, true, vw_top[kp * 2 + 1], gt, false);
+                    gb = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxb, true, vw_bot[kp * 2 + 1], gb, false);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc_top[i] = __fmaf_rn((float)gt[i], dw_top, acc_top[i]);
+                    acc_bot[i] = __fmaf_rn((float)gb[i], dw_bot, acc_bot[i]);
+                }
+            }
+            __builtin_amdgcn_wave_barrier();
+        }
+    }
+
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        smem.s_red[wid][n_off + i][ln_m]      = acc_top[i];
+        smem.s_red[wid][n_off + i][ln_m + 16] = acc_bot[i];
+    }
+    __syncthreads();
+
+    float t_eff = t_scale * rdna_i8_inv_zscale_v<FMT>;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int gn = wid * 4 + r;
+        if (gn < N) {
+            float sum = (smem.s_red[0][gn][lane] + smem.s_red[1][gn][lane])
+                      + (smem.s_red[2][gn][lane] + smem.s_red[3][gn][lane]);
+            float val = sum * (t_eff * X_sc[gn]);
+            float * dst = Y_f32 + (size_t)gn * M + m_tile32 * 32 + lane;
+            if (add_residual) *dst += val;
+            else              *dst  = val;
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// 5. Small-Batch (N <= 16) 32M x 16N Fused Gate+Up->SwiGLU INT8 WMMA (RDNA 4)
+//    - wid=0,1: Gate (kb = 0,2,... / 1,3,...); wid=2,3: Up (kb = 0,2,... / 1,3,...)
+//    - grid = dim3(M / 32, 1), block = 128
+// ============================================================================
+template <uint32_t FMT>
+__global__ __launch_bounds__(128, 6)
+void fused_rdna_wmma_i8_swiglu_n16_kernel(
+        const uint32_t * __restrict__ W_gate_soa,
+        const uint32_t * __restrict__ W_up_soa,
+        const uint32_t * __restrict__ lut_i8,
+        const int8_t   * __restrict__ X_i8,
+        const float    * __restrict__ X_sc,
+        float          * __restrict__ Y_mid_f32,
+        int M, int N, int K, float t_scale_g, float t_scale_u) {
+#if defined(__HIP_DEVICE_COMPILE__) && RDNA_HAS_HW_FP8
+    constexpr int NW = rdna_nw_v<FMT>;
+    constexpr int GW = rdna_gw_v<FMT>;
+    constexpr int NC_META = 4 * GW;
+
+    int m_tile32 = blockIdx.x;
+    int tid      = threadIdx.x;
+    int wid      = tid >> 5;
+    int is_up    = wid >> 1; // 0 = gate, 1 = up
+    int kw       = wid & 1;  // 0 or 1
+    int lane     = tid & 31;
+
+    uint32_t v_lut_i8 = 0u;
+    if constexpr (FMT == RDNA_TYPE_V4_64)      v_lut_i8 = lut_i8[lane];
+    else if constexpr (FMT == RDNA_TYPE_S4_8B) v_lut_i8 = lut_i8[lane & 15];
+
+    rdna_v8f acc_top = {0,0,0,0,0,0,0,0};
+    rdna_v8f acc_bot = {0,0,0,0,0,0,0,0};
+
+    alignas(16) __shared__ union {
+        uint4 s_x[4][16][4];
+        float s_red[4][16][32];
+    } smem;
+
+    int n256     = K >> 8;
+    int ln_m     = lane & 15;
+    int ln_k     = lane >> 4;
+    int col_base = ln_k * 2;
+    int n_off    = ln_k * 8;
+    int swz_ld   = (ln_m & 2) | ((ln_m >> 2) & 1);
+
+    int x_nr     = lane >> 1;
+    int half_k   = lane & 1;
+    int swz_st   = (x_nr & 2) | ((x_nr >> 2) & 1);
+    bool x_valid = (x_nr < N);
+    const int8_t * x_ptr = X_i8 + (size_t)(x_valid ? x_nr : 0) * K + half_k * 32;
+    const uint32_t * w_tile_base = (is_up ? W_up_soa : W_gate_soa) + ((size_t)m_tile32 * n256) * (NW * 32) + lane;
+    const rdna_v8i z = {0,0,0,0,0,0,0,0};
+
+#pragma nounroll
+    for (int kb = kw; kb < n256; kb += 2) {
+        const uint32_t * w_kb = w_tile_base + (size_t)kb * (NW * 32);
+        uint32_t sc_word0 = rdna_is_g32_v<FMT> ? w_kb[(NC_META + 0) * 32] : w_kb[(NW - 1) * 32];
+        uint32_t sc_word1 = rdna_is_g32_v<FMT> ? w_kb[(NC_META + 1) * 32] : sc_word0;
+        uint32_t zp_word0 = rdna_is_asym_v<FMT> ? w_kb[(NC_META + 2) * 32] : 0u;
+        uint32_t zp_word1 = rdna_is_asym_v<FMT> ? w_kb[(NC_META + 3) * 32] : 0u;
+
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            int k_off = kb * 256 + g * 64;
+            uint4 v0 = x_valid ? *(const uint4 *)(x_ptr + k_off +  0) : make_uint4(0,0,0,0);
+            uint4 v1 = x_valid ? *(const uint4 *)(x_ptr + k_off + 16) : make_uint4(0,0,0,0);
+            smem.s_x[wid][x_nr][(0 + half_k) ^ swz_st] = make_uint4(v0.x, v0.y, v1.x, v1.y);
+            smem.s_x[wid][x_nr][(2 + half_k) ^ swz_st] = make_uint4(v0.z, v0.w, v1.z, v1.w);
+            __builtin_amdgcn_wave_barrier();
+
+            const uint32_t * wp = w_kb + g * (GW * 32);
+            uint32_t zp_pair = 0u;
+            if constexpr (rdna_is_asym_v<FMT>) {
+                uint32_t zw = (g < 2) ? zp_word0 : zp_word1;
+                zp_pair = (zw >> ((g & 1) * 16)) & 0xFFFFu;
+            }
+            rdna_v2i vw_top[4], vw_bot[4];
+            rdna_unpack_g64_to_i8_vw<FMT>(wp, v_lut_i8, ln_k, vw_top, vw_bot, zp_pair);
+
+            if constexpr (rdna_is_g32_v<FMT>) {
+                uint32_t scw = (g < 2) ? sc_word0 : sc_word1;
+                int sh = (g & 1) * 16;
+                uint32_t sc0 = (scw >> (sh + 0)) & 0xFFu;
+                uint32_t sc1 = (scw >> (sh + 8)) & 0xFFu;
+                float dw0 = (sc0 == 0u) ? 0.0f : __uint_as_float((((sc0 >> 4) + 119u) << 23) | ((sc0 & 0xFu) << 19));
+                float dw1 = (sc1 == 0u) ? 0.0f : __uint_as_float((((sc1 >> 4) + 119u) << 23) | ((sc1 & 0xFu) << 19));
+                float dw0_p = __shfl_xor(dw0, 16, 32), dw1_p = __shfl_xor(dw1, 16, 32);
+                float dw_t0 = (ln_k == 0) ? dw0 : dw0_p, dw_b0 = (ln_k == 0) ? dw0_p : dw0;
+                float dw_t1 = (ln_k == 0) ? dw1 : dw1_p, dw_b1 = (ln_k == 0) ? dw1_p : dw1;
+#pragma unroll
+                for (int kp = 0; kp < 2; ++kp) {
+                    rdna_v8i gt = z, gb = z;
+                    uint4 x0 = smem.s_x[wid][ln_m][(col_base + kp) ^ swz_ld];
+                    rdna_v2i vxa = {(int)x0.x, (int)x0.y};
+                    rdna_v2i vxb = {(int)x0.z, (int)x0.w};
+                    gt = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxa, true, vw_top[kp * 2 + 0], gt, false);
+                    gb = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxa, true, vw_bot[kp * 2 + 0], gb, false);
+                    gt = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxb, true, vw_top[kp * 2 + 1], gt, false);
+                    gb = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxb, true, vw_bot[kp * 2 + 1], gb, false);
+                    float dwt = (kp == 0) ? dw_t0 : dw_t1;
+                    float dwb = (kp == 0) ? dw_b0 : dw_b1;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        acc_top[i] = __fmaf_rn((float)gt[i], dwt, acc_top[i]);
+                        acc_bot[i] = __fmaf_rn((float)gb[i], dwb, acc_bot[i]);
+                    }
+                }
+            } else {
+                uint32_t sc = (sc_word0 >> (g * 8)) & 0xFFu;
+                float dw = (sc == 0u) ? 0.0f : __uint_as_float((((sc >> 4) + 119u) << 23) | ((sc & 0xFu) << 19));
+                float dw_peer = __shfl_xor(dw, 16, 32);
+                float dw_top = (ln_k == 0) ? dw : dw_peer;
+                float dw_bot = (ln_k == 0) ? dw_peer : dw;
+                rdna_v8i gt = z, gb = z;
+#pragma unroll
+                for (int kp = 0; kp < 2; ++kp) {
+                    uint4 x0 = smem.s_x[wid][ln_m][(col_base + kp) ^ swz_ld];
+                    rdna_v2i vxa = {(int)x0.x, (int)x0.y};
+                    rdna_v2i vxb = {(int)x0.z, (int)x0.w};
+                    gt = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxa, true, vw_top[kp * 2 + 0], gt, false);
+                    gb = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxa, true, vw_bot[kp * 2 + 0], gb, false);
+                    gt = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxb, true, vw_top[kp * 2 + 1], gt, false);
+                    gb = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vxb, true, vw_bot[kp * 2 + 1], gb, false);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc_top[i] = __fmaf_rn((float)gt[i], dw_top, acc_top[i]);
+                    acc_bot[i] = __fmaf_rn((float)gb[i], dw_bot, acc_bot[i]);
+                }
+            }
+            __builtin_amdgcn_wave_barrier();
+        }
+    }
+
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        smem.s_red[wid][n_off + i][ln_m]      = acc_top[i];
+        smem.s_red[wid][n_off + i][ln_m + 16] = acc_bot[i];
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int gn = wid * 4 + r;
+        if (gn < N) {
+            float xsc = X_sc[gn] * rdna_i8_inv_zscale_v<FMT>;
+            float gv = (smem.s_red[0][gn][lane] + smem.s_red[1][gn][lane]) * (t_scale_g * xsc);
+            float uv = (smem.s_red[2][gn][lane] + smem.s_red[3][gn][lane]) * (t_scale_u * xsc);
+            Y_mid_f32[(size_t)gn * M + m_tile32 * 32 + lane] = silu_f(gv) * uv;
+        }
+    }
+#endif
+}

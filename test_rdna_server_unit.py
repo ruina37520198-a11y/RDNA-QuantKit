@@ -1108,5 +1108,112 @@ class TestPortabilityAndHygiene(unittest.TestCase):
                     m_run.assert_not_called()
 
 
+class TestIncrementalNgramAndMatcherCache(unittest.TestCase):
+    def test_b6_incremental_ngram_matches_full_rebuild_across_forks_and_rollbacks(self) -> None:
+        import random
+
+        rng = random.Random(20261201)
+        inc = rs.IncrementalNgramIndex(max_scan_cands=12)
+
+        def build_fresh(seq: List[int], cur: Optional[int]) -> rs.IncrementalNgramIndex:
+            ref = rs.IncrementalNgramIndex(max_scan_cands=12)
+            for t in seq:
+                ref.push(t)
+            if cur is not None:
+                ref.push(cur)
+            return ref
+
+        # Deliberately tiny vocab (6 tokens) so trigrams collide > 20 times (tests > max_scan_cands rollback!)
+        committed: List[int] = [rng.randrange(6) for _ in range(120)]
+        for step in range(180):
+            op = step % 6
+            if op in (0, 1, 2):
+                committed.extend(rng.randrange(6) for _ in range(rng.randint(1, 3)))
+            elif op == 3:
+                keep = rng.randint(0, len(committed))
+                committed = committed[:keep] + [rng.randrange(6) for _ in range(rng.randint(1, 20))]
+            elif op == 4:
+                keep = rng.randint(0, max(0, len(committed) - 1))
+                committed = committed[:keep]
+
+            cur_tok = rng.randrange(6)
+            inc.sync(committed, cur_tok)
+            ref = build_fresh(committed, cur_tok)
+
+            self.assertEqual(inc.seq, ref.seq, f"seq diverged at step {step}")
+            self.assertEqual(inc.ng3, ref.ng3, f"ng3 dict diverged at step {step}")
+            self.assertEqual(inc.propose(), ref.propose(), f"propose() diverged at step {step}")
+            for extra in range(6):
+                self.assertEqual(
+                    inc.propose(extra_tok=extra),
+                    ref.propose(extra_tok=extra),
+                    f"propose(extra={extra}) diverged at step {step}",
+                )
+        self.assertGreater(inc.total_reused, 1000, "Expected significant prefix reuse in IncrementalNgramIndex")
+        self.assertGreater(inc.total_reused, inc.total_pushed)
+        self.assertGreater(inc.total_truncated, 0)
+
+    def test_b13_cached_llmatcher_matches_raw_across_rollback_ff_eos_and_errors(self) -> None:
+        btok = llguidance.LLTokenizer("byte")
+        schema = json.dumps({
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["ok", "retry"]},
+                "reply": {"type": "string", "minLength": 1, "maxLength": 12},
+            },
+            "required": ["status", "reply"],
+            "additionalProperties": False,
+        })
+        ir = llguidance.LLMatcher.grammar_from_json_schema(schema)
+        raw = llguidance.LLMatcher(btok, ir)
+        cached = rs._CachedLLMatcher(llguidance.LLMatcher(btok, ir), max_payload_entries=8)
+
+        def assert_step_equal(label: str) -> bytes:
+            self.assertEqual(cached.is_error(), raw.is_error(), f"is_error mismatch at {label}")
+            self.assertEqual(cached.is_stopped(), raw.is_stopped(), f"is_stopped mismatch at {label}")
+            self.assertEqual(cached.is_accepting(), raw.is_accepting(), f"is_accepting mismatch at {label}")
+            ff_c = cached.compute_ff_tokens()
+            ff_r = raw.compute_ff_tokens()
+            self.assertEqual(ff_c, ff_r, f"ff_tokens mismatch at {label}")
+            ff_c.append(999999)
+            self.assertEqual(cached.compute_ff_tokens(), ff_r, f"ff_tokens cache corrupted at {label}")
+            bm_c = cached.compute_bitmask()
+            bm_r = raw.compute_bitmask()
+            self.assertEqual(bm_c, bm_r, f"bitmask mismatch at {label}")
+            return bm_c
+
+        assert_step_equal("init-1")
+        assert_step_equal("init-2-hit")
+
+        sample_json = b'{"status":"ok","reply":"hi"}'
+        for idx, tok in enumerate(sample_json):
+            bm0 = assert_step_equal(f"pos{idx}-pre")
+            self.assertTrue(rs._mask_allows(bm0, tok), f"Expected byte {tok!r} allowed at pos {idx}")
+
+            if idx + 1 < len(sample_json):
+                t1, t2 = sample_json[idx], sample_json[idx + 1]
+                self.assertEqual(cached.consume_token(t1), raw.consume_token(t1))
+                assert_step_equal(f"pos{idx}-probe1")
+                self.assertEqual(cached.consume_token(t2), raw.consume_token(t2))
+                assert_step_equal(f"pos{idx}-probe2")
+                self.assertEqual(cached.rollback(2), raw.rollback(2))
+                assert_step_equal(f"pos{idx}-post-rollback")
+
+            self.assertEqual(cached.consume_token(tok), raw.consume_token(tok))
+
+        assert_step_equal("terminal")
+        self.assertTrue(cached.is_accepting())
+        self.assertGreater(cached.bm_hits, 20)
+        self.assertGreater(cached.ff_hits, 20)
+
+        cached.reset()
+        raw.reset()
+        assert_step_equal("after-reset")
+
+        self.assertEqual(cached.rollback(99), raw.rollback(99))
+        self.assertTrue(cached.is_error())
+        self.assertEqual(cached.is_error(), raw.is_error())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

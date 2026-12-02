@@ -64,6 +64,8 @@ D_CMD_SET_DRAFT_TILES   = 15
 D_CMD_TRUNK_VERIFY_K3   = 16
 D_CMD_CKPT_DROP         = 17
 D_CMD_GET_LOGITS        = 18
+D_CMD_DFLASH_DRAFT      = 19
+D_CMD_DFLASH_VERIFY     = 20
 DRAFT_SUB_TILES         = 2048
 MAX_HOST_CKPT_BYTES     = int(2.5 * 1024 * 1024 * 1024)  # 2.5 GiB soft Host-RAM prefix-cache cap
 
@@ -153,6 +155,289 @@ def _mask_ban_tokens(bm: Optional[bytes], n_vocab: int, ban_ids: Set[int]) -> Op
     if not any(ba):
         return bm
     return bytes(ba)
+
+
+class IncrementalNgramIndex:
+    """B6: Persistent, truncatable, rollback-safe trigram index for zero-VRAM K=3 N-gram speculation.
+    Invariant: after any sequence of push/truncate/fork/sync operations, `seq`, `ng3`, and `propose()`
+    are 100% identical to rebuilding from scratch on `committed_tokens + [cur_tok]`."""
+
+    def __init__(self, max_scan_cands: int = 12) -> None:
+        self.max_scan_cands = max(1, int(max_scan_cands))
+        self.seq: List[int] = []
+        self.ng3: Dict[Tuple[int, int, int], List[int]] = {}
+        self.total_pushed: int = 0
+        self.total_truncated: int = 0
+        self.total_reused: int = 0
+
+    def reset(self) -> None:
+        self.seq.clear()
+        self.ng3.clear()
+
+    def push(self, tok: int) -> None:
+        idx = len(self.seq)
+        self.seq.append(tok)
+        self.total_pushed += 1
+        if idx >= 3:
+            k = (self.seq[idx - 3], self.seq[idx - 2], self.seq[idx - 1])
+            lst = self.ng3.get(k)
+            if lst is None:
+                self.ng3[k] = [idx]
+            else:
+                lst.append(idx)
+
+    def truncate(self, new_len: int) -> None:
+        target = max(0, int(new_len))
+        cur_len = len(self.seq)
+        if target >= cur_len:
+            return
+        if target == 0:
+            self.total_truncated += cur_len
+            self.seq.clear()
+            self.ng3.clear()
+            return
+        for idx in range(cur_len - 1, target - 1, -1):
+            if idx >= 3:
+                k = (self.seq[idx - 3], self.seq[idx - 2], self.seq[idx - 1])
+                lst = self.ng3.get(k)
+                if lst:
+                    lst.pop()
+                    if not lst:
+                        del self.ng3[k]
+            self.seq.pop()
+            self.total_truncated += 1
+
+    def _lcp_len(self, committed: List[int]) -> int:
+        seq = self.seq
+        n = min(len(seq), len(committed))
+        if n == 0:
+            return 0
+        # Fast C-level slice check for the dominant append-only / pure-truncation paths
+        if seq[:n] == committed[:n]:
+            return n
+        # O(log N) binary search using C-level list slice comparisons on branch/fork
+        lo, hi = 0, n
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if seq[:mid] == committed[:mid]:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    def sync(self, committed_tokens: List[int], target_cur: Optional[int] = None) -> None:
+        comm_n = len(committed_tokens)
+        # Ultra-fast path: index already equals committed_tokens + [target_cur]
+        if target_cur is not None and len(self.seq) == comm_n + 1 and self.seq[-1] == target_cur:
+            if comm_n == 0 or self.seq[:comm_n] == committed_tokens:
+                self.total_reused += len(self.seq)
+                return
+        lcp = self._lcp_len(committed_tokens)
+        if lcp < len(self.seq):
+            self.truncate(lcp)
+        self.total_reused += lcp
+        for i in range(lcp, comm_n):
+            self.push(committed_tokens[i])
+        if target_cur is not None:
+            self.push(target_cur)
+
+    def propose(self, extra_tok: Optional[int] = None) -> Tuple[Optional[int], Optional[int]]:
+        seq = self.seq
+        n_cur = len(seq)
+        if extra_tok is None:
+            if n_cur < 4:
+                return None, None
+            k = (seq[n_cur - 3], seq[n_cur - 2], seq[n_cur - 1])
+            cands = self.ng3.get(k)
+            if not cands:
+                return None, None
+            tail = cands[-self.max_scan_cands :] if len(cands) > self.max_scan_cands else cands
+            best_pos = -1
+            best_mlen = 0
+            for pos in reversed(tail):
+                if pos >= n_cur:
+                    continue
+                mlen = 3
+                while mlen < 8 and pos - mlen - 1 >= 0 and n_cur - mlen - 1 >= 0:
+                    if seq[pos - mlen - 1] == seq[n_cur - mlen - 1]:
+                        mlen += 1
+                    else:
+                        break
+                if mlen > best_mlen:
+                    best_mlen = mlen
+                    best_pos = pos
+                    if mlen >= 6:
+                        break
+            if best_pos < 0:
+                return None, None
+            c1 = seq[best_pos]
+            c2 = seq[best_pos + 1] if (best_pos + 1 < n_cur) else None
+            return c1, c2
+        if n_cur < 3:
+            return None, None
+        k = (seq[n_cur - 2], seq[n_cur - 1], extra_tok)
+        cands = self.ng3.get(k)
+        if not cands:
+            return None, None
+        pos = cands[-1]
+        return (seq[pos] if pos < n_cur else None), None
+
+
+class _MatcherCacheNode:
+    __slots__ = ("parent", "children", "bm", "ff")
+
+    def __init__(self, parent: Optional["_MatcherCacheNode"] = None) -> None:
+        self.parent = parent
+        self.children: Dict[int, "_MatcherCacheNode"] = {}
+        self.bm: Optional[bytes] = None
+        self.ff: Optional[Tuple[int, ...]] = None
+
+
+class _CachedLLMatcher:
+    """B13: State-keyed bounded bitmask & forced-token cache wrapping llguidance.LLMatcher.
+    Eliminates duplicate bitmask/FF recomputations across speculative lookahead + rollback + commit
+    while guaranteeing identical allowed token sets on consume_token, rollback, reset, EOS, and errors."""
+
+    def __init__(self, inner: Any, max_payload_entries: int = 32, max_parent_depth: int = 64) -> None:
+        self._inner = inner
+        self._max_payload_entries = max(4, int(max_payload_entries))
+        self._max_parent_depth = max(8, int(max_parent_depth))
+        self._cur = _MatcherCacheNode()
+        self._depth = 0
+        self._payload_lru: "collections.OrderedDict[int, _MatcherCacheNode]" = collections.OrderedDict()
+        self.bm_hits: int = 0
+        self.bm_misses: int = 0
+        self.ff_hits: int = 0
+        self.ff_misses: int = 0
+
+    def _clear_cache(self) -> None:
+        self._cur = _MatcherCacheNode()
+        self._depth = 0
+        self._payload_lru.clear()
+
+    def _touch_payload(self, node: _MatcherCacheNode) -> None:
+        nid = id(node)
+        self._payload_lru[nid] = node
+        self._payload_lru.move_to_end(nid)
+        while len(self._payload_lru) > self._max_payload_entries:
+            _, victim = self._payload_lru.popitem(last=False)
+            if victim is not self._cur:
+                victim.bm = None
+                victim.ff = None
+
+    def _advance_node(self, tok: int) -> None:
+        nxt = self._cur.children.get(tok)
+        if nxt is None:
+            nxt = _MatcherCacheNode(parent=self._cur)
+            self._cur.children[tok] = nxt
+        self._cur = nxt
+        self._depth += 1
+        if self._depth > self._max_parent_depth * 2:
+            # Detach ancient ancestors far beyond any rollback window to keep memory bounded
+            anc: Optional[_MatcherCacheNode] = self._cur
+            steps = 0
+            while anc is not None and steps < self._max_parent_depth:
+                anc = anc.parent
+                steps += 1
+            if anc is not None:
+                anc.parent = None
+                self._depth = self._max_parent_depth
+
+    def compute_bitmask(self) -> bytes:
+        if self._inner.is_error():
+            return self._inner.compute_bitmask()
+        cached = self._cur.bm
+        if cached is not None:
+            self.bm_hits += 1
+            self._touch_payload(self._cur)
+            return cached
+        bm = self._inner.compute_bitmask()
+        self.bm_misses += 1
+        if not self._inner.is_error():
+            self._cur.bm = bm
+            self._touch_payload(self._cur)
+        return bm
+
+    def compute_ff_tokens(self) -> List[int]:
+        if self._inner.is_error():
+            return self._inner.compute_ff_tokens()
+        cached = self._cur.ff
+        if cached is not None:
+            self.ff_hits += 1
+            self._touch_payload(self._cur)
+            return list(cached)
+        ff = self._inner.compute_ff_tokens()
+        self.ff_misses += 1
+        if not self._inner.is_error():
+            self._cur.ff = tuple(ff)
+            self._touch_payload(self._cur)
+        return list(ff)
+
+    def consume_token(self, tok: int) -> bool:
+        ok = self._inner.consume_token(tok)
+        if ok and not self._inner.is_error():
+            self._advance_node(int(tok))
+        elif self._inner.is_error():
+            self._clear_cache()
+        return ok
+
+    def consume_tokens(self, toks: List[int]) -> bool:
+        ok = self._inner.consume_tokens(toks)
+        if ok and not self._inner.is_error():
+            for t in toks:
+                self._advance_node(int(t))
+        else:
+            self._clear_cache()
+        return ok
+
+    def try_consume_tokens(self, toks: List[int]) -> int:
+        n = self._inner.try_consume_tokens(toks)
+        if n > 0 and not self._inner.is_error():
+            for t in toks[:n]:
+                self._advance_node(int(t))
+        elif self._inner.is_error():
+            self._clear_cache()
+        return n
+
+    def rollback(self, n: int) -> bool:
+        ok = self._inner.rollback(n)
+        if ok and not self._inner.is_error() and n >= 0:
+            cur: Optional[_MatcherCacheNode] = self._cur
+            for _ in range(int(n)):
+                if cur is None:
+                    break
+                cur = cur.parent
+            if cur is None:
+                self._clear_cache()
+            else:
+                self._cur = cur
+                self._depth = max(0, self._depth - int(n))
+        else:
+            self._clear_cache()
+        return ok
+
+    def reset(self) -> Any:
+        res = self._inner.reset()
+        self._clear_cache()
+        return res
+
+    def deep_copy(self) -> "_CachedLLMatcher":
+        return _CachedLLMatcher(
+            self._inner.deep_copy(),
+            max_payload_entries=self._max_payload_entries,
+            max_parent_depth=self._max_parent_depth,
+        )
+
+    def cache_stats(self) -> Dict[str, int]:
+        return {
+            "bm_hits": self.bm_hits,
+            "bm_misses": self.bm_misses,
+            "ff_hits": self.ff_hits,
+            "ff_misses": self.ff_misses,
+        }
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 # ============================================================================
@@ -1253,10 +1538,28 @@ class RDNADaemonClient:
         use_fr_spec: bool = True,
         rocm_bin_dirs: Optional[List[str]] = None,
         cpu_embd: bool = False,
+        dflash_path: Optional[Path] = None,
+        dflash_adaptive: bool = True,
+        dflash_auto_k1: bool = True,
+        dflash_conf_thresh: float = 0.08,
+        dflash_min_k: int = 6,
+        dflash_max_k: int = 16,
+        dflash_k1_thresh: float = 1.50,
+        dflash_k1_burst: int = 32,
     ) -> None:
+        if mtp_path is not None and dflash_path is not None:
+            raise ValueError("mtp_path and dflash_path are mutually exclusive; supply only one speculative sidecar")
         self.exe_path = exe_path
         self.model_path = model_path
         self.mtp_path = mtp_path
+        self.dflash_path = dflash_path
+        self.dflash_adaptive = bool(dflash_adaptive)
+        self.dflash_auto_k1 = bool(dflash_auto_k1)
+        self.dflash_conf_thresh = float(dflash_conf_thresh)
+        self.dflash_min_k = max(2, int(dflash_min_k))
+        self.dflash_max_k = max(2, int(dflash_max_k))
+        self.dflash_k1_thresh = float(dflash_k1_thresh)
+        self.dflash_k1_burst = max(4, int(dflash_k1_burst))
         self.kv_mode = kv_mode
         self.pp_mode = pp_mode
         self.max_ctx = max_ctx
@@ -1299,6 +1602,8 @@ class RDNADaemonClient:
         ]
         if mtp_path is not None:
             cmd.extend(["--mtp", str(mtp_path)])
+        if dflash_path is not None:
+            cmd.extend(["--dflash", str(dflash_path)])
         if self.cpu_embd:
             cmd.append("--cpu-embd")
 
@@ -1333,6 +1638,7 @@ class RDNADaemonClient:
         self.has_trunk_k3 = bool(info["has_trunk_k3"])
         self.has_ckpt_drop = bool(info["has_ckpt_drop"])
         self.has_cpu_embd = bool(info.get("has_cpu_embd", self.cpu_embd))
+        self.has_dflash = bool(info.get("has_dflash", dflash_path is not None))
 
         # Prefix Cache bookkeeping:
         #   slots 0..3 = 4-slot LRU system-prompt cache (multi-locale zh/en/ja/custom!)
@@ -1402,16 +1708,18 @@ class RDNADaemonClient:
             "has_trunk_k3": bool(caps & 2),
             "has_ckpt_drop": bool(caps & 4),
             "has_cpu_embd": bool(caps & 8),
+            "has_dflash": bool(caps & 16),
         }
 
     def _est_ckpt_bytes(self, pos: int) -> int:
-        # Conservative estimate of Host-RAM footprint (GDN + FA KV + optional MTP KV)
+        # Conservative estimate of Host-RAM footprint (GDN + FA KV + optional MTP/DFlash KV)
         n_pages = (pos + 15) // 16 if pos > 0 else 0
         fa_layers = max(1, self.n_layer // 4) + (1 if self.has_mtp else 0)
         b_per_ht = 544 if self.kv_mode_id == 0 else (208 if self.kv_mode_id == 2 else 144)
         # n_head_kv <= 4 across 0.8B/9B/27B
         kv_bytes = fa_layers * n_pages * 16 * 4 * b_per_ht
-        return int(self.gdn_snap_bytes) + kv_bytes + self.n_embd * 4
+        df_bytes = (6 * n_pages * 16 * 8 * 128 * 2 * 2) if getattr(self, "has_dflash", False) else 0
+        return int(self.gdn_snap_bytes) + kv_bytes + df_bytes + self.n_embd * 4
 
     def cmd_reset(self, clear_ckpts: bool = True) -> None:
         self._rpc(D_CMD_RESET)
@@ -1656,6 +1964,65 @@ class RDNADaemonClient:
         if res[0] < 0:
             raise RuntimeError(f"Daemon D_CMD_TRUNK_VERIFY_K3 rejected (code={res[0]}, pos={trunk_pos})")
         return res
+
+    def cmd_dflash_draft(
+        self, cur_tok: int, pos: int, max_k: int = 16,
+        adaptive: bool = True, min_k: int = 6, conf_thresh: float = 0.08,
+    ) -> List[int]:
+        body = struct.pack(
+            "<iiBBBBf",
+            int(cur_tok), int(pos),
+            max(2, min(255, int(max_k))),
+            1 if adaptive else 0,
+            max(2, min(255, int(min_k))),
+            0,
+            float(conf_thresh),
+        )
+        raw = self._rpc(D_CMD_DFLASH_DRAFT, body)
+        k_verify = struct.unpack("<i", raw[:4])[0]
+        if k_verify < 1:
+            raise RuntimeError(f"Daemon D_CMD_DFLASH_DRAFT rejected (code={k_verify}, pos={pos})")
+        n_draft = k_verify - 1
+        if n_draft <= 0:
+            return []
+        return list(struct.unpack(f"<{n_draft}i", raw[4 : 4 + 4 * n_draft]))
+
+    def cmd_dflash_verify(
+        self, cur_tok: int, pos: int, draft_toks: List[int], save_h: bool, sp: bytes,
+        hist_ids: bytes, hist_cnts: bytes, nh: int,
+        masks: Optional[List[bytes]] = None,
+    ) -> List[int]:
+        k_verify = 1 + len(draft_toks)
+        mw = (self.n_vocab + 31) // 32
+        n_masks = 0
+        mask_w = 0
+        mask_blob = b""
+        if masks is not None:
+            if len(masks) != k_verify:
+                raise ValueError(f"Expected {k_verify} grammar bitmasks, got {len(masks)}")
+            parts: List[bytes] = []
+            for bm in masks:
+                mb, nm = _mask_to_u32_bytes(bm, mw)
+                if nm < mw:
+                    mb = mb + (b"\x00" * ((mw - nm) * 4))
+                parts.append(mb)
+            n_masks = k_verify
+            mask_w = mw
+            mask_blob = b"".join(parts)
+        hdr = struct.pack(
+            "<iiBBBB",
+            int(cur_tok), int(pos),
+            k_verify, n_masks,
+            1 if save_h else 0,
+            0,
+        )
+        draft_blob = struct.pack(f"<{len(draft_toks)}i", *draft_toks) if draft_toks else b""
+        body = hdr + sp + struct.pack("<III", mask_w, nh, 0) + draft_blob + mask_blob + hist_ids + hist_cnts
+        raw = self._rpc(D_CMD_DFLASH_VERIFY, body)
+        produced = struct.unpack("<i", raw[:4])[0]
+        if produced < 1:
+            raise RuntimeError(f"Daemon D_CMD_DFLASH_VERIFY rejected (code={produced}, pos={pos}, K={k_verify})")
+        return list(struct.unpack(f"<{produced}i", raw[4 : 4 + 4 * produced]))
 
     def shutdown(self) -> None:
         acquired = self.lock.acquire(timeout=3.0)
@@ -2260,6 +2627,7 @@ class RDNAInferenceEngine:
         if phrase_rules_path is not None:
             self._reload_phrase_rules_if_changed(force=True)
         self.default_stop_ids = {x for x in (self.tok.eos_id, self.tok.eot_id, daemon.eos_id, daemon.eot_id) if x >= 0}
+        self._ngram_index = IncrementalNgramIndex()
         self._fr_profiles: Dict[str, List[int]] = {}
         self._active_draft_tiles_sig: Optional[Tuple[int, ...]] = None
         if daemon.has_mtp and daemon.use_fr_spec and (daemon.n_vocab // 32) > DRAFT_SUB_TILES:
@@ -2598,7 +2966,7 @@ class RDNAInferenceEngine:
         m = llguidance.LLMatcher(self.ltok, ir)
         if m.is_error():
             raise ValueError(f"Invalid {kind} grammar: {m.get_error()}")
-        return m
+        return _CachedLLMatcher(m)
 
     @staticmethod
     def format_chat_messages(
@@ -2882,6 +3250,10 @@ class RDNAInferenceEngine:
         ngram_k3_steps = 0
         ngram_accepts = 0
         ngram_d2_accepts = 0
+        dflash_steps = 0
+        dflash_accepted = 0
+        dflash_k1_cb_toks = 0
+        dflash_truncated_stop = False
         phrase_replacements = 0
         finish_reason = "length"
         recent: collections.deque = collections.deque(maxlen=256)
@@ -4037,70 +4409,29 @@ class RDNAInferenceEngine:
                                     trunk_pos += 1
                                     cur_tok = tv
                 elif not stopped and cur_tok is not None:
-                    # ---- No-MTP Decode Loop: Zero-VRAM Lossless K=3 N-gram + Direct-FF Spec OR Graphed K=1 ----
-                    use_ngram_k3 = bool(d.has_trunk_k3 and use_mtp and (redir is None))
-                    ngram_seq: List[int] = []
-                    ng3: Dict[Tuple[int, int, int], List[int]] = {}
-
-                    def ng_push(t: int) -> None:
-                        idx = len(ngram_seq)
-                        ngram_seq.append(t)
-                        if idx >= 3:
-                            k = (ngram_seq[idx - 3], ngram_seq[idx - 2], ngram_seq[idx - 1])
-                            lst = ng3.get(k)
-                            if lst is None:
-                                ng3[k] = [idx]
-                            else:
-                                lst.append(idx)
-                                if len(lst) > 12:
-                                    del lst[0]
+                    # ---- No-MTP Decode Loop: Native DFlash (if loaded) OR Zero-VRAM K=3 N-gram Spec OR Graphed K=1 ----
+                    use_dflash = bool(getattr(d, "has_dflash", False) and use_mtp and (redir is None))
+                    use_ngram_k3 = bool((not use_dflash) and d.has_trunk_k3 and use_mtp and (redir is None))
+                    df_ema_tau = 2.5
+                    df_streak = 0
+                    df_k1_burst_rem = 0
+                    df_auto_k1 = bool(getattr(d, "dflash_auto_k1", True))
+                    df_k1_thresh = float(getattr(d, "dflash_k1_thresh", 1.50))
+                    df_k1_burst = int(getattr(d, "dflash_k1_burst", 32))
+                    df_adaptive = bool(getattr(d, "dflash_adaptive", True))
+                    df_conf = float(getattr(d, "dflash_conf_thresh", 0.08))
+                    df_min_k = int(getattr(d, "dflash_min_k", 6))
+                    df_max_k = int(getattr(d, "dflash_max_k", 16))
+                    ng_idx = getattr(self, "_ngram_index", None)
+                    if ng_idx is None:
+                        ng_idx = IncrementalNgramIndex()
+                        self._ngram_index = ng_idx
 
                     def ng_sync(target_cur: int) -> None:
-                        cur_n = len(ngram_seq)
-                        comm_n = len(committed_tokens)
-                        for i in range(cur_n, comm_n):
-                            ng_push(committed_tokens[i])
-                        if len(ngram_seq) == comm_n:
-                            ng_push(target_cur)
+                        ng_idx.sync(committed_tokens, target_cur)
 
                     def ng_propose(extra_tok: Optional[int] = None) -> Tuple[Optional[int], Optional[int]]:
-                        n_cur = len(ngram_seq)
-                        if extra_tok is None:
-                            if n_cur < 4:
-                                return None, None
-                            k = (ngram_seq[n_cur - 3], ngram_seq[n_cur - 2], ngram_seq[n_cur - 1])
-                            cands = ng3.get(k)
-                            if not cands:
-                                return None, None
-                            best_pos = -1
-                            best_mlen = 0
-                            for pos in reversed(cands):
-                                if pos >= n_cur:
-                                    continue
-                                mlen = 3
-                                while mlen < 8 and pos - mlen - 1 >= 0 and n_cur - mlen - 1 >= 0:
-                                    if ngram_seq[pos - mlen - 1] == ngram_seq[n_cur - mlen - 1]:
-                                        mlen += 1
-                                    else:
-                                        break
-                                if mlen > best_mlen:
-                                    best_mlen = mlen
-                                    best_pos = pos
-                                    if mlen >= 6:
-                                        break
-                            if best_pos < 0:
-                                return None, None
-                            c1 = ngram_seq[best_pos]
-                            c2 = ngram_seq[best_pos + 1] if (best_pos + 1 < n_cur) else None
-                            return c1, c2
-                        if n_cur < 3:
-                            return None, None
-                        k = (ngram_seq[n_cur - 2], ngram_seq[n_cur - 1], extra_tok)
-                        cands = ng3.get(k)
-                        if not cands:
-                            return None, None
-                        pos = cands[-1]
-                        return (ngram_seq[pos] if pos < n_cur else None), None
+                        return ng_idx.propose(extra_tok)
 
                     while not stopped and cur_tok is not None and emitted_count < max_tokens:
                         if is_cancelled():
@@ -4116,7 +4447,8 @@ class RDNAInferenceEngine:
                             need_pp_ff = (
                                 len(ff_cur) >= 4
                                 or (len(ff_cur) >= 1 and (
-                                    not use_ngram_k3
+                                    use_dflash
+                                    or not use_ngram_k3
                                     or rem <= len(ff_cur)
                                     or (trunk_pos + 3 >= d.max_ctx_toks)
                                     or any(ft in self.default_stop_ids for ft in ff_cur)
@@ -4127,6 +4459,103 @@ class RDNAInferenceEngine:
                                 for s_out in ds:
                                     yield {"type": "delta", "text": s_out}
                                 continue
+
+                        # Native RDNA 4 DFlash Block-Diffusion Speculative Decode (+ Auto-K1 Circuit Breaker)
+                        if use_dflash and rem >= 2 and (trunk_pos + 2 < d.max_ctx_toks):
+                            if df_k1_burst_rem > 0:
+                                df_k1_burst_rem -= 1
+                                dflash_k1_cb_toks += 1
+                                if df_k1_burst_rem == 0:
+                                    df_streak = 0
+                                    df_ema_tau = 1.75
+                            else:
+                                k_cap = min(df_max_k, rem, d.max_ctx_toks - trunk_pos)
+                                raw_drafts = d.cmd_dflash_draft(
+                                    cur_tok, trunk_pos, max_k=k_cap,
+                                    adaptive=df_adaptive, min_k=df_min_k, conf_thresh=df_conf,
+                                )
+                                df_valid: List[int] = []
+                                df_masks: Optional[List[bytes]] = None
+                                if matcher is not None:
+                                    bm_df0 = matcher.compute_bitmask()
+                                    _assert_matcher_ok(matcher)
+                                    df_masks = [bm_df0]
+                                    rolled = 0
+                                    for dtok in raw_drafts:
+                                        if dtok in self.default_stop_ids or not _mask_allows(df_masks[-1], dtok):
+                                            break
+                                        if not matcher.consume_token(dtok):
+                                            break
+                                        rolled += 1
+                                        if matcher.is_stopped():
+                                            break
+                                        bm_next = matcher.compute_bitmask()
+                                        _assert_matcher_ok(matcher)
+                                        df_valid.append(dtok)
+                                        df_masks.append(bm_next)
+                                    if rolled > 0:
+                                        matcher.rollback(rolled)
+                                else:
+                                    for dtok in raw_drafts:
+                                        if dtok in self.default_stop_ids:
+                                            break
+                                        df_valid.append(dtok)
+
+                                if df_valid:
+                                    h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
+                                    emitted_df = d.cmd_dflash_verify(
+                                        cur_tok, trunk_pos, df_valid, True, sp,
+                                        h_ids, h_cnts, nh, masks=df_masks,
+                                    )
+                                    n_prod = len(emitted_df)
+                                    dflash_steps += 1
+                                    dflash_accepted += max(0, n_prod - 1)
+                                    df_ema_tau = 0.75 * df_ema_tau + 0.25 * float(n_prod)
+                                    df_streak += 1
+                                    if df_auto_k1 and df_streak >= 6 and df_ema_tau < df_k1_thresh:
+                                        df_k1_burst_rem = df_k1_burst
+
+                                    committed_tokens.append(cur_tok)
+                                    if n_prod > 1:
+                                        committed_tokens.extend(emitted_df[:-1])
+                                    trunk_pos += n_prod
+
+                                    for idx_c, tok in enumerate(emitted_df):
+                                        if matcher is not None:
+                                            if tok < 0 or not matcher.consume_token(tok):
+                                                finish_reason = "stop"
+                                                stopped = True
+                                                if idx_c + 1 < n_prod:
+                                                    dflash_truncated_stop = True
+                                                break
+                                        if tok in self.default_stop_ids:
+                                            finish_reason = "stop"
+                                            stopped = True
+                                            if idx_c + 1 < n_prod:
+                                                dflash_truncated_stop = True
+                                            break
+                                        emitted_count += 1
+                                        if need_hist:
+                                            recent.append(tok)
+                                        out_s, st_hit = push_text(decode_token_text(tok))
+                                        if out_s:
+                                            yield {"type": "delta", "text": out_s}
+                                        if st_hit or (matcher is not None and matcher.is_stopped()):
+                                            finish_reason = "stop"
+                                            stopped = True
+                                            if idx_c + 1 < n_prod:
+                                                dflash_truncated_stop = True
+                                            break
+                                        if emitted_count >= max_tokens:
+                                            finish_reason = "length"
+                                            stopped = True
+                                            if idx_c + 1 < n_prod:
+                                                dflash_truncated_stop = True
+                                            break
+                                    if stopped:
+                                        break
+                                    cur_tok = emitted_df[-1]
+                                    continue
 
                         # Zero-VRAM Lossless K=3 N-gram + Direct-FF Bundling (falls back to K=1 with 0 overhead on miss!)
                         spec_d1: Optional[int] = None
@@ -4359,7 +4788,7 @@ class RDNAInferenceEngine:
 
             gen_ms = (time.perf_counter() - t_gen0) * 1000.0
             if not cancelled:
-                if (not d.has_mtp) or active_mtp:
+                if ((not d.has_mtp) or active_mtp) and (not dflash_truncated_stop):
                     self._save_turn_checkpoint(committed_tokens)
             else:
                 return
@@ -4392,6 +4821,10 @@ class RDNAInferenceEngine:
                 "ngram_k3_steps": ngram_k3_steps,
                 "ngram_accepts": ngram_accepts,
                 "ngram_d2_accepts": ngram_d2_accepts,
+                "dflash_steps": dflash_steps,
+                "dflash_accepted": dflash_accepted,
+                "dflash_mean_tau": round((dflash_steps + dflash_accepted) / dflash_steps, 3) if dflash_steps > 0 else None,
+                "dflash_k1_cb_toks": dflash_k1_cb_toks,
                 "ff_tokens_skipped": ff_skipped,
                 "phrase_replacements": phrase_replacements,
             },
@@ -4565,7 +4998,7 @@ def _parse_opt_bool(body: Dict[str, Any], key: str, default: bool) -> bool:
     return val
 
 
-SERVER_VERSION = "2.15.0"
+SERVER_VERSION = "2.16.0"
 
 
 def create_app(
@@ -4626,7 +5059,10 @@ def create_app(
             "mtp": engine.daemon.has_mtp,
             "mtp_k": engine.daemon.mtp_k if engine.daemon.has_mtp else 1,
             "fr_spec": bool(engine.daemon.use_fr_spec and engine.daemon.has_mtp),
-            "trunk_k3": bool(engine.daemon.has_trunk_k3 and not engine.daemon.has_mtp),
+            "dflash": bool(getattr(engine.daemon, "has_dflash", False)),
+            "dflash_adaptive": bool(getattr(engine.daemon, "dflash_adaptive", True)) if getattr(engine.daemon, "has_dflash", False) else False,
+            "dflash_auto_k1": bool(getattr(engine.daemon, "dflash_auto_k1", True)) if getattr(engine.daemon, "has_dflash", False) else False,
+            "trunk_k3": bool(engine.daemon.has_trunk_k3 and not engine.daemon.has_mtp and not getattr(engine.daemon, "has_dflash", False)),
             "full_kv_ckpt": bool(engine.daemon.has_full_kv_ckpt),
             "prefix_cache_slots": 8 if engine.daemon.has_full_kv_ckpt else 2,
             "kv_mode": engine.daemon.kv_mode,
@@ -5181,6 +5617,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="RDNA-QuantKit Resident OpenAI-Compatible Server")
     ap.add_argument("--model", required=True, help="Path to RDNA-quantized GGUF")
     ap.add_argument("--mtp", default="", help="Optional MTP sidecar GGUF (e.g., MTP-Q4I.gguf)")
+    ap.add_argument("--dflash", default="", help="Optional native RDNA-DFLASH block-diffusion sidecar GGUF (mutually exclusive with --mtp)")
+    ap.add_argument("--dflash-adaptive", type=int, default=1, choices=[0, 1], help="Enable confidence-gated adaptive verify K_eff for DFlash (default: 1)")
+    ap.add_argument("--dflash-auto-k1", type=int, default=1, choices=[0, 1], help="Enable automatic Graphed K=1 circuit breaker when rolling tau < threshold (default: 1)")
+    ap.add_argument("--dflash-conf", type=float, default=0.08, help="DFlash adaptive-K cumulative top-1 confidence threshold (default: 0.08)")
+    ap.add_argument("--dflash-min-k", type=int, default=6, help="DFlash minimum adaptive verify length (default: 6)")
+    ap.add_argument("--dflash-max-k", type=int, default=16, help="DFlash maximum verify length (default: 16)")
+    ap.add_argument("--dflash-k1-thresh", type=float, default=1.50, help="Auto-K1 EMA tau threshold (default: 1.50)")
+    ap.add_argument("--dflash-k1-burst", type=int, default=32, help="Auto-K1 Graphed K=1 burst length before re-probing DFlash (default: 32)")
     ap.add_argument("--exe", default=str(KIT_DIR / "rdna9070_engine" / "rdna9070.exe"))
     ap.add_argument("--kv", default="q8_0", choices=["q8_0", "rdna2_k4", "rdna2"])
     ap.add_argument(
@@ -5208,6 +5652,10 @@ def main() -> int:
 
     model_path = Path(args.model)
     mtp_path = Path(args.mtp) if args.mtp else None
+    dflash_path = Path(args.dflash) if args.dflash else None
+    if mtp_path is not None and dflash_path is not None:
+        print("[RDNA-SERVER] ERROR: --mtp and --dflash are mutually exclusive; specify only one.", file=sys.stderr, flush=True)
+        return 2
     exe_path = Path(args.exe)
     model_id = args.model_id or model_path.stem
     vocab_fb = Path(args.vocab_gguf) if args.vocab_gguf and os.path.exists(args.vocab_gguf) else None
@@ -5215,8 +5663,9 @@ def main() -> int:
 
     print(
         f"[RDNA-SERVER] Starting daemon: {exe_path.name} | model={model_path.name} | cpu_embd={args.cpu_embd} | "
-        f"mtp={mtp_path.name if mtp_path else 'OFF'} (K={args.mtp_k}, fr_spec={args.fr_spec}) | kv={args.kv} | "
-        f"pp={args.pp_mode} | phrase_rules={phrase_rules_path.name if phrase_rules_path else 'OFF'} | "
+        f"mtp={mtp_path.name if mtp_path else 'OFF'} (K={args.mtp_k}, fr_spec={args.fr_spec}) | "
+        f"dflash={dflash_path.name if dflash_path else 'OFF'} (adp={args.dflash_adaptive}, auto_k1={args.dflash_auto_k1}) | "
+        f"kv={args.kv} | pp={args.pp_mode} | phrase_rules={phrase_rules_path.name if phrase_rules_path else 'OFF'} | "
         f"cpu_embed={Path(args.embed_model).name if args.embed_model else 'OFF'}",
         file=sys.stderr, flush=True,
     )
@@ -5224,6 +5673,14 @@ def main() -> int:
         exe_path=exe_path, model_path=model_path, mtp_path=mtp_path,
         kv_mode=args.kv, pp_mode=args.pp_mode, max_ctx=args.max_ctx, device=args.device, mtp_k=args.mtp_k,
         use_fr_spec=bool(args.fr_spec), rocm_bin_dirs=args.rocm_bin, cpu_embd=bool(args.cpu_embd),
+        dflash_path=dflash_path,
+        dflash_adaptive=bool(args.dflash_adaptive),
+        dflash_auto_k1=bool(args.dflash_auto_k1),
+        dflash_conf_thresh=float(args.dflash_conf),
+        dflash_min_k=int(args.dflash_min_k),
+        dflash_max_k=int(args.dflash_max_k),
+        dflash_k1_thresh=float(args.dflash_k1_thresh),
+        dflash_k1_burst=int(args.dflash_k1_burst),
     )
     embed_engine = None
     try:

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <vector>
+#include "rdna_cow_kv.cuh"
 
 // ============================================================================
 // Binary Stdio Resident Daemon Mode for rdna9070.exe (--daemon)
@@ -38,6 +39,8 @@ enum DaemonOp : uint32_t {
     D_CMD_TRUNK_VERIFY_K3   = 16,
     D_CMD_CKPT_DROP         = 17,
     D_CMD_GET_LOGITS        = 18,
+    D_CMD_DFLASH_DRAFT      = 19,
+    D_CMD_DFLASH_VERIFY     = 20,
 };
 
 struct DaemonHdr {
@@ -49,9 +52,11 @@ struct DaemonCheckpoint {
     int32_t pos = 0;
     int32_t fa_kv_pages = 0;
     int32_t mtp_kv_pages = 0;
+    int32_t df_kv_pages = 0;
     std::vector<uint8_t> gdn_snap;
-    std::vector<uint8_t> fa_kv_snap;
-    std::vector<uint8_t> mtp_kv_snap;
+    CowKvSnapshot        fa_kv_snap_pages;
+    CowKvSnapshot        mtp_kv_snap_pages;
+    CowKvSnapshot        df_kv_snap_pages;
     std::vector<float>   last_h;
 };
 
@@ -110,9 +115,33 @@ static inline bool is_fast_greedy(const SamplerConfig & c, bool has_mask) {
             c.rep_penalty == 1.0f && c.freq_penalty == 0.0f && c.pres_penalty == 0.0f);
 }
 
+static inline int32_t dflash_sample_residual_excl(
+        const SparseDist & p, int32_t excl_tok, FastRng64 & rng) {
+    double rem_sum = 0.0;
+    int32_t last_alt = -1;
+    for (const auto & kv : p.items) {
+        if (kv.id != excl_tok && kv.val > 0.0f) {
+            rem_sum += (double)kv.val;
+            last_alt = kv.id;
+        }
+    }
+    if (last_alt < 0 || rem_sum <= 0.0) {
+        return p.items.empty() ? excl_tok : p.items[0].id;
+    }
+    double r = (double)rng.uniform01() * rem_sum;
+    double acc = 0.0;
+    for (const auto & kv : p.items) {
+        if (kv.id != excl_tok && kv.val > 0.0f) {
+            acc += (double)kv.val;
+            if (r < acc) return kv.id;
+        }
+    }
+    return last_alt;
+}
+
 static int run_daemon_loop(
         FILE * rpc_in, FILE * rpc_out,
-        const RDNAModel & model, const RDNAMTPModel & mtp,
+        const RDNAModel & model, const RDNAMTPModel & mtp, const RDNADFlashModel & df,
         InferenceState & st, const RDNAArchInfo & arch,
         const std::string & pp_mode_str, bool use_graph, int max_pages, int effective_max_ctx,
         bool use_fr_spec = true) {
@@ -120,12 +149,32 @@ static int run_daemon_loop(
 
     // Persistent workspaces allocated ONCE for entire daemon lifetime (0 per-request hipMalloc!)
     PrefillWorkspace pw;
-    pw.init(model, s, arch, 512, pp_mode_str);
+    if (df.loaded) {
+        pw.init(model, s, arch, 512, pp_mode_str, df.fc_in_dim, (size_t)df.fc.M * df.fc.K);
+    } else {
+        pw.init(model, s, arch, 512, pp_mode_str);
+    }
     fprintf(stderr, "[RDNA-DAEMON] PrefillWorkspace ready: backend=%s, scratch=%.2f MiB\n",
             prefill_backend_name(pw.backend), pw.total_bytes / (1024.0 * 1024.0));
 
     MTPWorkspace mw;
-    if (mtp.loaded) {
+    DFlashWorkspace dw;
+    if (df.loaded) {
+        dw.init(model, df, st, effective_max_ctx);
+        if (use_graph) {
+            DFlashK1Capture k1c;
+            k1c.layer_to_slot = dw.h_layer_to_slot.data();
+            k1c.n_capture_layers = (int)df.target_layer_ids.size();
+            k1c.max_slots = DFlashWorkspace::FC_CHUNK;
+            k1c.d_ctx_hidden = dw.d_ctx_hidden;
+            HIP_CHECK(hipStreamBeginCapture(s, hipStreamCaptureModeGlobal));
+            dispatch_forward_pass(model, st, arch, false, false, nullptr, &k1c);
+            HIP_CHECK(hipStreamEndCapture(s, &dw.k1_graph));
+            HIP_CHECK(hipGraphInstantiate(&dw.k1_graph_exec, dw.k1_graph, nullptr, nullptr, 0));
+        }
+        fprintf(stderr, "[RDNA-DAEMON] DFlash ready: layers=%d block=%d ctx=%d ws=%.2f MiB (graph=%d)\n",
+                df.n_layer, df.block_size, effective_max_ctx, dw.total_bytes / (1024.0 * 1024.0), (int)use_graph);
+    } else if (mtp.loaded) {
         mw.init(model, st.n_gdn_layers, std::max(64, st.allocated_pages), max_pages, st.kv_page_bytes(), use_fr_spec);
         if (use_graph) {
             capture_trunk_k2_graph(model, st, arch, mw);
@@ -170,6 +219,18 @@ static int run_daemon_loop(
     };
 
     std::unordered_map<uint32_t, DaemonCheckpoint> ckpts;
+    CowKvTracker fa_cow;
+    CowKvTracker mtp_cow;
+    CowKvTracker df_cow;
+    int df_k1_pending = 0;
+    int df_k1_buf_start = -1;
+    auto flush_dflash_k1_pending = [&]() {
+        if (!df.loaded || df_k1_pending <= 0) return;
+        df_cow.mark_written_range(df_k1_buf_start, df_k1_pending, KV_PAGE_SIZE);
+        dispatch_dflash_ingest_context(model, df, pw, dw, dw.d_ctx_hidden, df_k1_pending, df_k1_buf_start, s);
+        df_k1_pending = 0;
+        df_k1_buf_start = -1;
+    };
     std::vector<uint8_t> req_buf;
     fprintf(stderr, "[RDNA-DAEMON] Ready for binary RPC commands.\n");
 
@@ -264,8 +325,9 @@ static int run_daemon_loop(
                 mtp.loaded ? 1 : 0, (int32_t)st.kv_mode, effective_max_ctx
             };
             uint64_t gdn_b = (uint64_t)st.gdn_state_slab_bytes;
-            // Capability bits (v2.15.0): bit0=full_kv_ckpt, bit1=trunk_k3, bit2=ckpt_drop, bit3=cpu_embd
-            uint32_t caps = 1u | (mw.trunk_k3_ready ? 2u : 0u) | 4u | (model.token_embd_on_host ? 8u : 0u);
+            // Capability bits (v2.16.0): bit0=full_kv_ckpt, bit1=trunk_k3, bit2=ckpt_drop, bit3=cpu_embd, bit4=dflash
+            uint32_t caps = 1u | (mw.trunk_k3_ready ? 2u : 0u) | 4u |
+                            (model.token_embd_on_host ? 8u : 0u) | (df.loaded ? 16u : 0u);
             memcpy(resp, vals, 32);
             memcpy(resp + 32, &gdn_b, 8);
             memcpy(resp + 40, &caps, 4);
@@ -273,6 +335,14 @@ static int run_daemon_loop(
 
         } else if (hdr.op == D_CMD_RESET) {
             st.reset(model);
+            fa_cow.reset();
+            mtp_cow.reset();
+            if (df.loaded) {
+                dw.reset();
+                df_cow.reset();
+                df_k1_pending = 0;
+                df_k1_buf_start = -1;
+            }
             HIP_CHECK(hipMemsetAsync(d_last_h, 0, (size_t)model.n_embd * sizeof(float), s));
             HIP_CHECK(hipStreamSynchronize(s));
             int32_t ok = 0;
@@ -284,18 +354,32 @@ static int run_daemon_loop(
                 uint32_t slot = 0; int32_t pos = 0;
                 memcpy(&slot, p + 0, 4); memcpy(&pos, p + 4, 4);
                 if (pos >= 0 && pos <= effective_max_ctx) {
+                    flush_dflash_k1_pending();
                     HIP_CHECK(hipStreamSynchronize(s));
                     DaemonCheckpoint & ck = ckpts[slot];
                     ck.pos = pos;
                     int n_pages = (pos > 0) ? ((pos + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE) : 0;
                     st.snapshot_gdn_to_host(ck.gdn_snap);
                     ck.fa_kv_pages = std::min(n_pages, st.allocated_pages);
-                    st.snapshot_fa_kv_to_host(ck.fa_kv_pages, ck.fa_kv_snap);
+                    fa_cow.save_snapshot(ck.fa_kv_pages, ck.fa_kv_snap_pages,
+                        [&](int pg, std::vector<uint8_t> & dst) { st.snapshot_fa_kv_page_to_host(pg, dst); });
                     ck.mtp_kv_pages = mtp.loaded ? std::min(n_pages, mw.allocated_pages) : 0;
-                    if (mtp.loaded) mw.snapshot_kv_to_host(ck.mtp_kv_pages, ck.mtp_kv_snap);
-                    else ck.mtp_kv_snap.clear();
+                    if (mtp.loaded) {
+                        mtp_cow.save_snapshot(ck.mtp_kv_pages, ck.mtp_kv_snap_pages,
+                            [&](int pg, std::vector<uint8_t> & dst) { mw.snapshot_kv_page_to_host(pg, dst, s); });
+                    } else {
+                        ck.mtp_kv_snap_pages.clear();
+                    }
+                    ck.df_kv_pages = df.loaded ? n_pages : 0;
+                    if (df.loaded) {
+                        df_cow.save_snapshot(ck.df_kv_pages, ck.df_kv_snap_pages,
+                            [&](int pg, std::vector<uint8_t> & dst) { dw.snapshot_kv_page_to_host(pg, dst, s); });
+                    } else {
+                        ck.df_kv_snap_pages.clear();
+                    }
                     ck.last_h.resize(model.n_embd);
-                    HIP_CHECK(hipMemcpy(ck.last_h.data(), d_last_h, (size_t)model.n_embd * sizeof(float), hipMemcpyDeviceToHost));
+                    HIP_CHECK(hipMemcpyAsync(ck.last_h.data(), d_last_h, (size_t)model.n_embd * sizeof(float), hipMemcpyDeviceToHost, s));
+                    HIP_CHECK(hipStreamSynchronize(s));
                     ok = 0;
                 }
             }
@@ -310,10 +394,31 @@ static int run_daemon_loop(
                 if (it != ckpts.end() && it->second.pos == pos) {
                     st.restore_gdn_from_host(it->second.gdn_snap);
                     if (it->second.fa_kv_pages > 0) {
-                        st.restore_fa_kv_from_host(it->second.fa_kv_pages, it->second.fa_kv_snap);
+                        st.ensure_pages(it->second.fa_kv_pages);
+                        fa_cow.restore_snapshot(it->second.fa_kv_snap_pages,
+                            [&](int pg, const std::vector<uint8_t> & src) { st.restore_fa_kv_page_from_host(pg, src); });
+                    } else {
+                        fa_cow.reset();
                     }
-                    if (mtp.loaded && it->second.mtp_kv_pages > 0) {
-                        mw.restore_kv_from_host(it->second.mtp_kv_pages, it->second.mtp_kv_snap, s);
+                    if (mtp.loaded) {
+                        if (it->second.mtp_kv_pages > 0) {
+                            mw.ensure_pages(it->second.mtp_kv_pages);
+                            mtp_cow.restore_snapshot(it->second.mtp_kv_snap_pages,
+                                [&](int pg, const std::vector<uint8_t> & src) { mw.restore_kv_page_from_host(pg, src, s); });
+                        } else {
+                            mtp_cow.reset();
+                        }
+                    }
+                    if (df.loaded) {
+                        df_k1_pending = 0;
+                        df_k1_buf_start = -1;
+                        if (it->second.df_kv_pages > 0) {
+                            df_cow.restore_snapshot(it->second.df_kv_snap_pages,
+                                [&](int pg, const std::vector<uint8_t> & src) { dw.restore_kv_page_from_host(pg, src, s); });
+                        } else {
+                            df_cow.reset();
+                        }
+                        dw.draft_kv_len = pos;
                     }
                     HIP_CHECK(hipMemcpyAsync(d_last_h, it->second.last_h.data(), (size_t)model.n_embd * sizeof(float), hipMemcpyHostToDevice, s));
                     HIP_CHECK(hipStreamSynchronize(s));
@@ -366,56 +471,82 @@ static int run_daemon_loop(
             if (mtp.loaded) mw.ensure_pages(std::min(max_pages, need_pages));
 
             if (n_toks > 0) {
-                // Bridge MTP KV across prefix/chunk boundary using saved d_last_h = h_{pos0 - 1}
-                if (warm_mtp && has_prev_h && pos0 > 0) {
-                    int32_t m_tok = toks[0], m_pos = pos0 - 1;
-                    HIP_CHECK(hipMemcpyAsync(mw.d_mtp_toks2, &m_tok, 4, hipMemcpyHostToDevice, s));
-                    HIP_CHECK(hipMemcpyAsync(mw.d_mtp_pos2,  &m_pos, 4, hipMemcpyHostToDevice, s));
-                    dispatch_mtp_step(model, mtp, st, arch, mw, d_last_h, 1, false);
-                }
-
-                if (n_toks >= 4) {
+                fa_cow.mark_written_range(pos0, n_toks, KV_PAGE_SIZE);
+                if (warm_mtp) mtp_cow.mark_written_range(std::max<int32_t>(0, pos0 - 1), n_toks + 1, KV_PAGE_SIZE);
+                if (df.loaded) {
+                    flush_dflash_k1_pending();
+                    if (pos0 < dw.draft_kv_len) dw.draft_kv_len = pos0;
                     ensure_ptoks(n_toks);
                     HIP_CHECK(hipMemcpyAsync(d_ptoks, toks, (size_t)n_toks * sizeof(int32_t), hipMemcpyHostToDevice, s));
-                    int pp_chunk = std::min(512, n_toks);
+                    int pp_chunk = std::min((int)DFlashWorkspace::FC_CHUNK, n_toks);
                     for (int off = 0; off < n_toks; off += pp_chunk) {
                         int take = std::min(pp_chunk, n_toks - off);
                         bool is_last_chunk = (off + take >= n_toks);
-                        if (warm_mtp && off > 0) {
-                            int32_t m_tok = toks[off], m_pos = pos0 + off - 1;
-                            HIP_CHECK(hipMemcpyAsync(mw.d_mtp_toks2, &m_tok, 4, hipMemcpyHostToDevice, s));
-                            HIP_CHECK(hipMemcpyAsync(mw.d_mtp_pos2,  &m_pos, 4, hipMemcpyHostToDevice, s));
-                            dispatch_mtp_step(model, mtp, st, arch, mw, d_last_h, 1, false);
-                        }
-                        dispatch_prefill_chunk(model, st, arch, pw, d_ptoks + off, take, pos0 + off, is_last_chunk && comp_logits);
-                        if (warm_mtp) {
-                            int n_warm = take - 1;
-                            if (n_warm > 0) {
-                                dispatch_mtp_kv_prefill_chunk(model, mtp, st, arch, pw, mw,
-                                                              d_ptoks + off + 1, toks + off + 1,
-                                                              pw.d_x, n_warm, pos0 + off);
-                            }
+                        DFlashVerifyHook phook;
+                        phook.layer_to_slot = dw.h_layer_to_slot.data();
+                        phook.n_capture_layers = (int)df.target_layer_ids.size();
+                        phook.d_ctx_hidden = dw.d_ctx_hidden;
+                        phook.capture_hidden = true;
+                        dispatch_prefill_chunk(model, st, arch, pw, d_ptoks + off, take, pos0 + off, is_last_chunk && comp_logits, nullptr, &phook);
+                        df_cow.mark_written_range(pos0 + off, take, KV_PAGE_SIZE);
+                        dispatch_dflash_ingest_context(model, df, pw, dw, dw.d_ctx_hidden, take, pos0 + off, s);
+                        if (is_last_chunk) {
                             HIP_CHECK(hipMemcpyAsync(d_last_h, pw.d_x + (size_t)(take - 1) * model.n_embd,
                                                      (size_t)model.n_embd * sizeof(float), hipMemcpyDeviceToDevice, s));
                         }
                     }
                 } else {
-                    // Fast graphed token-by-token prefill for short deltas (1..31 toks) & ff_tokens!
-                    for (int idx = 0; idx < n_toks; ++idx) {
-                        int32_t cur_pos = pos0 + idx;
-                        int32_t cur_tok = toks[idx];
-                        HIP_CHECK(hipMemcpyAsync(st.d_tok, &cur_tok, 4, hipMemcpyHostToDevice, s));
-                        HIP_CHECK(hipMemcpyAsync(st.d_pos, &cur_pos, 4, hipMemcpyHostToDevice, s));
-                        if (use_graph && st.graph_exec) HIP_CHECK(hipGraphLaunch(st.graph_exec, s));
-                        else dispatch_forward_pass(model, st, arch, false, false, nullptr);
-                        if (warm_mtp) {
-                            if (idx + 1 < n_toks) {
-                                int32_t nt = toks[idx + 1], mp = cur_pos;
-                                HIP_CHECK(hipMemcpyAsync(mw.d_mtp_toks2, &nt, 4, hipMemcpyHostToDevice, s));
-                                HIP_CHECK(hipMemcpyAsync(mw.d_mtp_pos2,  &mp, 4, hipMemcpyHostToDevice, s));
-                                dispatch_mtp_step(model, mtp, st, arch, mw, st.d_x, 1, false);
-                            } else {
-                                HIP_CHECK(hipMemcpyAsync(d_last_h, st.d_x, (size_t)model.n_embd * sizeof(float), hipMemcpyDeviceToDevice, s));
+                    // Bridge MTP KV across prefix/chunk boundary using saved d_last_h = h_{pos0 - 1}
+                    if (warm_mtp && has_prev_h && pos0 > 0) {
+                        int32_t m_tok = toks[0], m_pos = pos0 - 1;
+                        HIP_CHECK(hipMemcpyAsync(mw.d_mtp_toks2, &m_tok, 4, hipMemcpyHostToDevice, s));
+                        HIP_CHECK(hipMemcpyAsync(mw.d_mtp_pos2,  &m_pos, 4, hipMemcpyHostToDevice, s));
+                        dispatch_mtp_step(model, mtp, st, arch, mw, d_last_h, 1, false);
+                    }
+
+                    if (n_toks >= 4) {
+                        ensure_ptoks(n_toks);
+                        HIP_CHECK(hipMemcpyAsync(d_ptoks, toks, (size_t)n_toks * sizeof(int32_t), hipMemcpyHostToDevice, s));
+                        int pp_chunk = std::min(512, n_toks);
+                        for (int off = 0; off < n_toks; off += pp_chunk) {
+                            int take = std::min(pp_chunk, n_toks - off);
+                            bool is_last_chunk = (off + take >= n_toks);
+                            if (warm_mtp && off > 0) {
+                                int32_t m_tok = toks[off], m_pos = pos0 + off - 1;
+                                HIP_CHECK(hipMemcpyAsync(mw.d_mtp_toks2, &m_tok, 4, hipMemcpyHostToDevice, s));
+                                HIP_CHECK(hipMemcpyAsync(mw.d_mtp_pos2,  &m_pos, 4, hipMemcpyHostToDevice, s));
+                                dispatch_mtp_step(model, mtp, st, arch, mw, d_last_h, 1, false);
+                            }
+                            dispatch_prefill_chunk(model, st, arch, pw, d_ptoks + off, take, pos0 + off, is_last_chunk && comp_logits);
+                            if (warm_mtp) {
+                                int n_warm = take - 1;
+                                if (n_warm > 0) {
+                                    dispatch_mtp_kv_prefill_chunk(model, mtp, st, arch, pw, mw,
+                                                                  d_ptoks + off + 1, toks + off + 1,
+                                                                  pw.d_x, n_warm, pos0 + off);
+                                }
+                                HIP_CHECK(hipMemcpyAsync(d_last_h, pw.d_x + (size_t)(take - 1) * model.n_embd,
+                                                         (size_t)model.n_embd * sizeof(float), hipMemcpyDeviceToDevice, s));
+                            }
+                        }
+                    } else {
+                        // Fast graphed token-by-token prefill for short deltas (1..31 toks) & ff_tokens!
+                        for (int idx = 0; idx < n_toks; ++idx) {
+                            int32_t cur_pos = pos0 + idx;
+                            int32_t cur_tok = toks[idx];
+                            HIP_CHECK(hipMemcpyAsync(st.d_tok, &cur_tok, 4, hipMemcpyHostToDevice, s));
+                            HIP_CHECK(hipMemcpyAsync(st.d_pos, &cur_pos, 4, hipMemcpyHostToDevice, s));
+                            if (use_graph && st.graph_exec) HIP_CHECK(hipGraphLaunch(st.graph_exec, s));
+                            else dispatch_forward_pass(model, st, arch, false, false, nullptr);
+                            if (warm_mtp) {
+                                if (idx + 1 < n_toks) {
+                                    int32_t nt = toks[idx + 1], mp = cur_pos;
+                                    HIP_CHECK(hipMemcpyAsync(mw.d_mtp_toks2, &nt, 4, hipMemcpyHostToDevice, s));
+                                    HIP_CHECK(hipMemcpyAsync(mw.d_mtp_pos2,  &mp, 4, hipMemcpyHostToDevice, s));
+                                    dispatch_mtp_step(model, mtp, st, arch, mw, st.d_x, 1, false);
+                                } else {
+                                    HIP_CHECK(hipMemcpyAsync(d_last_h, st.d_x, (size_t)model.n_embd * sizeof(float), hipMemcpyDeviceToDevice, s));
+                                }
                             }
                         }
                     }
@@ -463,10 +594,37 @@ static int run_daemon_loop(
             const int32_t  * hcnt = (nh > 0) ? (hids + nh) : nullptr;
 
             st.ensure_pages(std::min(max_pages, (pos + 16 + KV_PAGE_SIZE) / KV_PAGE_SIZE));
+            fa_cow.mark_written_range(pos, 1, KV_PAGE_SIZE);
             HIP_CHECK(hipMemcpyAsync(st.d_tok, &in_tok, 4, hipMemcpyHostToDevice, s));
             HIP_CHECK(hipMemcpyAsync(st.d_pos, &pos,    4, hipMemcpyHostToDevice, s));
-            if (use_graph && st.graph_exec) HIP_CHECK(hipGraphLaunch(st.graph_exec, s));
-            else dispatch_forward_pass(model, st, arch, false, false, nullptr);
+            if (df.loaded) {
+                if (df_k1_pending > 0 && (pos != df_k1_buf_start + df_k1_pending || df_k1_pending >= DFlashWorkspace::FC_CHUNK)) {
+                    flush_dflash_k1_pending();
+                }
+                if (pos < dw.draft_kv_len) dw.draft_kv_len = pos;
+                if (df_k1_pending == 0) df_k1_buf_start = pos;
+                if (pos == dw.draft_kv_len + df_k1_pending) {
+                    int32_t cap_slot = df_k1_pending;
+                    HIP_CHECK(hipMemcpyAsync(st.d_step, &cap_slot, 4, hipMemcpyHostToDevice, s));
+                    if (use_graph && dw.k1_graph_exec) {
+                        HIP_CHECK(hipGraphLaunch(dw.k1_graph_exec, s));
+                    } else {
+                        DFlashK1Capture k1c;
+                        k1c.layer_to_slot = dw.h_layer_to_slot.data();
+                        k1c.n_capture_layers = (int)df.target_layer_ids.size();
+                        k1c.max_slots = DFlashWorkspace::FC_CHUNK;
+                        k1c.d_ctx_hidden = dw.d_ctx_hidden;
+                        dispatch_forward_pass(model, st, arch, false, false, nullptr, &k1c);
+                    }
+                    df_k1_pending++;
+                } else {
+                    if (use_graph && st.graph_exec) HIP_CHECK(hipGraphLaunch(st.graph_exec, s));
+                    else dispatch_forward_pass(model, st, arch, false, false, nullptr);
+                }
+            } else {
+                if (use_graph && st.graph_exec) HIP_CHECK(hipGraphLaunch(st.graph_exec, s));
+                else dispatch_forward_pass(model, st, arch, false, false, nullptr);
+            }
             if (save_h) HIP_CHECK(hipMemcpyAsync(d_last_h, st.d_x, (size_t)model.n_embd * sizeof(float), hipMemcpyDeviceToDevice, s));
             int32_t tok = run_sample_single(st.d_logits, st.d_part_val, st.d_part_idx, cfg, mask, (int)nm, hids, hcnt, (int)nh, nullptr);
             if (!daemon_write_frame(rpc_out, D_CMD_STEP_K1, &tok, 4)) break;
@@ -489,6 +647,7 @@ static int run_daemon_loop(
             const int32_t  * hcnt = (nh > 0) ? (hids + nh) : nullptr;
 
             mw.ensure_pages(std::min(max_pages, (mtp_pos + 16 + KV_PAGE_SIZE) / KV_PAGE_SIZE));
+            mtp_cow.mark_written_range(mtp_pos, 1, KV_PAGE_SIZE);
             HIP_CHECK(hipMemcpyAsync(mw.d_mtp_toks2, &first_tok, 4, hipMemcpyHostToDevice, s));
             HIP_CHECK(hipMemcpyAsync(mw.d_mtp_pos2,  &mtp_pos,   4, hipMemcpyHostToDevice, s));
             dispatch_mtp_step(model, mtp, st, arch, mw, d_last_h, 1, true);
@@ -526,6 +685,8 @@ static int run_daemon_loop(
             int need_p = std::min(max_pages, (trunk_pos + 16 + KV_PAGE_SIZE) / KV_PAGE_SIZE);
             st.ensure_pages(need_p);
             mw.ensure_pages(need_p);
+            fa_cow.mark_written_range(trunk_pos, 2, KV_PAGE_SIZE);
+            if (auto_cd) mtp_cow.mark_written_range(trunk_pos, 2, KV_PAGE_SIZE);
 
             int32_t in_toks[2] = { cur_tok, draft_tok };
             int32_t in_pos[2]  = { trunk_pos, trunk_pos + 1 };
@@ -644,6 +805,7 @@ static int run_daemon_loop(
             const int32_t  * hcnt = (nh > 0) ? (hids + nh) : nullptr;
 
             int32_t next_draft = -1;
+            if (accepted || do_draft) mtp_cow.mark_written_range(trunk_pos, 2, KV_PAGE_SIZE);
             if (accepted) {
                 HIP_CHECK(hipMemcpyAsync(d_last_h, mw.d_x2 + model.n_embd, (size_t)model.n_embd * sizeof(float), hipMemcpyDeviceToDevice, s));
                 if (do_draft) {
@@ -716,6 +878,7 @@ static int run_daemon_loop(
             const int32_t  * hcnt = (nh > 0) ? (hids + nh) : nullptr;
 
             mw.ensure_pages(std::min(max_pages, (mtp_pos + 16 + KV_PAGE_SIZE) / KV_PAGE_SIZE));
+            mtp_cow.mark_written_range(mtp_pos, 2, KV_PAGE_SIZE);
             HIP_CHECK(hipMemcpyAsync(mw.d_mtp_toks2, &first_tok, 4, hipMemcpyHostToDevice, s));
             HIP_CHECK(hipMemcpyAsync(mw.d_mtp_pos2,  &mtp_pos,   4, hipMemcpyHostToDevice, s));
             int32_t d1 = -1, d2 = -1;
@@ -804,6 +967,8 @@ static int run_daemon_loop(
             int need_p = std::min(max_pages, (trunk_pos + 16 + KV_PAGE_SIZE) / KV_PAGE_SIZE);
             st.ensure_pages(need_p);
             mw.ensure_pages(need_p);
+            fa_cow.mark_written_range(trunk_pos, 3, KV_PAGE_SIZE);
+            if (auto_cd) mtp_cow.mark_written_range(trunk_pos, 5, KV_PAGE_SIZE);
 
             int32_t in_toks[3] = { cur_tok, d1, d2 };
             int32_t in_pos[3]  = { trunk_pos, trunk_pos + 1, trunk_pos + 2 };
@@ -952,6 +1117,7 @@ static int run_daemon_loop(
             const int32_t  * hcnt = (nh > 0) ? (hids + nh) : nullptr;
 
             mw.ensure_pages(std::min(max_pages, (trunk_pos + 16 + KV_PAGE_SIZE) / KV_PAGE_SIZE));
+            mtp_cow.mark_written_range(trunk_pos, 5, KV_PAGE_SIZE);
             int32_t out_d1 = -1, out_d2 = -1;
             if (mode == 0) {
                 HIP_CHECK(hipMemcpyAsync(d_last_h, mw.d_x2 + (size_t)n_acc * model.n_embd,
@@ -1094,6 +1260,7 @@ static int run_daemon_loop(
 
             int need_p = std::min(max_pages, (trunk_pos + 16 + KV_PAGE_SIZE) / KV_PAGE_SIZE);
             st.ensure_pages(need_p);
+            fa_cow.mark_written_range(trunk_pos, 3, KV_PAGE_SIZE);
 
             int32_t in_toks[3] = { cur_tok, d1, d2 };
             int32_t in_pos[3]  = { trunk_pos, trunk_pos + 1, trunk_pos + 2 };
@@ -1177,6 +1344,205 @@ static int run_daemon_loop(
             int32_t resp[4] = { n_acc, t0, t1, t2 };
             if (!daemon_write_frame(rpc_out, D_CMD_TRUNK_VERIFY_K3, resp, 16)) break;
 
+        } else if (hdr.op == D_CMD_DFLASH_DRAFT) {
+            if (hdr.len < 16) break;
+            int32_t cur_tok = 0, pos = 0;
+            memcpy(&cur_tok, p + 0, 4); memcpy(&pos, p + 4, 4);
+            uint8_t max_k_req = p[8];
+            uint8_t adaptive  = p[9];
+            uint8_t min_k_req = p[10];
+            float conf_thresh = 0.08f;
+            memcpy(&conf_thresh, p + 12, 4);
+            if (!df.loaded || !valid_tok(cur_tok) || pos < 0 || pos + 1 >= effective_max_ctx) {
+                int32_t err = -2;
+                if (!daemon_write_frame(rpc_out, D_CMD_DFLASH_DRAFT, &err, 4)) break;
+                continue;
+            }
+            flush_dflash_k1_pending();
+            if (dw.draft_kv_len != pos) {
+                int32_t err = -3;
+                if (!daemon_write_frame(rpc_out, D_CMD_DFLASH_DRAFT, &err, 4)) break;
+                continue;
+            }
+            DFlashConfig dcfg;
+            dcfg.adaptive = (adaptive != 0);
+            dcfg.conf_thresh = conf_thresh;
+            dcfg.min_k = std::max(2, (int)min_k_req);
+            dcfg.max_k = std::min(df.block_size, std::max(2, (int)max_k_req));
+            int K_draft = std::min({dcfg.max_k, df.block_size, effective_max_ctx - pos});
+            std::vector<int32_t> resp(1 + std::max(0, K_draft - 1), 0);
+            int K_verify = 1;
+            if (K_draft > 1) {
+                K_verify = dispatch_dflash_draft_block(
+                    model, df, pw, dw, cur_tok, pos, K_draft, dcfg, resp.data() + 1, nullptr, s);
+            }
+            resp[0] = K_verify;
+            if (!daemon_write_frame(rpc_out, D_CMD_DFLASH_DRAFT, resp.data(), (uint32_t)(K_verify * sizeof(int32_t)))) break;
+
+        } else if (hdr.op == D_CMD_DFLASH_VERIFY) {
+            if (hdr.len < 60) break;
+            int32_t cur_tok = 0, pos = 0;
+            memcpy(&cur_tok, p + 0, 4); memcpy(&pos, p + 4, 4);
+            uint8_t K_verify = p[8];
+            uint8_t n_masks  = p[9];
+            uint8_t flags    = p[10];
+            bool save_h = (flags & 1u) != 0;
+            SamplerConfig cfg = unpack_sampler_wire(p + 12);
+            uint32_t mask_w = 0, nh = 0;
+            memcpy(&mask_w, p + 48, 4); memcpy(&nh, p + 52, 4);
+            bool ok_hdr = df.loaded && valid_tok(cur_tok) &&
+                          K_verify >= 1 && (int)K_verify <= df.block_size &&
+                          (n_masks == 0 || n_masks == K_verify) &&
+                          (n_masks == 0 || mask_w <= max_mask_w) &&
+                          nh <= max_hist_n &&
+                          pos >= 0 && pos + (int)K_verify <= effective_max_ctx;
+            size_t tail_need = 60ULL + (size_t)(K_verify > 0 ? K_verify - 1 : 0) * 4ULL +
+                               (size_t)n_masks * (size_t)mask_w * 4ULL + (size_t)nh * 8ULL;
+            if (!ok_hdr || tail_need > (size_t)hdr.len) {
+                int32_t err = -2;
+                if (!daemon_write_frame(rpc_out, D_CMD_DFLASH_VERIFY, &err, 4)) break;
+                continue;
+            }
+            const int32_t * draft_in = (const int32_t *)(p + 60);
+            for (int i = 0; i < (int)K_verify - 1; ++i) {
+                if (!valid_tok(draft_in[i])) { ok_hdr = false; break; }
+            }
+            if (!ok_hdr) {
+                int32_t err = -2;
+                if (!daemon_write_frame(rpc_out, D_CMD_DFLASH_VERIFY, &err, 4)) break;
+                continue;
+            }
+            flush_dflash_k1_pending();
+            if (dw.draft_kv_len != pos) {
+                int32_t err = -3;
+                if (!daemon_write_frame(rpc_out, D_CMD_DFLASH_VERIFY, &err, 4)) break;
+                continue;
+            }
+            const uint32_t * masks_base = (n_masks > 0 && mask_w > 0)
+                ? (const uint32_t *)(p + 60 + (size_t)(K_verify - 1) * 4ULL) : nullptr;
+            const int32_t * hids = (nh > 0)
+                ? (const int32_t *)(p + 60 + (size_t)(K_verify - 1) * 4ULL + (size_t)n_masks * (size_t)mask_w * 4ULL) : nullptr;
+            const int32_t * hcnt = (nh > 0) ? (hids + nh) : nullptr;
+
+            int need_p = std::min(max_pages, (pos + (int)K_verify + 16 + KV_PAGE_SIZE) / KV_PAGE_SIZE);
+            st.ensure_pages(need_p);
+            fa_cow.mark_written_range(pos, (int)K_verify, KV_PAGE_SIZE);
+            if (K_verify > 1) dispatch_dflash_snapshot_gdn(st, dw, s);
+
+            std::vector<int32_t> block_ids((size_t)K_verify, 0);
+            block_ids[0] = cur_tok;
+            for (int i = 1; i < (int)K_verify; ++i) block_ids[i] = draft_in[i - 1];
+            HIP_CHECK(hipMemcpyAsync(dw.d_block_toks, block_ids.data(), (size_t)K_verify * 4, hipMemcpyHostToDevice, s));
+
+            DFlashVerifyHook vhook;
+            vhook.layer_to_slot = dw.h_layer_to_slot.data();
+            vhook.n_capture_layers = (int)df.target_layer_ids.size();
+            vhook.d_ctx_hidden = dw.d_ctx_hidden;
+            vhook.capture_hidden = true;
+            vhook.record_gdn = (K_verify > 1);
+            vhook.d_rec_qkv  = dw.d_rec_qkv.data();
+            vhook.d_rec_g    = dw.d_rec_g.data();
+            vhook.d_rec_beta = dw.d_rec_beta.data();
+            vhook.all_logits = true;
+            vhook.d_verify_logits = dw.d_verify_logits;
+            dispatch_prefill_chunk(model, st, arch, pw, dw.d_block_toks, (int)K_verify, pos, false, nullptr, &vhook);
+
+            std::vector<int32_t> emitted;
+            emitted.reserve((size_t)K_verify);
+            bool fast_g = is_fast_greedy(cfg, n_masks > 0);
+            if (fast_g) {
+                dflash_logits_argmax_lse_stage1_kernel<<<dim3(256, K_verify), 256, 0, s>>>(
+                    dw.d_verify_logits, model.n_vocab, dw.d_part_m, dw.d_part_l, dw.d_part_idx);
+                dflash_logits_argmax_lse_stage2_kernel<<<K_verify, 256, 0, s>>>(
+                    dw.d_part_m, dw.d_part_l, dw.d_part_idx, 256, dw.d_out_toks, nullptr);
+                HIP_CHECK(hipMemcpyAsync(dw.h_toks_pin, dw.d_out_toks, (size_t)K_verify * 4, hipMemcpyDeviceToHost, s));
+                HIP_CHECK(hipStreamSynchronize(s));
+                for (int i = 0; i < (int)K_verify; ++i) {
+                    int32_t t_i = dw.h_toks_pin[i];
+                    emitted.push_back(t_i);
+                    if (i + 1 >= (int)K_verify || is_eos_tok(t_i) || t_i != draft_in[i]) break;
+                }
+            } else {
+                bool use_pen = (cfg.rep_penalty != 1.0f || cfg.freq_penalty != 0.0f || cfg.pres_penalty != 0.0f);
+                std::unordered_map<int32_t, int32_t> hmap;
+                if (use_pen && nh > 0) {
+                    hmap.reserve((size_t)nh + (size_t)K_verify);
+                    for (uint32_t k = 0; k < nh; ++k) hmap[hids[k]] = hcnt[k];
+                }
+                std::vector<int32_t> cur_hids, cur_hcnts;
+                for (int i = 0; i < (int)K_verify; ++i) {
+                    float * row_logits = dw.d_verify_logits + (size_t)i * model.n_vocab;
+                    const uint32_t * m_i = masks_base ? (masks_base + (size_t)i * (size_t)mask_w) : nullptr;
+                    int cur_nh = 0;
+                    if (use_pen && !hmap.empty()) {
+                        cur_hids.clear(); cur_hcnts.clear();
+                        cur_hids.reserve(std::min<size_t>(hmap.size(), (size_t)SamplerWorkspace::MAX_HIST));
+                        cur_hcnts.reserve(std::min<size_t>(hmap.size(), (size_t)SamplerWorkspace::MAX_HIST));
+                        for (const auto & kv : hmap) {
+                            if ((int)cur_hids.size() >= SamplerWorkspace::MAX_HIST) break;
+                            cur_hids.push_back(kv.first);
+                            cur_hcnts.push_back(kv.second);
+                        }
+                        cur_nh = (int)cur_hids.size();
+                        sw.upload_history(cur_hids.data(), cur_hcnts.data(), cur_nh, s);
+                    }
+                    bool has_m = (m_i != nullptr && mask_w > 0);
+                    if (has_m) sw.upload_mask(0, m_i, (int)mask_w, s);
+                    sw.enqueue_filter_and_compact(0, row_logits, st.d_part_val, st.d_part_idx, cfg, has_m, cur_nh, s);
+                    HIP_CHECK(hipMemcpyAsync(sw.h_arg2, sw.d_arg2, sizeof(int32_t), hipMemcpyDeviceToHost, s));
+                    if (cfg.temperature > 0.0f) {
+                        HIP_CHECK(hipMemcpyAsync(sw.h_max2, sw.d_max2, sizeof(float),   hipMemcpyDeviceToHost, s));
+                        HIP_CHECK(hipMemcpyAsync(sw.h_cnt2, sw.d_cnt2, sizeof(int32_t), hipMemcpyDeviceToHost, s));
+                    }
+                    HIP_CHECK(hipStreamSynchronize(s));
+                    SparseDist p_i;
+                    int32_t arg_i = 0;
+                    sw.finalize_sparse_dist(0, row_logits, cfg, p_i, arg_i, s);
+
+                    if (cfg.temperature <= 0.0f) {
+                        int32_t t_i = arg_i;
+                        emitted.push_back(t_i);
+                        if (i + 1 >= (int)K_verify || is_eos_tok(t_i) || t_i != draft_in[i]) break;
+                    } else if (i + 1 >= (int)K_verify) {
+                        int32_t t_i = SamplerWorkspace::draw_from_dist(p_i, rng);
+                        emitted.push_back(t_i);
+                        break;
+                    } else {
+                        int32_t d_cand = draft_in[i];
+                        float pd = 0.0f;
+                        for (const auto & kv : p_i.items) {
+                            if (kv.id == d_cand) { pd = kv.val; break; }
+                        }
+                        float u = rng.uniform01();
+                        if (pd > 0.0f && u < pd) {
+                            emitted.push_back(d_cand);
+                            if (is_eos_tok(d_cand)) break;
+                        } else {
+                            int32_t t_i = dflash_sample_residual_excl(p_i, d_cand, rng);
+                            emitted.push_back(t_i);
+                            break;
+                        }
+                    }
+                    if (use_pen) hmap[emitted.back()] += 1;
+                }
+            }
+
+            int produced = (int)emitted.size();
+            if ((int)K_verify > 1 && produced < (int)K_verify) {
+                dispatch_dflash_rollback_gdn(model, st, pw, dw, produced, (int)K_verify, s);
+            }
+            df_cow.mark_written_range(pos, produced, KV_PAGE_SIZE);
+            dispatch_dflash_ingest_context(model, df, pw, dw, dw.d_ctx_hidden, produced, pos, s);
+            if (save_h && produced > 0) {
+                HIP_CHECK(hipMemcpyAsync(d_last_h, pw.d_x + (size_t)(produced - 1) * model.n_embd,
+                                         (size_t)model.n_embd * sizeof(float), hipMemcpyDeviceToDevice, s));
+            }
+            HIP_CHECK(hipStreamSynchronize(s));
+            std::vector<int32_t> resp(1 + produced);
+            resp[0] = produced;
+            for (int i = 0; i < produced; ++i) resp[1 + i] = emitted[i];
+            if (!daemon_write_frame(rpc_out, D_CMD_DFLASH_VERIFY, resp.data(), (uint32_t)(resp.size() * sizeof(int32_t)))) break;
+
         } else if (hdr.op == D_CMD_GET_LOGITS) {
             std::vector<float> h_logits((size_t)model.n_vocab);
             HIP_CHECK(hipMemcpyAsync(h_logits.data(), st.d_logits, (size_t)model.n_vocab * sizeof(float), hipMemcpyDeviceToHost, s));
@@ -1195,6 +1561,18 @@ static int run_daemon_loop(
 
     if (d_ptoks)  HIP_CHECK(hipFree(d_ptoks));
     if (d_last_h) HIP_CHECK(hipFree(d_last_h));
+    fprintf(stderr,
+            "[RDNA-DAEMON] Telemetry: sampler(samples=%llu, overflows=%llu [%.3f%%], avg_cands=%.1f, max_cands=%u) | "
+            "cow_kv(save_shared=%llu/%llu pages, restore_skipped=%llu/%llu pages)\n",
+            (unsigned long long)sw.telemetry.total_samples,
+            (unsigned long long)sw.telemetry.overflow_count,
+            sw.telemetry.overflow_rate() * 100.0,
+            sw.telemetry.avg_cands(),
+            (unsigned)sw.telemetry.max_cands_seen,
+            (unsigned long long)fa_cow.stats.pages_shared_on_save,
+            (unsigned long long)(fa_cow.stats.pages_shared_on_save + fa_cow.stats.pages_copied_on_save),
+            (unsigned long long)fa_cow.stats.pages_skipped_on_restore,
+            (unsigned long long)(fa_cow.stats.pages_skipped_on_restore + fa_cow.stats.pages_copied_on_restore));
     fprintf(stderr, "[RDNA-DAEMON] Exiting cleanly.\n");
     return 0;
 }
