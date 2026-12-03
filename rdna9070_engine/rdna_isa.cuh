@@ -41,15 +41,24 @@
 #if defined(__HIP_DEVICE_COMPILE__) && (RDNA_ARCH_GEN > 0) && (RDNA_ARCH_GEN < 12)
     #define RDNA_KV_LAUNCH_MIN_BLOCKS 1
     #define RDNA_GEMV_LAUNCH_MIN_WAVES 8
+    #define RDNA_PTQ1_K3_LAUNCH_MIN_WAVES 6
+    #define RDNA_Q4_0_K2_LAUNCH_MIN_WAVES 4
+    #define RDNA_Q4_0_K3_LAUNCH_MIN_WAVES 4
 #elif defined(__HIP_DEVICE_COMPILE__) && ( \
         ((RDNA_ARCH_GEN > 0) && (RDNA_ARCH_GEN < 30)) || \
         defined(__gfx1102__) || defined(__gfx1103__) || \
         defined(__gfx1150__) || defined(__gfx1152__) || defined(__gfx1153__))
     #define RDNA_KV_LAUNCH_MIN_BLOCKS 2
     #define RDNA_GEMV_LAUNCH_MIN_WAVES 12
+    #define RDNA_PTQ1_K3_LAUNCH_MIN_WAVES 8
+    #define RDNA_Q4_0_K2_LAUNCH_MIN_WAVES RDNA_GEMV_LAUNCH_MIN_WAVES
+    #define RDNA_Q4_0_K3_LAUNCH_MIN_WAVES RDNA_PTQ1_K3_LAUNCH_MIN_WAVES
 #else
     #define RDNA_KV_LAUNCH_MIN_BLOCKS 4
     #define RDNA_GEMV_LAUNCH_MIN_WAVES 16
+    #define RDNA_PTQ1_K3_LAUNCH_MIN_WAVES 16
+    #define RDNA_Q4_0_K2_LAUNCH_MIN_WAVES RDNA_GEMV_LAUNCH_MIN_WAVES
+    #define RDNA_Q4_0_K3_LAUNCH_MIN_WAVES RDNA_PTQ1_K3_LAUNCH_MIN_WAVES
 #endif
 
 // ============================================================================

@@ -80,8 +80,8 @@ if ($DFlash -ne "" -and (-not (Test-Path $DFlash))) {
     exit 1
 }
 $useMtp = (-not $NoMtp) -and ($DFlash -eq "") -and ($Mtp -ne "") -and (Test-Path $Mtp)
-if ($useMtp -and -not $mtpExplicit -and ($Model -notmatch "27B")) {
-    # Guard against accidentally attaching the default 27B MTP sidecar to a non-27B model (e.g. 9B/0.8B)
+if ($useMtp -and -not $mtpExplicit -and (($Model -notmatch "27B") -or ($Model -match "PTQ1_0|Bonsai|-mtp\.gguf"))) {
+    # Guard against accidentally attaching the default Huihui 27B MTP sidecar to non-27B or embedded-MTP (e.g. Bonsai PTQ1_0) models
     $useMtp = $false
 }
 if ($useMtp) {

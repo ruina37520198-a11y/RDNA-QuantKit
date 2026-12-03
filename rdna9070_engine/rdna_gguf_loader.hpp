@@ -19,10 +19,12 @@
     } \
 } while(0)
 
-// Unified RDNA-GGUF v3 GGML type IDs
+// Unified RDNA-GGUF v3 + PrismML Bonsai GGML type IDs
 enum : uint32_t {
     RDNA_TYPE_F32      = 0,
     RDNA_TYPE_F16      = 1,
+    RDNA_TYPE_Q4_0     = 2,   // GGML Q4_0: 18 B / 32w -> exact 0-loss 36 u32 / 256w Wave32 SoA (for embedded MTP blk.64)
+    RDNA_TYPE_PTQ1_0   = 143, // PrismML PTQ1_0: 28 B / 128w (1.750 bpw base-3 ternary) -> 7 u32 / 128w Wave32 SoA
     RDNA_TYPE_V4_64    = 150, // 52 B / 256w = 13 u32 (1.625 bpw, legacy)
     RDNA_TYPE_Q2U      = 151, // 68 B / 256w = 17 u32 (2.125 bpw, legacy)
     RDNA_TYPE_S4_8B    = 152, // 68 B / 256w = 17 u32 (2.125 bpw, Q2 4D-VQ symmetric codebook)
@@ -34,6 +36,13 @@ enum : uint32_t {
     RDNA_TYPE_Q5A      = 158, // 176 B / 256w = 44 u32 (5.500 bpw, g=32 asym [0..31] 4b+1b + E4M4 d + z_u8/4, exact i8 WMMA)
     RDNA_TYPE_Q3A      = 159, // 112 B / 256w = 28 u32 (3.500 bpw, g=32 asym [0..7] 3b + E4M4 d + z_u8/16, exact i8 WMMA)
 };
+
+struct BlockPTQ1_0 {
+    uint8_t  qs[24];
+    uint8_t  qh[2];
+    uint16_t d_bits; // raw IEEE-754 fp16 scale
+};
+static_assert(sizeof(BlockPTQ1_0) == 28, "BlockPTQ1_0 must be 28 bytes");
 
 template <uint32_t FMT>
 static constexpr int rdna_nw_v =
@@ -110,6 +119,58 @@ __global__ void repack_words_to_soa_kernel(
     }
 }
 
+// Repack [M, K/128] row-major BlockPTQ1_0 (7 u32/blk) -> Wave32 SoA [M/32, K/128, 7, 32] uint32_t
+__global__ void repack_ptq1_0_to_soa_kernel(
+        const uint32_t * __restrict__ src_words,
+        uint32_t * __restrict__ dst_soa,
+        int M, int n_kblk128) {
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    int kb  = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= M || kb >= n_kblk128) return;
+    int tile = row >> 5;
+    int lane = row & 31;
+    const uint32_t * blk = src_words + ((size_t)row * n_kblk128 + kb) * 7;
+    size_t dst_base = ((size_t)tile * n_kblk128 + kb) * (7 * 32) + lane;
+#pragma unroll
+    for (int w = 0; w < 7; ++w) {
+        dst_soa[dst_base + w * 32] = blk[w];
+    }
+}
+
+// Repack [M, K/32] raw GGML Q4_0 (18 B = 9 u16 per 32w) -> exact 0-loss Wave32 SoA [M/32, K/256, 36, 32] uint32_t
+__global__ void repack_q4_0_to_soa_kernel(
+        const uint16_t * __restrict__ src_u16,
+        uint32_t * __restrict__ dst_soa,
+        int M, int n_kblk256) {
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    int kb  = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row >= M || kb >= n_kblk256) return;
+    int tile = row >> 5;
+    int lane = row & 31;
+    int n_kblk32 = n_kblk256 * 8;
+    size_t dst_base = ((size_t)tile * n_kblk256 + kb) * (36 * 32) + lane;
+    uint32_t d_pair[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int sb = 0; sb < 8; ++sb) {
+        const uint16_t * blk16 = src_u16 + ((size_t)row * n_kblk32 + (size_t)kb * 8 + sb) * 9;
+        uint32_t d_bits = (uint32_t)blk16[0];
+        if ((sb & 1) == 0) d_pair[sb >> 1]  = d_bits;
+        else               d_pair[sb >> 1] |= (d_bits << 16);
+        uint32_t q0 = (uint32_t)blk16[1] | ((uint32_t)blk16[2] << 16);
+        uint32_t q1 = (uint32_t)blk16[3] | ((uint32_t)blk16[4] << 16);
+        uint32_t q2 = (uint32_t)blk16[5] | ((uint32_t)blk16[6] << 16);
+        uint32_t q3 = (uint32_t)blk16[7] | ((uint32_t)blk16[8] << 16);
+        dst_soa[dst_base + (sb * 4 + 0) * 32] = ( q0       & 0x0F0F0F0Fu) | ((q1 & 0x0F0F0F0Fu) << 4);
+        dst_soa[dst_base + (sb * 4 + 1) * 32] = ( q2       & 0x0F0F0F0Fu) | ((q3 & 0x0F0F0F0Fu) << 4);
+        dst_soa[dst_base + (sb * 4 + 2) * 32] = ((q0 >> 4) & 0x0F0F0F0Fu) | ( q1 & 0xF0F0F0F0u);
+        dst_soa[dst_base + (sb * 4 + 3) * 32] = ((q2 >> 4) & 0x0F0F0F0Fu) | ( q3 & 0xF0F0F0F0u);
+    }
+    dst_soa[dst_base + 32 * 32] = d_pair[0];
+    dst_soa[dst_base + 33 * 32] = d_pair[1];
+    dst_soa[dst_base + 34 * 32] = d_pair[2];
+    dst_soa[dst_base + 35 * 32] = d_pair[3];
+}
+
 __global__ void f32_to_f16_kernel(const float * __restrict__ src, __half * __restrict__ dst, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half(src[i]);
@@ -130,17 +191,58 @@ struct TensorInfo {
     uint32_t type = 0;
     uint64_t offset = 0;
 
-    size_t n_elements() const {
+    bool n_elements_checked(size_t & out) const {
+        if (n_dims == 0 || n_dims > 4) return false;
         size_t n = 1;
-        for (uint32_t i = 0; i < n_dims; ++i) n *= (size_t)dims[i];
-        return n;
+        for (uint32_t i = 0; i < n_dims; ++i) {
+            if (dims[i] <= 0) return false;
+            size_t d = (size_t)dims[i];
+            if (n > SIZE_MAX / d) return false;
+            n *= d;
+        }
+        out = n;
+        return true;
+    }
+    size_t n_elements() const {
+        size_t n = 0;
+        return n_elements_checked(n) ? n : 0;
+    }
+    bool n_bytes_checked(size_t & out) const {
+        size_t ne = 0;
+        if (!n_elements_checked(ne)) return false;
+        if (type == RDNA_TYPE_F32) {
+            if (ne > SIZE_MAX / 4) return false;
+            out = ne * 4; return true;
+        }
+        if (type == RDNA_TYPE_F16) {
+            if (ne > SIZE_MAX / 2) return false;
+            out = ne * 2; return true;
+        }
+        if (type == RDNA_TYPE_Q4_0) {
+            if ((ne % 32) != 0) return false;
+            size_t nb = ne / 32;
+            if (nb > SIZE_MAX / 18) return false;
+            out = nb * 18; return true;
+        }
+        if (type == RDNA_TYPE_PTQ1_0) {
+            if ((ne % 128) != 0) return false;
+            size_t nb = ne / 128;
+            if (nb > SIZE_MAX / 28) return false;
+            out = nb * 28; return true;
+        }
+        int nw = rdna_words_per_256(type);
+        if (nw > 0) {
+            if ((ne % 256) != 0) return false;
+            size_t nb = ne / 256;
+            size_t stride = (size_t)nw * 4;
+            if (nb > SIZE_MAX / stride) return false;
+            out = nb * stride; return true;
+        }
+        return false;
     }
     size_t n_bytes() const {
-        if (type == RDNA_TYPE_F32) return n_elements() * 4;
-        if (type == RDNA_TYPE_F16) return n_elements() * 2;
-        int nw = rdna_words_per_256(type);
-        if (nw > 0) return (n_elements() / 256) * (size_t)nw * 4;
-        return 0;
+        size_t nb = 0;
+        return n_bytes_checked(nb) ? nb : 0;
     }
 };
 
@@ -197,6 +299,9 @@ struct RDNAModel {
 
     bool tied_output = true;
     bool gdn_grouped_heads = false;
+    bool gdn_out_head_perm = false;   // PrismML prism.hadamard.gdn_v_grouped: permute GDN output heads before ssm_out
+    bool has_embedded_mtp = false;    // Embedded blk.{n_layer}.nextn.* (e.g. Bonsai 27B blk.64 Q4_0 MTP)
+    int  embedded_mtp_layer = -1;
     int hadamard_block = 512;
     int eos_token_id = -1;
     int eot_token_id = -1;
@@ -308,16 +413,24 @@ public:
     int head_dim = 256, rope_dim = 64, full_attn_interval = 4;
     int gdn_d_inner = 2048, gdn_head_dim = 128, gdn_num_k_heads = 16, gdn_num_v_heads = 16, gdn_conv_kernel = 4;
     float rope_freq_base = 10000000.0f, rms_eps = 1e-6f;
-    bool tied_output = true, gdn_grouped_heads = false;
+    bool tied_output = true, has_tied_output_kv = false, gdn_grouped_heads = false, gdn_out_head_perm = false;
+    bool is_prism_bonsai = false;
+    int nextn_predict_layers = 0;
     int hadamard_block = 512;
     int eos_token_id = -1, eot_token_id = -1;
     bool has_tokenizer_vocab = false;
+    uint64_t file_size = 0;
 
     static inline size_t pad_up(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
 
     bool open_and_parse(const char * path, std::string & err) {
         FILE * fp = fopen(path, "rb");
         if (!fp) { err = "Failed to open GGUF file"; return false; }
+        _fseeki64(fp, 0, SEEK_END);
+        long long fsz = _ftelli64(fp);
+        if (fsz < 24) { fclose(fp); err = "Truncated GGUF file"; return false; }
+        file_size = (uint64_t)fsz;
+        _fseeki64(fp, 0, SEEK_SET);
         char magic[4];
         if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, "GGUF", 4) != 0) {
             fclose(fp); err = "Invalid GGUF magic"; return false;
@@ -357,10 +470,12 @@ public:
             } else if (vt == 9) {
                 uint32_t at = read_u32();
                 uint64_t al = read_u64();
-                if (key == "rdnaq.sign_widths" && at == 5) {
+                if ((key == "rdnaq.sign_widths" || key == "prism.hadamard.sign_widths") && at == 5) {
                     sign_widths.resize(al); if (al) fread(sign_widths.data(), 4, al, fp);
-                } else if (key == "rdnaq.sign_values" && at == 5) {
+                    if (key == "prism.hadamard.sign_widths") is_prism_bonsai = true;
+                } else if ((key == "rdnaq.sign_values" || key == "prism.hadamard.sign_values") && at == 5) {
                     sign_values.resize(al); if (al) fread(sign_values.data(), 4, al, fp);
+                    if (key == "prism.hadamard.sign_values") is_prism_bonsai = true;
                 } else if (key == "rdnaq.v4_64_lut32" && at == 4) {
                     v4_64_lut32.resize(al); if (al) fread(v4_64_lut32.data(), 4, al, fp);
                 } else if (key == "rdnaq.s4_8b_shape16" && at == 4) {
@@ -398,7 +513,10 @@ public:
                 else if (key == "qwen35.ssm.time_step_rank" && vt == 4) gdn_num_v_heads = (int)read_u32();
                 else if (key == "qwen35.ssm.conv_kernel" && vt == 4) gdn_conv_kernel = (int)read_u32();
                 else if (key == "rdnaq.hadamard_block_size" && vt == 4) hadamard_block = (int)read_u32();
-                else if (key == "rdnaq.tied_output" && vt == 7) tied_output = (read_u8() != 0);
+                else if (key == "prism.hadamard.block_size" && vt == 4) { hadamard_block = (int)read_u32(); is_prism_bonsai = true; }
+                else if (key == "prism.hadamard.gdn_v_grouped" && vt == 7) { gdn_out_head_perm = (read_u8() != 0); is_prism_bonsai = true; }
+                else if (key == "qwen35.nextn_predict_layers" && vt == 4) nextn_predict_layers = (int)read_u32();
+                else if (key == "rdnaq.tied_output" && vt == 7) { tied_output = (read_u8() != 0); has_tied_output_kv = true; }
                 else if (key == "rdnaq.gdn_grouped_heads" && vt == 7) gdn_grouped_heads = (read_u8() != 0);
                 else if (key == "tokenizer.ggml.eos_token_id" && vt == 4) eos_token_id = (int)read_u32();
                 else if (key == "tokenizer.ggml.eot_token_id" && vt == 4) eot_token_id = (int)read_u32();
@@ -408,10 +526,16 @@ public:
 
         size_t off = 0;
         for (int32_t w : sign_widths) {
+            if (w <= 0 || off + (size_t)w > sign_values.size()) {
+                fclose(fp); err = "Invalid Hadamard sign_widths/sign_values length"; return false;
+            }
             std::vector<float> v(w);
             for (int j = 0; j < w; ++j) v[j] = (float)sign_values[off + j];
             signs_by_width[w] = std::move(v);
             off += (size_t)w;
+        }
+        if (is_prism_bonsai && off != sign_values.size()) {
+            fclose(fp); err = "PrismML sign_values length mismatch"; return false;
         }
         for (size_t i = 0; i < std::min(ts_names.size(), ts_vals.size()); ++i) {
             tscales[ts_names[i]] = ts_vals[i];
@@ -421,12 +545,51 @@ public:
             TensorInfo ti;
             ti.name = read_str();
             ti.n_dims = read_u32();
-            for (uint32_t d = 0; d < ti.n_dims; ++d) ti.dims[d] = (int64_t)read_u64();
+            if (ti.n_dims == 0 || ti.n_dims > 4) {
+                fclose(fp); err = "Invalid tensor rank > 4 on " + ti.name; return false;
+            }
+            for (uint32_t d = 0; d < ti.n_dims; ++d) {
+                uint64_t dv = read_u64();
+                if (dv == 0 || dv > (uint64_t)INT64_MAX) {
+                    fclose(fp); err = "Invalid tensor dimension on " + ti.name; return false;
+                }
+                ti.dims[d] = (int64_t)dv;
+            }
             ti.type = read_u32();
             ti.offset = read_u64();
             tensors.emplace(ti.name, ti);
         }
-        data_offset = (uint64_t)pad_up((size_t)_ftelli64(fp), alignment);
+        long long cur_pos = _ftelli64(fp);
+        if (cur_pos < 0) { fclose(fp); err = "Failed to query GGUF header position"; return false; }
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > (1u << 24)) {
+            fclose(fp); err = "Invalid GGUF alignment (must be positive power of two)"; return false;
+        }
+        if ((uint64_t)cur_pos > file_size || (uint64_t)(alignment - 1) > UINT64_MAX - (uint64_t)cur_pos) {
+            fclose(fp); err = "GGUF header exceeds file size"; return false;
+        }
+        data_offset = (uint64_t)pad_up((size_t)cur_pos, (size_t)alignment);
+        if (data_offset > file_size) {
+            fclose(fp); err = "GGUF data_offset exceeds file size"; return false;
+        }
+        for (const auto & kv : tensors) {
+            const TensorInfo & ti = kv.second;
+            bool known_type = (ti.type == RDNA_TYPE_F32 || ti.type == RDNA_TYPE_F16 ||
+                               ti.type == RDNA_TYPE_Q4_0 || ti.type == RDNA_TYPE_PTQ1_0 ||
+                               rdna_words_per_256(ti.type) > 0);
+            size_t nb = 0;
+            if (known_type) {
+                if (!ti.n_bytes_checked(nb)) {
+                    fclose(fp); err = "Invalid/overflowing tensor byte size: " + ti.name; return false;
+                }
+                if (ti.offset > file_size - data_offset || (uint64_t)nb > (file_size - data_offset) - ti.offset) {
+                    fclose(fp); err = "Tensor byte range exceeds file size: " + ti.name; return false;
+                }
+            } else {
+                if (ti.offset > file_size - data_offset) {
+                    fclose(fp); err = "Tensor offset exceeds file size: " + ti.name; return false;
+                }
+            }
+        }
         fclose(fp);
         return true;
     }
@@ -456,13 +619,83 @@ inline bool load_rdna_model(const char * gguf_path, RDNAModel & m, bool quiet = 
     m.gdn_d_inner = gg.gdn_d_inner; m.gdn_head_dim = gg.gdn_head_dim;
     m.gdn_num_k_heads = gg.gdn_num_k_heads; m.gdn_num_v_heads = gg.gdn_num_v_heads;
     m.gdn_conv_kernel = gg.gdn_conv_kernel;
-    m.gdn_conv_channels = 2 * m.gdn_num_k_heads * m.gdn_head_dim + m.gdn_d_inner;
-    m.tied_output = gg.tied_output; m.gdn_grouped_heads = gg.gdn_grouped_heads;
+    m.gdn_conv_channels = 0;
+    m.tied_output = gg.has_tied_output_kv ? gg.tied_output : (gg.tensors.count("output.weight") == 0);
+    m.gdn_grouped_heads = gg.gdn_grouped_heads;
+    m.gdn_out_head_perm = gg.gdn_out_head_perm;
     m.hadamard_block = gg.hadamard_block;
     m.eos_token_id = gg.eos_token_id; m.eot_token_id = gg.eot_token_id;
     m.has_tokenizer_vocab = gg.has_tokenizer_vocab;
 
+    // Detect embedded NextN / MTP layer(s) (e.g. PrismML Bonsai 2.5 27B: block_count=65, nextn_predict_layers=1 -> blk.64)
+    if (gg.nextn_predict_layers > 0 && m.n_layer > gg.nextn_predict_layers) {
+        int mtp_blk = m.n_layer - gg.nextn_predict_layers;
+        std::string eh_key = "blk." + std::to_string(mtp_blk) + ".nextn.eh_proj.weight";
+        if (gg.tensors.count(eh_key) > 0) {
+            m.n_layer = mtp_blk;
+            m.has_embedded_mtp = true;
+            m.embedded_mtp_layer = mtp_blk;
+        }
+    }
+
+    // Fail-loud validation for model geometry, GDN head invariants, Hadamard block size, and embedding shape
+    if (m.n_layer <= 0 || m.n_embd <= 0 || m.n_ff <= 0 || m.full_attn_interval <= 0 ||
+        m.n_head <= 0 || m.n_head_kv <= 0 || m.head_dim <= 0 || (m.n_head % m.n_head_kv) != 0) {
+        fprintf(stderr, "ERROR: Invalid model geometry (layers=%d d=%d ff=%d heads=%d/%d hd=%d fa_int=%d)\n",
+                m.n_layer, m.n_embd, m.n_ff, m.n_head, m.n_head_kv, m.head_dim, m.full_attn_interval);
+        return false;
+    }
+    if (m.gdn_num_k_heads <= 0 || m.gdn_num_v_heads <= 0 ||
+        (m.gdn_num_v_heads % m.gdn_num_k_heads) != 0 ||
+        m.gdn_head_dim != 128 || m.gdn_conv_kernel != 4 ||
+        (int64_t)m.gdn_d_inner != (int64_t)128 * (int64_t)m.gdn_num_v_heads) {
+        fprintf(stderr, "ERROR: Invalid GDN geometry (k_heads=%d v_heads=%d gdn_hd=%d d_inner=%d conv_k=%d; expected conv_k=4)\n",
+                m.gdn_num_k_heads, m.gdn_num_v_heads, m.gdn_head_dim, m.gdn_d_inner, m.gdn_conv_kernel);
+        return false;
+    }
+    int64_t conv_ch64 = (int64_t)2 * (int64_t)m.gdn_num_k_heads * (int64_t)m.gdn_head_dim + (int64_t)m.gdn_d_inner;
+    if (conv_ch64 <= 0 || conv_ch64 > (int64_t)INT_MAX) {
+        fprintf(stderr, "ERROR: GDN conv_channels overflow (%lld)\n", (long long)conv_ch64);
+        return false;
+    }
+    m.gdn_conv_channels = (int)conv_ch64;
+    if (m.hadamard_block != 512 && m.hadamard_block != 1024) {
+        fprintf(stderr, "ERROR: Unsupported hadamard_block_size=%d (expected 512 or 1024)\n", m.hadamard_block);
+        return false;
+    }
+    if ((m.n_embd % m.hadamard_block) != 0 || (m.gdn_d_inner % m.hadamard_block) != 0 || (m.n_ff % m.hadamard_block) != 0) {
+        fprintf(stderr, "ERROR: Model dims (%d, %d, %d) not divisible by hadamard_block=%d\n",
+                m.n_embd, m.gdn_d_inner, m.n_ff, m.hadamard_block);
+        return false;
+    }
+    if (!gg.signs_by_width.count(m.n_embd) || !gg.signs_by_width.count(m.gdn_d_inner) || !gg.signs_by_width.count(m.n_ff)) {
+        fprintf(stderr, "ERROR: Missing Hadamard explicit sign vectors for widths (%d, %d, %d)\n",
+                m.n_embd, m.gdn_d_inner, m.n_ff);
+        return false;
+    }
+
     const auto & emb_ti = gg.get("token_embd.weight");
+    if (emb_ti.n_dims != 2 || emb_ti.dims[0] != (int64_t)m.n_embd ||
+        emb_ti.dims[1] <= 0 || emb_ti.dims[1] > (int64_t)INT_MAX) {
+        fprintf(stderr, "ERROR: Invalid token_embd.weight shape (rank=%u dims=[%lld,%lld], expected [%d, n_vocab])\n",
+                emb_ti.n_dims, (long long)emb_ti.dims[0], (long long)emb_ti.dims[1], m.n_embd);
+        return false;
+    }
+    size_t emb_nb = 0;
+    if (!emb_ti.n_bytes_checked(emb_nb) || emb_nb == 0 || (emb_nb & 3ULL) != 0 ||
+        (emb_ti.type != RDNA_TYPE_PTQ1_0 && rdna_words_per_256(emb_ti.type) <= 0)) {
+        fprintf(stderr, "ERROR: Unsupported or invalid token_embd.weight type=%u bytes=%zu\n", emb_ti.type, emb_nb);
+        return false;
+    }
+    size_t emb_row_bytes = (emb_ti.type == RDNA_TYPE_PTQ1_0)
+        ? ((size_t)(m.n_embd / 128) * 28ULL)
+        : ((size_t)(m.n_embd / 256) * (size_t)rdna_words_per_256(emb_ti.type) * 4ULL);
+    if (emb_row_bytes == 0 || (size_t)emb_ti.dims[1] > SIZE_MAX / emb_row_bytes ||
+        emb_nb != (size_t)emb_ti.dims[1] * emb_row_bytes) {
+        fprintf(stderr, "ERROR: token_embd.weight byte size mismatch (%zu vs expected %zu)\n",
+                emb_nb, (size_t)emb_ti.dims[1] * emb_row_bytes);
+        return false;
+    }
     m.n_vocab = (int)emb_ti.dims[1];
 
     FILE * fp = fopen(gguf_path, "rb");
@@ -564,18 +797,70 @@ inline bool load_rdna_model(const char * gguf_path, RDNAModel & m, bool quiet = 
 
     auto load_rdna_mat = [&](const std::string & name) -> RDNAMatrix {
         const auto & ti = gg.get(name);
+        if (ti.n_dims != 2 || ti.dims[0] <= 0 || ti.dims[1] <= 0 ||
+            ti.dims[0] > (int64_t)INT_MAX || ti.dims[1] > (int64_t)INT_MAX) {
+            fprintf(stderr, "Invalid 2D matrix shape on %s\n", name.c_str()); exit(1);
+        }
         int K = (int)ti.dims[0], M = (int)ti.dims[1];
+        if ((M % 32) != 0) { fprintf(stderr, "Matrix %s M=%d not divisible by 32\n", name.c_str(), M); exit(1); }
+        if (ti.type == RDNA_TYPE_PTQ1_0) {
+            if ((K % 128) != 0) { fprintf(stderr, "PTQ1_0 matrix %s K=%d not divisible by 128\n", name.c_str(), K); exit(1); }
+            int n128 = K / 128;
+            size_t row_bytes = (size_t)n128 * 28;
+            if (row_bytes == 0 || row_bytes > STAGE_GPU_BYTES / 32) {
+                fprintf(stderr, "PTQ1_0 matrix %s row_bytes=%zu exceeds staging tile limit\n", name.c_str(), row_bytes); exit(1);
+            }
+            size_t nb = (size_t)M * row_bytes;
+            if (ti.n_bytes() != nb) { fprintf(stderr, "Size mismatch on PTQ1_0 %s\n", name.c_str()); exit(1); }
+            uint32_t * d_soa = m.alloc_gpu<uint32_t>((size_t)(M / 32) * n128 * 7 * 32);
+            int chunk_rows = (int)((STAGE_GPU_BYTES / row_bytes) & ~31ULL);
+            for (int r0 = 0; r0 < M; r0 += chunk_rows) {
+                int take_rows = std::min(chunk_rows, M - r0);
+                read_slice_to_gpu(name, (size_t)r0 * row_bytes, (size_t)take_rows * row_bytes, d_raw_tmp);
+                uint32_t * dst_chunk = d_soa + ((size_t)(r0 >> 5) * n128) * (7 * 32);
+                dim3 block(32, 4), grid((take_rows + 31) / 32, (n128 + 3) / 4);
+                repack_ptq1_0_to_soa_kernel<<<grid, block>>>((const uint32_t *)d_raw_tmp, dst_chunk, take_rows, n128);
+                HIP_CHECK(hipGetLastError());
+                if (r0 + take_rows < M) HIP_CHECK(hipDeviceSynchronize());
+            }
+            return {d_soa, ti.type, M, K, 1.0f};
+        }
+        if (ti.type == RDNA_TYPE_Q4_0) {
+            if ((K % 256) != 0) { fprintf(stderr, "Q4_0 matrix %s K=%d not divisible by 256\n", name.c_str(), K); exit(1); }
+            int n256 = K / 256;
+            size_t row_bytes = (size_t)(K / 32) * 18;
+            if (row_bytes == 0 || row_bytes > STAGE_GPU_BYTES / 32) {
+                fprintf(stderr, "Q4_0 matrix %s row_bytes=%zu exceeds staging tile limit\n", name.c_str(), row_bytes); exit(1);
+            }
+            size_t nb = (size_t)M * row_bytes;
+            if (ti.n_bytes() != nb) { fprintf(stderr, "Size mismatch on Q4_0 %s\n", name.c_str()); exit(1); }
+            uint32_t * d_soa = m.alloc_gpu<uint32_t>((size_t)(M / 32) * n256 * 36 * 32);
+            int chunk_rows = (int)((STAGE_GPU_BYTES / row_bytes) & ~31ULL);
+            for (int r0 = 0; r0 < M; r0 += chunk_rows) {
+                int take_rows = std::min(chunk_rows, M - r0);
+                read_slice_to_gpu(name, (size_t)r0 * row_bytes, (size_t)take_rows * row_bytes, d_raw_tmp);
+                uint32_t * dst_chunk = d_soa + ((size_t)(r0 >> 5) * n256) * (36 * 32);
+                dim3 block(32, 4), grid((take_rows + 31) / 32, (n256 + 3) / 4);
+                repack_q4_0_to_soa_kernel<<<grid, block>>>((const uint16_t *)d_raw_tmp, dst_chunk, take_rows, n256);
+                HIP_CHECK(hipGetLastError());
+                if (r0 + take_rows < M) HIP_CHECK(hipDeviceSynchronize());
+            }
+            return {d_soa, ti.type, M, K, 1.0f};
+        }
         int nw = rdna_words_per_256(ti.type);
         if (nw <= 0) { fprintf(stderr, "Unsupported RDNA type %u on %s\n", ti.type, name.c_str()); exit(1); }
+        if ((K % 256) != 0) { fprintf(stderr, "Matrix %s K=%d not divisible by 256\n", name.c_str(), K); exit(1); }
         int n256 = K / 256;
         size_t row_bytes = (size_t)n256 * nw * 4;
+        if (row_bytes == 0 || row_bytes > STAGE_GPU_BYTES / 32) {
+            fprintf(stderr, "Matrix %s row_bytes=%zu exceeds staging tile limit\n", name.c_str(), row_bytes); exit(1);
+        }
         size_t nb = (size_t)M * row_bytes;
         if (ti.n_bytes() != nb) { fprintf(stderr, "Size mismatch on %s\n", name.c_str()); exit(1); }
         uint32_t * d_soa = m.alloc_gpu<uint32_t>((size_t)(M / 32) * n256 * nw * 32);
 
         // Stream row-tiles (multiple of 32 rows) through fixed 64 MiB d_raw_tmp -> zero 660 MiB load spike!
         int chunk_rows = (int)((STAGE_GPU_BYTES / row_bytes) & ~31ULL);
-        if (chunk_rows < 32) chunk_rows = 32;
         for (int r0 = 0; r0 < M; r0 += chunk_rows) {
             int take_rows = std::min(chunk_rows, M - r0);
             read_slice_to_gpu(name, (size_t)r0 * row_bytes, (size_t)take_rows * row_bytes, d_raw_tmp);
@@ -622,12 +907,16 @@ inline bool load_rdna_model(const char * gguf_path, RDNAModel & m, bool quiet = 
             return out;
         };
 
+        std::vector<uint32_t> l32_raw(32, 0u), s16_raw(16, 0u);
+        for (size_t i = 0; i < std::min<size_t>(32, gg.v4_64_lut32.size()); ++i) l32_raw[i] = gg.v4_64_lut32[i];
+        for (size_t i = 0; i < std::min<size_t>(16, gg.s4_8b_shape16.size()); ++i) s16_raw[i] = gg.s4_8b_shape16[i];
+
         uint32_t * dl32 = m.alloc_gpu<uint32_t>(32);
-        HIP_CHECK(hipMemcpy(dl32, gg.v4_64_lut32.data(), 32 * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dl32, l32_raw.data(), 32 * 4, hipMemcpyHostToDevice));
         m.d_v4_64_lut32 = dl32;
 
         uint32_t * ds16 = m.alloc_gpu<uint32_t>(16);
-        HIP_CHECK(hipMemcpy(ds16, gg.s4_8b_shape16.data(), 16 * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(ds16, s16_raw.data(), 16 * 4, hipMemcpyHostToDevice));
         m.d_s4_8b_shape16 = ds16;
 
         auto enc_odd4_i8 = [&](uint32_t raw4, bool is_unsigned_shape) -> uint32_t {

@@ -46,11 +46,51 @@ static inline void launch_rdna_gemv_fmt(
     }
 }
 
+static constexpr int PTQ1_MULTI_KWARPS = 4;
+
+template <int OUT_MODE>
+static inline void launch_ptq1_gemv(
+        const RDNAMatrix & mat, const Q8Blk128 * d_q8,
+        float * d_dst, float * d_splitk_part, int cu_count, hipStream_t s) {
+    int n128 = mat.K / 128;
+    int n_tiles = mat.M / 32;
+    if (n_tiles >= cu_count * 6) {
+        // Large-M (LM head 7760, ffn_gu 544, etc.): K_WARPS=1, 0 LDS, 0 barriers, ~596 GB/s!
+        ptq1_0_gemv_kw_kernel<1, OUT_MODE, 1><<<n_tiles, dim3(32, 1), 0, s>>>(mat.soa, d_q8, d_dst, n128);
+    } else if (d_splitk_part && n_tiles <= cu_count * 4 && n128 >= 32 && n128 < 80) {
+        // Medium-M, medium-K (27B out_proj 5120x6144 = 160 tiles, n128=48): 320 CTAs, K_WARPS=4, SPLIT_K=2!
+        ptq1_0_gemv_kw_kernel<4, OUT_MODE, 2><<<dim3(n_tiles, 2), dim3(32, 4), 0, s>>>(mat.soa, d_q8, d_splitk_part, n128);
+        splitk_reduce_kernel<2, OUT_MODE><<<(mat.M + 255) / 256, 256, 0, s>>>(d_splitk_part, d_dst, mat.M);
+    } else {
+        // Medium-M, large-K (27B ffn_down 5120x17408 = 160 tiles, n128=136 = 17/warp exact!): K_WARPS=8, SPLIT_K=1, 0 splitk_reduce!
+        ptq1_0_gemv_kw_kernel<8, OUT_MODE, 1><<<n_tiles, dim3(32, 8), 0, s>>>(mat.soa, d_q8, d_dst, n128);
+    }
+}
+
+template <int OUT_MODE>
+static inline void launch_q4_0_gemv(
+        const RDNAMatrix & mat, const Q8Blk128 * d_q8,
+        float * d_dst, float * d_splitk_part, int cu_count, hipStream_t s) {
+    int n256 = mat.K / 256;
+    int n_tiles = mat.M / 32;
+    if (d_splitk_part && n_tiles < cu_count * 2 && n256 >= 14 && n256 < 40) {
+        q4_0_gemv_kw_kernel<4, OUT_MODE, 2><<<dim3(n_tiles, 2), dim3(32, 4), 0, s>>>(mat.soa, d_q8, d_splitk_part, n256);
+        splitk_reduce_kernel<2, OUT_MODE><<<(mat.M + 255) / 256, 256, 0, s>>>(d_splitk_part, d_dst, mat.M);
+    } else if (d_splitk_part && n_tiles <= cu_count * 4 && n256 >= 40) {
+        q4_0_gemv_kw_kernel<8, OUT_MODE, 4><<<dim3(n_tiles, 4), dim3(32, 8), 0, s>>>(mat.soa, d_q8, d_splitk_part, n256);
+        splitk_reduce_kernel<4, OUT_MODE><<<(mat.M + 255) / 256, 256, 0, s>>>(d_splitk_part, d_dst, mat.M);
+    } else {
+        q4_0_gemv_kw_kernel<4, OUT_MODE, 1><<<n_tiles, dim3(32, 4), 0, s>>>(mat.soa, d_q8, d_dst, n256);
+    }
+}
+
 template <int OUT_MODE>
 static inline void dispatch_rdna_gemv(
         const RDNAMatrix & mat, const Q8Blk128 * d_q8, const RDNAModel & m,
         float * d_dst, float * d_splitk_part, int cu_count, hipStream_t s) {
     switch (mat.type) {
+        case RDNA_TYPE_PTQ1_0:   launch_ptq1_gemv<OUT_MODE>(mat, d_q8, d_dst, d_splitk_part, cu_count, s); break;
+        case RDNA_TYPE_Q4_0:     launch_q4_0_gemv<OUT_MODE>(mat, d_q8, d_dst, d_splitk_part, cu_count, s); break;
         case RDNA_TYPE_V4_64:    launch_rdna_gemv_fmt<RDNA_TYPE_V4_64,    OUT_MODE>(mat, d_q8, m.d_v4_64_lut32,   d_dst, d_splitk_part, cu_count, s); break;
         case RDNA_TYPE_Q2U:      launch_rdna_gemv_fmt<RDNA_TYPE_Q2U,      OUT_MODE>(mat, d_q8, nullptr,           d_dst, d_splitk_part, cu_count, s); break;
         case RDNA_TYPE_S4_8B:    launch_rdna_gemv_fmt<RDNA_TYPE_S4_8B,    OUT_MODE>(mat, d_q8, m.d_s4_8b_shape16, d_dst, d_splitk_part, cu_count, s); break;
@@ -68,6 +108,10 @@ static inline void dispatch_rdna_gemv(
 static inline void dispatch_rdna_gemv_subset(
         const RDNAMatrix & mat, const Q8Blk128 * d_q8, const int32_t * d_tile_ids, int n_sub_tiles,
         const RDNAModel & m, float * d_dst_compact, hipStream_t s) {
+    if (mat.type == RDNA_TYPE_PTQ1_0) {
+        ptq1_0_gemv_subset_tiles_kernel<1><<<n_sub_tiles, dim3(32, 1), 0, s>>>(mat.soa, d_q8, d_tile_ids, d_dst_compact, mat.K / 128);
+        return;
+    }
     int n256 = mat.K / 256;
     switch (mat.type) {
         case RDNA_TYPE_V4_64:    rdna_gemv_subset_tiles_kernel<RDNA_TYPE_V4_64,    4><<<n_sub_tiles, dim3(32, 4), 0, s>>>(mat.soa, d_q8, m.d_v4_64_lut32,   d_tile_ids, d_dst_compact, n256, mat.t_scale); break;
@@ -81,6 +125,39 @@ static inline void dispatch_rdna_gemv_subset(
         case RDNA_TYPE_Q5A:      rdna_gemv_subset_tiles_kernel<RDNA_TYPE_Q5A,      4><<<n_sub_tiles, dim3(32, 4), 0, s>>>(mat.soa, d_q8, nullptr,           d_tile_ids, d_dst_compact, n256, mat.t_scale); break;
         case RDNA_TYPE_Q3A:      rdna_gemv_subset_tiles_kernel<RDNA_TYPE_Q3A,      4><<<n_sub_tiles, dim3(32, 4), 0, s>>>(mat.soa, d_q8, nullptr,           d_tile_ids, d_dst_compact, n256, mat.t_scale); break;
         default: fprintf(stderr, "Unsupported matrix type %u\n", mat.type); exit(1);
+    }
+}
+
+template <int OUT_MODE>
+static inline void launch_ptq1_gemv_k2(
+        const RDNAMatrix & mat, const Q8Blk128 * d_q8_0, const Q8Blk128 * d_q8_1,
+        float * d_dst0, float * d_dst1, float * d_sk0, float * d_sk1, int cu_count, hipStream_t s) {
+    int n128 = mat.K / 128;
+    int n_tiles = mat.M / 32;
+    if (n_tiles >= cu_count * 6) {
+        ptq1_0_gemv_k2_kernel<1, OUT_MODE, 1><<<n_tiles, dim3(32, 1), 0, s>>>(mat.soa, d_q8_0, d_q8_1, d_dst0, d_dst1, n128);
+    } else if (d_sk0 && d_sk1 && n_tiles <= cu_count * 4 && n128 >= 32 && n128 < 80) {
+        ptq1_0_gemv_k2_kernel<4, OUT_MODE, 2><<<dim3(n_tiles, 2), dim3(32, 4), 0, s>>>(mat.soa, d_q8_0, d_q8_1, d_sk0, d_sk1, n128);
+        splitk_reduce_k2_kernel<2, OUT_MODE><<<(mat.M + 255) / 256, 256, 0, s>>>(d_sk0, d_sk1, d_dst0, d_dst1, mat.M);
+    } else {
+        ptq1_0_gemv_k2_kernel<8, OUT_MODE, 1><<<n_tiles, dim3(32, 8), 0, s>>>(mat.soa, d_q8_0, d_q8_1, d_dst0, d_dst1, n128);
+    }
+}
+
+template <int OUT_MODE>
+static inline void launch_q4_0_gemv_k2(
+        const RDNAMatrix & mat, const Q8Blk128 * d_q8_0, const Q8Blk128 * d_q8_1,
+        float * d_dst0, float * d_dst1, float * d_sk0, float * d_sk1, int cu_count, hipStream_t s) {
+    int n256 = mat.K / 256;
+    int n_tiles = mat.M / 32;
+    if (d_sk0 && d_sk1 && n_tiles < cu_count * 2 && n256 >= 14 && n256 < 40) {
+        q4_0_gemv_k2_kernel<4, OUT_MODE, 2><<<dim3(n_tiles, 2), dim3(32, 4), 0, s>>>(mat.soa, d_q8_0, d_q8_1, d_sk0, d_sk1, n256);
+        splitk_reduce_k2_kernel<2, OUT_MODE><<<(mat.M + 255) / 256, 256, 0, s>>>(d_sk0, d_sk1, d_dst0, d_dst1, mat.M);
+    } else if (d_sk0 && d_sk1 && n_tiles <= cu_count * 4 && n256 >= 40) {
+        q4_0_gemv_k2_kernel<8, OUT_MODE, 4><<<dim3(n_tiles, 4), dim3(32, 8), 0, s>>>(mat.soa, d_q8_0, d_q8_1, d_sk0, d_sk1, n256);
+        splitk_reduce_k2_kernel<4, OUT_MODE><<<(mat.M + 255) / 256, 256, 0, s>>>(d_sk0, d_sk1, d_dst0, d_dst1, mat.M);
+    } else {
+        q4_0_gemv_k2_kernel<4, OUT_MODE, 1><<<n_tiles, dim3(32, 4), 0, s>>>(mat.soa, d_q8_0, d_q8_1, d_dst0, d_dst1, n256);
     }
 }
 
@@ -109,6 +186,8 @@ static inline void dispatch_rdna_gemv_k2(
         const RDNAMatrix & mat, const Q8Blk128 * d_q8_0, const Q8Blk128 * d_q8_1, const RDNAModel & m,
         float * d_dst0, float * d_dst1, float * d_sk0, float * d_sk1, int cu_count, hipStream_t s) {
     switch (mat.type) {
+        case RDNA_TYPE_PTQ1_0:   launch_ptq1_gemv_k2<OUT_MODE>(mat, d_q8_0, d_q8_1, d_dst0, d_dst1, d_sk0, d_sk1, cu_count, s); break;
+        case RDNA_TYPE_Q4_0:     launch_q4_0_gemv_k2<OUT_MODE>(mat, d_q8_0, d_q8_1, d_dst0, d_dst1, d_sk0, d_sk1, cu_count, s); break;
         case RDNA_TYPE_V4_64:    launch_rdna_gemv_k2_fmt<RDNA_TYPE_V4_64,    OUT_MODE>(mat, d_q8_0, d_q8_1, m.d_v4_64_lut32,   d_dst0, d_dst1, d_sk0, d_sk1, cu_count, s); break;
         case RDNA_TYPE_Q2U:      launch_rdna_gemv_k2_fmt<RDNA_TYPE_Q2U,      OUT_MODE>(mat, d_q8_0, d_q8_1, nullptr,           d_dst0, d_dst1, d_sk0, d_sk1, cu_count, s); break;
         case RDNA_TYPE_S4_8B:    launch_rdna_gemv_k2_fmt<RDNA_TYPE_S4_8B,    OUT_MODE>(mat, d_q8_0, d_q8_1, m.d_s4_8b_shape16, d_dst0, d_dst1, d_sk0, d_sk1, cu_count, s); break;
@@ -120,6 +199,39 @@ static inline void dispatch_rdna_gemv_k2(
         case RDNA_TYPE_Q5A:      launch_rdna_gemv_k2_fmt<RDNA_TYPE_Q5A,      OUT_MODE>(mat, d_q8_0, d_q8_1, nullptr,           d_dst0, d_dst1, d_sk0, d_sk1, cu_count, s); break;
         case RDNA_TYPE_Q3A:      launch_rdna_gemv_k2_fmt<RDNA_TYPE_Q3A,      OUT_MODE>(mat, d_q8_0, d_q8_1, nullptr,           d_dst0, d_dst1, d_sk0, d_sk1, cu_count, s); break;
         default: fprintf(stderr, "Unsupported matrix type %u in K=2 GEMV\n", mat.type); exit(1);
+    }
+}
+
+template <int OUT_MODE>
+static inline void launch_ptq1_gemv_k3(
+        const RDNAMatrix & mat, const Q8Blk128 * d_q8_0, const Q8Blk128 * d_q8_1, const Q8Blk128 * d_q8_2,
+        float * d_dst0, float * d_dst1, float * d_dst2, float * d_sk0, float * d_sk1, float * d_sk2, int cu_count, hipStream_t s) {
+    int n128 = mat.K / 128;
+    int n_tiles = mat.M / 32;
+    if (n_tiles >= cu_count * 6) {
+        ptq1_0_gemv_k3_kernel<1, OUT_MODE, 1><<<n_tiles, dim3(32, 1), 0, s>>>(mat.soa, d_q8_0, d_q8_1, d_q8_2, d_dst0, d_dst1, d_dst2, n128);
+    } else if (d_sk0 && d_sk1 && d_sk2 && n_tiles <= cu_count * 4 && n128 >= 32 && n128 < 80) {
+        ptq1_0_gemv_k3_kernel<4, OUT_MODE, 2><<<dim3(n_tiles, 2), dim3(32, 4), 0, s>>>(mat.soa, d_q8_0, d_q8_1, d_q8_2, d_sk0, d_sk1, d_sk2, n128);
+        splitk_reduce_k3_kernel<2, OUT_MODE><<<(mat.M + 255) / 256, 256, 0, s>>>(d_sk0, d_sk1, d_sk2, d_dst0, d_dst1, d_dst2, mat.M);
+    } else {
+        ptq1_0_gemv_k3_kernel<8, OUT_MODE, 1><<<n_tiles, dim3(32, 8), 0, s>>>(mat.soa, d_q8_0, d_q8_1, d_q8_2, d_dst0, d_dst1, d_dst2, n128);
+    }
+}
+
+template <int OUT_MODE>
+static inline void launch_q4_0_gemv_k3(
+        const RDNAMatrix & mat, const Q8Blk128 * d_q8_0, const Q8Blk128 * d_q8_1, const Q8Blk128 * d_q8_2,
+        float * d_dst0, float * d_dst1, float * d_dst2, float * d_sk0, float * d_sk1, float * d_sk2, int cu_count, hipStream_t s) {
+    int n256 = mat.K / 256;
+    int n_tiles = mat.M / 32;
+    if (d_sk0 && d_sk1 && d_sk2 && n_tiles < cu_count * 2 && n256 >= 14 && n256 < 40) {
+        q4_0_gemv_k3_kernel<4, OUT_MODE, 2><<<dim3(n_tiles, 2), dim3(32, 4), 0, s>>>(mat.soa, d_q8_0, d_q8_1, d_q8_2, d_sk0, d_sk1, d_sk2, n256);
+        splitk_reduce_k3_kernel<2, OUT_MODE><<<(mat.M + 255) / 256, 256, 0, s>>>(d_sk0, d_sk1, d_sk2, d_dst0, d_dst1, d_dst2, mat.M);
+    } else if (d_sk0 && d_sk1 && d_sk2 && n_tiles <= cu_count * 4 && n256 >= 40) {
+        q4_0_gemv_k3_kernel<8, OUT_MODE, 4><<<dim3(n_tiles, 4), dim3(32, 8), 0, s>>>(mat.soa, d_q8_0, d_q8_1, d_q8_2, d_sk0, d_sk1, d_sk2, n256);
+        splitk_reduce_k3_kernel<4, OUT_MODE><<<(mat.M + 255) / 256, 256, 0, s>>>(d_sk0, d_sk1, d_sk2, d_dst0, d_dst1, d_dst2, mat.M);
+    } else {
+        q4_0_gemv_k3_kernel<4, OUT_MODE, 1><<<n_tiles, dim3(32, 4), 0, s>>>(mat.soa, d_q8_0, d_q8_1, d_q8_2, d_dst0, d_dst1, d_dst2, n256);
     }
 }
 
@@ -148,6 +260,8 @@ static inline void dispatch_rdna_gemv_k3(
         const RDNAMatrix & mat, const Q8Blk128 * d_q8_0, const Q8Blk128 * d_q8_1, const Q8Blk128 * d_q8_2, const RDNAModel & m,
         float * d_dst0, float * d_dst1, float * d_dst2, float * d_sk0, float * d_sk1, float * d_sk2, int cu_count, hipStream_t s) {
     switch (mat.type) {
+        case RDNA_TYPE_PTQ1_0:   launch_ptq1_gemv_k3<OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
+        case RDNA_TYPE_Q4_0:     launch_q4_0_gemv_k3<OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
         case RDNA_TYPE_V4_64:    launch_rdna_gemv_k3_fmt<RDNA_TYPE_V4_64,    OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, m.d_v4_64_lut32,   d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
         case RDNA_TYPE_Q2U:      launch_rdna_gemv_k3_fmt<RDNA_TYPE_Q2U,      OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, nullptr,           d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
         case RDNA_TYPE_S4_8B:    launch_rdna_gemv_k3_fmt<RDNA_TYPE_S4_8B,    OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, m.d_s4_8b_shape16, d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
@@ -159,6 +273,84 @@ static inline void dispatch_rdna_gemv_k3(
         case RDNA_TYPE_Q5A:      launch_rdna_gemv_k3_fmt<RDNA_TYPE_Q5A,      OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, nullptr,           d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
         case RDNA_TYPE_Q3A:      launch_rdna_gemv_k3_fmt<RDNA_TYPE_Q3A,      OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, nullptr,           d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
         default: fprintf(stderr, "Unsupported matrix type %u in K=3 GEMV\n", mat.type); exit(1);
+    }
+}
+
+// Unified Embedding + FWHT-512 / FWHT-1024 Dispatch Helpers
+static inline void dispatch_embed_inv_fwht(
+        const RDNAModel & m, const int32_t * d_toks, int batch, float * d_out, hipStream_t s, bool is_prefill = false) {
+    if (m.token_embd_type == RDNA_TYPE_PTQ1_0) {
+        embed_ptq1_0_inv_fwht1024_kernel<<<dim3(m.n_embd / 1024, batch), 128, 0, s>>>(
+            m.token_embd_raw, m.n_embd, d_toks, m.signs_embd, d_out);
+    } else if (is_prefill) {
+        batched_embed_rdna_inv_fwht512_kernel<<<dim3(m.n_embd / 512, batch), 128, 0, s>>>(
+            m.token_embd_raw, m.token_embd_type, m.token_embd_tscale, m.n_embd,
+            d_toks, m.signs_embd, m.d_v4_64_lut32, m.d_s4_8b_shape16, d_out);
+    } else if (batch == 1) {
+        embed_rdna_inv_fwht512_kernel<<<m.n_embd / 512, 128, 0, s>>>(
+            m.token_embd_raw, m.token_embd_type, m.token_embd_tscale, m.n_embd,
+            d_toks, m.signs_embd, m.d_v4_64_lut32, m.d_s4_8b_shape16, d_out);
+    } else {
+        embed_rdna_inv_fwht512_k2_kernel<<<dim3(m.n_embd / 512, batch), 128, 0, s>>>(
+            m.token_embd_raw, m.token_embd_type, m.token_embd_tscale, m.n_embd,
+            d_toks, m.signs_embd, m.d_v4_64_lut32, m.d_s4_8b_shape16, d_out);
+    }
+}
+
+template <bool FROM_X_NORM>
+static inline void dispatch_fwht_q8(
+        const RDNAModel & m, const float * src_x, const float * norm_w, const float * signs,
+        const float * d_rms, Q8Blk128 * q8_out, int width, int batch, hipStream_t s) {
+    if (m.hadamard_block == 1024) {
+        rmsnorm_fwht1024_q8_batched_kernel<FROM_X_NORM><<<dim3(width / 1024, batch), 128, 0, s>>>(
+            src_x, norm_w, signs, d_rms, q8_out, width);
+    } else if (batch == 1) {
+        rmsnorm_fwht512_q8_kernel<FROM_X_NORM><<<width / 512, 128, 0, s>>>(src_x, norm_w, signs, d_rms, q8_out);
+    } else {
+        rmsnorm_fwht512_q8_batched_kernel<FROM_X_NORM><<<dim3(width / 512, batch), 128, 0, s>>>(src_x, norm_w, signs, d_rms, q8_out, width);
+    }
+}
+
+template <bool SAVE_NORM>
+static inline void dispatch_rmsnorm_fwht_q8(
+        const RDNAModel & m, const float * d_x, const float * norm_w, const float * signs,
+        float * d_x_norm, float * d_rms, Q8Blk128 * q8_out, int batch, hipStream_t s) {
+    if (m.hadamard_block == 1024 && m.n_embd <= 8192 && (m.n_embd % 1024) == 0) {
+        rmsnorm_fwht1024_q8_fused_kernel<SAVE_NORM><<<dim3(1, batch), (m.n_embd / 1024) * 128, (size_t)m.n_embd * sizeof(float), s>>>(
+            d_x, norm_w, signs, d_x_norm, q8_out, m.n_embd, m.rms_eps);
+        return;
+    }
+    if (batch == 1) {
+        rmsnorm_scale_generic_kernel<SAVE_NORM><<<1, 256, 0, s>>>(d_x, norm_w, d_x_norm, d_rms, m.n_embd, m.rms_eps);
+    } else {
+        rmsnorm_scale_batched_f32_kernel<SAVE_NORM><<<batch, 256, 0, s>>>(d_x, norm_w, d_x_norm, d_rms, m.n_embd, m.rms_eps);
+    }
+    if constexpr (SAVE_NORM) {
+        dispatch_fwht_q8<true>(m, d_x_norm, nullptr, signs, d_rms, q8_out, m.n_embd, batch, s);
+    } else {
+        dispatch_fwht_q8<false>(m, d_x, norm_w, signs, d_rms, q8_out, m.n_embd, batch, s);
+    }
+}
+
+static inline void dispatch_gdn_norm_fwht_q8(
+        const RDNAModel & m, const float * d_s_out, const float * d_gate, const float * ssm_norm,
+        float * d_norm_out_tmp, Q8Blk128 * d_q8_gdn, int batch, hipStream_t s) {
+    if (m.hadamard_block == 1024) {
+        if (m.gdn_out_head_perm) {
+            gdn_norm_gate_fwht1024_q8_kernel<true><<<dim3(m.gdn_d_inner / 1024, batch), 128, 0, s>>>(
+                d_s_out, d_gate, ssm_norm, m.signs_gdn, d_q8_gdn, m.gdn_num_k_heads, m.gdn_num_v_heads, m.rms_eps);
+        } else {
+            gdn_norm_gate_fwht1024_q8_kernel<false><<<dim3(m.gdn_d_inner / 1024, batch), 128, 0, s>>>(
+                d_s_out, d_gate, ssm_norm, m.signs_gdn, d_q8_gdn, m.gdn_num_k_heads, m.gdn_num_v_heads, m.rms_eps);
+        }
+    } else {
+        if (batch == 1) {
+            gdn_norm_gate_generic_kernel<<<m.gdn_num_v_heads, 128, 0, s>>>(d_s_out, d_gate, ssm_norm, d_norm_out_tmp, m.rms_eps);
+            rmsnorm_fwht512_q8_kernel<true><<<m.gdn_d_inner / 512, 128, 0, s>>>(d_norm_out_tmp, nullptr, m.signs_gdn, nullptr, d_q8_gdn);
+        } else {
+            gdn_norm_gate_batched_kernel<<<dim3(m.gdn_num_v_heads, batch), 128, 0, s>>>(d_s_out, d_gate, ssm_norm, d_norm_out_tmp, m.gdn_d_inner, m.rms_eps);
+            rmsnorm_fwht512_q8_batched_kernel<true><<<dim3(m.gdn_d_inner / 512, batch), 128, 0, s>>>(d_norm_out_tmp, nullptr, m.signs_gdn, nullptr, d_q8_gdn, m.gdn_d_inner);
+        }
     }
 }
 
@@ -504,11 +696,9 @@ static void dispatch_forward_pass(
     auto tic = [&]() { if (!prof) return; hipEvent_t e; HIP_CHECK(hipEventCreate(&e)); HIP_CHECK(hipEventRecord(e, s)); evs.push_back({e, nullptr, nullptr}); };
     auto toc = [&](float * a) { if (!prof) return; hipEvent_t e; HIP_CHECK(hipEventCreate(&e)); HIP_CHECK(hipEventRecord(e, s)); evs.back().e1 = e; evs.back().acc = a; };
 
-    // 1. Token Embedding Lookup (RDNA format -> Inv FWHT-512 * signs)
+    // 1. Token Embedding Lookup (RDNA format -> Inv FWHT-512/1024 * signs)
     tic();
-    embed_rdna_inv_fwht512_kernel<<<m.n_embd / 512, 128, 0, s>>>(
-        m.token_embd_raw, m.token_embd_type, m.token_embd_tscale, m.n_embd,
-        st.d_tok, m.signs_embd, m.d_v4_64_lut32, m.d_s4_8b_shape16, st.d_x);
+    dispatch_embed_inv_fwht(m, st.d_tok, 1, st.d_x, s, false);
     toc(prof ? &prof->embed_us : nullptr);
 
     int gdn_idx = 0, fa_idx = 0;
@@ -516,13 +706,18 @@ static void dispatch_forward_pass(
         const RDNALayerWeights & lw = m.layers[il];
         if (!lw.is_fa) {
             tic();
-            rmsnorm_scale_generic_kernel<true><<<1, 256, 0, s>>>(st.d_x, lw.attn_norm, st.d_x_norm, st.d_rms_scale, m.n_embd, m.rms_eps);
-            rmsnorm_fwht512_q8_kernel<true><<<m.n_embd / 512, 128, 0, s>>>(st.d_x_norm, nullptr, m.signs_embd, st.d_rms_scale, st.d_q8_embd);
+            dispatch_rmsnorm_fwht_q8<true>(m, st.d_x, lw.attn_norm, m.signs_embd, st.d_x_norm, st.d_rms_scale, st.d_q8_embd, 1, s);
             toc(prof ? &prof->norm_fwht_us : nullptr);
 
             tic();
-            dispatch_rdna_gemv<GEMV_STORE>(lw.attn_qkv,  st.d_q8_embd, m, st.d_gdn_qkv,  st.d_splitk_part, cu, s);
-            dispatch_rdna_gemv<GEMV_STORE>(lw.attn_gate, st.d_q8_embd, m, st.d_gdn_gate, st.d_splitk_part, cu, s);
+            if (lw.attn_qkv.type == RDNA_TYPE_PTQ1_0 && lw.attn_gate.type == RDNA_TYPE_PTQ1_0) {
+                int t0 = lw.attn_qkv.M / 32, t1 = lw.attn_gate.M / 32;
+                ptq1_0_gemv_multi_kw_kernel<PTQ1_MULTI_KWARPS, 2><<<t0 + t1, dim3(32, PTQ1_MULTI_KWARPS), 0, s>>>(
+                    lw.attn_qkv.soa, lw.attn_gate.soa, nullptr, st.d_gdn_qkv, st.d_gdn_gate, nullptr, t0, t1, st.d_q8_embd, m.n_embd / 128);
+            } else {
+                dispatch_rdna_gemv<GEMV_STORE>(lw.attn_qkv,  st.d_q8_embd, m, st.d_gdn_qkv,  st.d_splitk_part, cu, s);
+                dispatch_rdna_gemv<GEMV_STORE>(lw.attn_gate, st.d_q8_embd, m, st.d_gdn_gate, st.d_splitk_part, cu, s);
+            }
             toc(prof ? &prof->qkv_us : nullptr);
 
             tic();
@@ -533,13 +728,19 @@ static void dispatch_forward_pass(
             gdn_recurrence_generic_kernel<<<dim3(m.gdn_num_v_heads, 8), dim3(32, 4), 0, s>>>(
                 st.d_gdn_qkv_conv, st.d_gdn_g, st.d_gdn_beta, st.d_ssm_states[gdn_idx], st.d_gdn_s_out,
                 m.gdn_num_k_heads, m.gdn_num_v_heads, m.gdn_grouped_heads);
-            gdn_norm_gate_generic_kernel<<<m.gdn_num_v_heads, 128, 0, s>>>(
-                st.d_gdn_s_out, st.d_gdn_gate, lw.ssm_norm, st.d_gdn_norm_out, m.rms_eps);
+            if (m.hadamard_block != 1024) {
+                gdn_norm_gate_generic_kernel<<<m.gdn_num_v_heads, 128, 0, s>>>(
+                    st.d_gdn_s_out, st.d_gdn_gate, lw.ssm_norm, st.d_gdn_norm_out, m.rms_eps);
+            }
             toc(prof ? &prof->gdn_us : nullptr);
             gdn_idx++;
 
             tic();
-            rmsnorm_fwht512_q8_kernel<true><<<m.gdn_d_inner / 512, 128, 0, s>>>(st.d_gdn_norm_out, nullptr, m.signs_gdn, nullptr, st.d_q8_gdn);
+            if (m.hadamard_block == 1024) {
+                dispatch_gdn_norm_fwht_q8(m, st.d_gdn_s_out, st.d_gdn_gate, lw.ssm_norm, st.d_gdn_norm_out, st.d_q8_gdn, 1, s);
+            } else {
+                rmsnorm_fwht512_q8_kernel<true><<<m.gdn_d_inner / 512, 128, 0, s>>>(st.d_gdn_norm_out, nullptr, m.signs_gdn, nullptr, st.d_q8_gdn);
+            }
             toc(prof ? &prof->norm_fwht_us : nullptr);
 
             tic();
@@ -547,14 +748,19 @@ static void dispatch_forward_pass(
             toc(prof ? &prof->out_proj_us : nullptr);
         } else {
             tic();
-            rmsnorm_scale_generic_kernel<false><<<1, 256, 0, s>>>(st.d_x, lw.attn_norm, nullptr, st.d_rms_scale, m.n_embd, m.rms_eps);
-            rmsnorm_fwht512_q8_kernel<false><<<m.n_embd / 512, 128, 0, s>>>(st.d_x, lw.attn_norm, m.signs_embd, st.d_rms_scale, st.d_q8_embd);
+            dispatch_rmsnorm_fwht_q8<false>(m, st.d_x, lw.attn_norm, m.signs_embd, nullptr, st.d_rms_scale, st.d_q8_embd, 1, s);
             toc(prof ? &prof->norm_fwht_us : nullptr);
 
             tic();
-            dispatch_rdna_gemv<GEMV_STORE>(lw.attn_q, st.d_q8_embd, m, st.d_fa_q, st.d_splitk_part, cu, s);
-            dispatch_rdna_gemv<GEMV_STORE>(lw.attn_k, st.d_q8_embd, m, st.d_fa_k, st.d_splitk_part, cu, s);
-            dispatch_rdna_gemv<GEMV_STORE>(lw.attn_v, st.d_q8_embd, m, st.d_fa_v, st.d_splitk_part, cu, s);
+            if (lw.attn_q.type == RDNA_TYPE_PTQ1_0 && lw.attn_k.type == RDNA_TYPE_PTQ1_0 && lw.attn_v.type == RDNA_TYPE_PTQ1_0) {
+                int t0 = lw.attn_q.M / 32, t1 = lw.attn_k.M / 32, t2 = lw.attn_v.M / 32;
+                ptq1_0_gemv_multi_kw_kernel<PTQ1_MULTI_KWARPS, 3><<<t0 + t1 + t2, dim3(32, PTQ1_MULTI_KWARPS), 0, s>>>(
+                    lw.attn_q.soa, lw.attn_k.soa, lw.attn_v.soa, st.d_fa_q, st.d_fa_k, st.d_fa_v, t0, t1, st.d_q8_embd, m.n_embd / 128);
+            } else {
+                dispatch_rdna_gemv<GEMV_STORE>(lw.attn_q, st.d_q8_embd, m, st.d_fa_q, st.d_splitk_part, cu, s);
+                dispatch_rdna_gemv<GEMV_STORE>(lw.attn_k, st.d_q8_embd, m, st.d_fa_k, st.d_splitk_part, cu, s);
+                dispatch_rdna_gemv<GEMV_STORE>(lw.attn_v, st.d_q8_embd, m, st.d_fa_v, st.d_splitk_part, cu, s);
+            }
             toc(prof ? &prof->qkv_us : nullptr);
 
             tic();
@@ -614,7 +820,7 @@ static void dispatch_forward_pass(
 
             int fa_out_dim = m.n_head * m.head_dim;
             tic();
-            rmsnorm_fwht512_q8_kernel<true><<<fa_out_dim / 512, 128, 0, s>>>(st.d_fa_out, nullptr, m.signs_gdn, nullptr, st.d_q8_gdn);
+            dispatch_fwht_q8<true>(m, st.d_fa_out, nullptr, m.signs_gdn, nullptr, st.d_q8_gdn, fa_out_dim, 1, s);
             toc(prof ? &prof->norm_fwht_us : nullptr);
 
             tic();
@@ -624,18 +830,22 @@ static void dispatch_forward_pass(
 
         // Dense SwiGLU FFN
         tic();
-        rmsnorm_scale_generic_kernel<false><<<1, 256, 0, s>>>(st.d_x, lw.post_attn_norm, nullptr, st.d_rms_scale, m.n_embd, m.rms_eps);
-        rmsnorm_fwht512_q8_kernel<false><<<m.n_embd / 512, 128, 0, s>>>(st.d_x, lw.post_attn_norm, m.signs_embd, st.d_rms_scale, st.d_q8_embd);
+        dispatch_rmsnorm_fwht_q8<false>(m, st.d_x, lw.post_attn_norm, m.signs_embd, nullptr, st.d_rms_scale, st.d_q8_embd, 1, s);
         toc(prof ? &prof->norm_fwht_us : nullptr);
 
         tic();
-        dispatch_rdna_gemv<GEMV_STORE>(lw.ffn_gate, st.d_q8_embd, m, st.d_ffn_gate, st.d_splitk_part, cu, s);
-        dispatch_rdna_gemv<GEMV_STORE>(lw.ffn_up,   st.d_q8_embd, m, st.d_ffn_up,   st.d_splitk_part, cu, s);
-        swiglu_mul_kernel<<<(m.n_ff + 255) / 256, 256, 0, s>>>(st.d_ffn_gate, st.d_ffn_up, st.d_ffn_mid, m.n_ff);
+        if (lw.ffn_gate.type == RDNA_TYPE_PTQ1_0 && lw.ffn_up.type == RDNA_TYPE_PTQ1_0) {
+            ptq1_0_ffn_swiglu_kw_kernel<PTQ1_MULTI_KWARPS><<<m.n_ff / 32, dim3(32, PTQ1_MULTI_KWARPS), 0, s>>>(
+                lw.ffn_gate.soa, lw.ffn_up.soa, st.d_q8_embd, st.d_ffn_mid, m.n_embd / 128);
+        } else {
+            dispatch_rdna_gemv<GEMV_STORE>(lw.ffn_gate, st.d_q8_embd, m, st.d_ffn_gate, st.d_splitk_part, cu, s);
+            dispatch_rdna_gemv<GEMV_STORE>(lw.ffn_up,   st.d_q8_embd, m, st.d_ffn_up,   st.d_splitk_part, cu, s);
+            swiglu_mul_kernel<<<(m.n_ff + 255) / 256, 256, 0, s>>>(st.d_ffn_gate, st.d_ffn_up, st.d_ffn_mid, m.n_ff);
+        }
         toc(prof ? &prof->ffn_gu_us : nullptr);
 
         tic();
-        rmsnorm_fwht512_q8_kernel<true><<<m.n_ff / 512, 128, 0, s>>>(st.d_ffn_mid, nullptr, m.signs_ff, nullptr, st.d_q8_ff);
+        dispatch_fwht_q8<true>(m, st.d_ffn_mid, nullptr, m.signs_ff, nullptr, st.d_q8_ff, m.n_ff, 1, s);
         toc(prof ? &prof->norm_fwht_us : nullptr);
 
         tic();
@@ -652,8 +862,7 @@ static void dispatch_forward_pass(
 
     // Output norm + LM head
     tic();
-    rmsnorm_scale_generic_kernel<false><<<1, 256, 0, s>>>(st.d_x, m.output_norm, nullptr, st.d_rms_scale, m.n_embd, m.rms_eps);
-    rmsnorm_fwht512_q8_kernel<false><<<m.n_embd / 512, 128, 0, s>>>(st.d_x, m.output_norm, m.signs_embd, st.d_rms_scale, st.d_q8_embd);
+    dispatch_rmsnorm_fwht_q8<false>(m, st.d_x, m.output_norm, m.signs_embd, nullptr, st.d_rms_scale, st.d_q8_embd, 1, s);
     toc(prof ? &prof->norm_fwht_us : nullptr);
 
     tic();
@@ -694,9 +903,7 @@ static void dispatch_prefill_chunk(
     auto toc = [&](float * a) { if (!pprof) return; hipEvent_t e; HIP_CHECK(hipEventCreate(&e)); HIP_CHECK(hipEventRecord(e, s)); evs.back().e1 = e; evs.back().acc = a; };
 
     tic();
-    batched_embed_rdna_inv_fwht512_kernel<<<dim3(m.n_embd / 512, N), 128, 0, s>>>(
-        m.token_embd_raw, m.token_embd_type, m.token_embd_tscale, m.n_embd,
-        d_toks, m.signs_embd, m.d_v4_64_lut32, m.d_s4_8b_shape16, pw.d_x);
+    dispatch_embed_inv_fwht(m, d_toks, N, pw.d_x, s, true);
     toc(pprof ? &pprof->embed_ms : nullptr);
 
     int gdn_idx = 0, fa_idx = 0;
@@ -705,12 +912,11 @@ static void dispatch_prefill_chunk(
         if (!lw.is_fa) {
             tic();
             batched_rmsnorm_scale_kernel<true><<<N, 256, 0, s>>>(pw.d_x, lw.attn_norm, pw.d_x_norm_f16, pw.d_rms_scales, m.n_embd, m.rms_eps);
-            prepare_rotated_x_prefill<true>(pw.d_x, lw.attn_norm, m.signs_embd, pw.d_rms_scales, pw, N, m.n_embd, s);
+            prepare_rotated_x_prefill<true>(pw.d_x, lw.attn_norm, m.signs_embd, pw.d_rms_scales, pw, N, m.n_embd, s, m.hadamard_block);
             toc(pprof ? &pprof->norm_fwht_ms : nullptr);
 
             tic();
-            dispatch_rdna_gemm(lw.attn_qkv,  m, pw, pw.d_gdn_qkv,  N, false, s);
-            dispatch_rdna_gemm(lw.attn_gate, m, pw, pw.d_gdn_gate, N, false, s);
+            dispatch_rdna_gemm_2(lw.attn_qkv, pw.d_gdn_qkv, lw.attn_gate, pw.d_gdn_gate, m, pw, N, s);
             toc(pprof ? &pprof->qkv_gemm_ms : nullptr);
 
             // Batched GDN alpha/beta: Single-X-Read RDNA 4 WMMA (6x less X traffic!) or portable LDS fallback
@@ -764,14 +970,42 @@ static void dispatch_prefill_chunk(
                     pw.d_gdn_qkv_conv, pw.d_gdn_g, pw.d_gdn_beta, st.d_ssm_states[gdn_idx], pw.d_gdn_s_out,
                     m.gdn_conv_channels, m.gdn_num_k_heads, m.gdn_num_v_heads, m.gdn_grouped_heads, N);
             }
-            batched_gdn_norm_gate_kernel<<<dim3(m.gdn_num_v_heads, N), 128, 0, s>>>(
-                pw.d_gdn_s_out, pw.d_gdn_gate, lw.ssm_norm, pw.d_gdn_norm_out, m.gdn_d_inner, m.rms_eps);
-            toc(pprof ? &pprof->gdn_rec_ms : nullptr);
-            gdn_idx++;
+            if (m.hadamard_block == 1024) {
+                toc(pprof ? &pprof->gdn_rec_ms : nullptr);
+                gdn_idx++;
+                tic();
+                if (pw.use_i8) {
+                    if (m.gdn_out_head_perm) {
+                        batched_gdn_norm_gate_fwht1024_prefill_kernel<true, false><<<dim3(m.gdn_d_inner / 1024, N), 128, 0, s>>>(
+                            pw.d_gdn_s_out, pw.d_gdn_gate, lw.ssm_norm, m.signs_gdn,
+                            pw.d_x_rot_i8, pw.d_x_rot_i8_sc, nullptr, m.gdn_num_k_heads, m.gdn_num_v_heads, N, m.rms_eps);
+                    } else {
+                        batched_gdn_norm_gate_fwht1024_prefill_kernel<false, false><<<dim3(m.gdn_d_inner / 1024, N), 128, 0, s>>>(
+                            pw.d_gdn_s_out, pw.d_gdn_gate, lw.ssm_norm, m.signs_gdn,
+                            pw.d_x_rot_i8, pw.d_x_rot_i8_sc, nullptr, m.gdn_num_k_heads, m.gdn_num_v_heads, N, m.rms_eps);
+                    }
+                } else {
+                    if (m.gdn_out_head_perm) {
+                        batched_gdn_norm_gate_fwht1024_prefill_kernel<true, true><<<dim3(m.gdn_d_inner / 1024, N), 128, 0, s>>>(
+                            pw.d_gdn_s_out, pw.d_gdn_gate, lw.ssm_norm, m.signs_gdn,
+                            nullptr, nullptr, pw.d_x_rot_f16, m.gdn_num_k_heads, m.gdn_num_v_heads, N, m.rms_eps);
+                    } else {
+                        batched_gdn_norm_gate_fwht1024_prefill_kernel<false, true><<<dim3(m.gdn_d_inner / 1024, N), 128, 0, s>>>(
+                            pw.d_gdn_s_out, pw.d_gdn_gate, lw.ssm_norm, m.signs_gdn,
+                            nullptr, nullptr, pw.d_x_rot_f16, m.gdn_num_k_heads, m.gdn_num_v_heads, N, m.rms_eps);
+                    }
+                }
+                toc(pprof ? &pprof->norm_fwht_ms : nullptr);
+            } else {
+                batched_gdn_norm_gate_kernel<<<dim3(m.gdn_num_v_heads, N), 128, 0, s>>>(
+                    pw.d_gdn_s_out, pw.d_gdn_gate, lw.ssm_norm, pw.d_gdn_norm_out, m.gdn_d_inner, m.rms_eps);
+                toc(pprof ? &pprof->gdn_rec_ms : nullptr);
+                gdn_idx++;
 
-            tic();
-            prepare_rotated_x_prefill<false>(pw.d_gdn_norm_out, nullptr, m.signs_gdn, nullptr, pw, N, m.gdn_d_inner, s);
-            toc(pprof ? &pprof->norm_fwht_ms : nullptr);
+                tic();
+                prepare_rotated_x_prefill<false>(pw.d_gdn_norm_out, nullptr, m.signs_gdn, nullptr, pw, N, m.gdn_d_inner, s, m.hadamard_block);
+                toc(pprof ? &pprof->norm_fwht_ms : nullptr);
+            }
 
             tic();
             dispatch_rdna_gemm(lw.ssm_out, m, pw, pw.d_x, N, true, s);
@@ -779,13 +1013,11 @@ static void dispatch_prefill_chunk(
         } else {
             tic();
             batched_rmsnorm_scale_kernel<false><<<N, 256, 0, s>>>(pw.d_x, lw.attn_norm, nullptr, pw.d_rms_scales, m.n_embd, m.rms_eps);
-            prepare_rotated_x_prefill<true>(pw.d_x, lw.attn_norm, m.signs_embd, pw.d_rms_scales, pw, N, m.n_embd, s);
+            prepare_rotated_x_prefill<true>(pw.d_x, lw.attn_norm, m.signs_embd, pw.d_rms_scales, pw, N, m.n_embd, s, m.hadamard_block);
             toc(pprof ? &pprof->norm_fwht_ms : nullptr);
 
             tic();
-            dispatch_rdna_gemm(lw.attn_q, m, pw, pw.d_fa_q, N, false, s);
-            dispatch_rdna_gemm(lw.attn_k, m, pw, pw.d_fa_k, N, false, s);
-            dispatch_rdna_gemm(lw.attn_v, m, pw, pw.d_fa_v, N, false, s);
+            dispatch_rdna_gemm_3(lw.attn_q, pw.d_fa_q, lw.attn_k, pw.d_fa_k, lw.attn_v, pw.d_fa_v, m, pw, N, s);
             toc(pprof ? &pprof->qkv_gemm_ms : nullptr);
 
             tic();
@@ -822,7 +1054,7 @@ static void dispatch_prefill_chunk(
 
             int fa_out_dim = m.n_head * m.head_dim;
             tic();
-            prepare_rotated_x_prefill<false>(pw.d_fa_out, nullptr, m.signs_gdn, nullptr, pw, N, fa_out_dim, s);
+            prepare_rotated_x_prefill<false>(pw.d_fa_out, nullptr, m.signs_gdn, nullptr, pw, N, fa_out_dim, s, m.hadamard_block);
             toc(pprof ? &pprof->norm_fwht_ms : nullptr);
 
             tic();
@@ -833,7 +1065,7 @@ static void dispatch_prefill_chunk(
         // Batched Dense SwiGLU FFN
         tic();
         batched_rmsnorm_scale_kernel<false><<<N, 256, 0, s>>>(pw.d_x, lw.post_attn_norm, nullptr, pw.d_rms_scales, m.n_embd, m.rms_eps);
-        prepare_rotated_x_prefill<true>(pw.d_x, lw.post_attn_norm, m.signs_embd, pw.d_rms_scales, pw, N, m.n_embd, s);
+        prepare_rotated_x_prefill<true>(pw.d_x, lw.post_attn_norm, m.signs_embd, pw.d_rms_scales, pw, N, m.n_embd, s, m.hadamard_block);
         toc(pprof ? &pprof->norm_fwht_ms : nullptr);
 
         tic();
@@ -846,9 +1078,9 @@ static void dispatch_prefill_chunk(
 
         tic();
         if (fused_gu) {
-            prepare_rotated_x_prefill<false>(pw.d_ffn_mid, nullptr, m.signs_ff, nullptr, pw, N, m.n_ff, s);
+            prepare_rotated_x_prefill<false>(pw.d_ffn_mid, nullptr, m.signs_ff, nullptr, pw, N, m.n_ff, s, m.hadamard_block);
         } else {
-            prepare_swiglu_rotated_x_prefill(pw.d_ffn_gate, pw.d_ffn_up, m.signs_ff, pw, N, m.n_ff, s);
+            prepare_swiglu_rotated_x_prefill(pw.d_ffn_gate, pw.d_ffn_up, m.signs_ff, pw, N, m.n_ff, s, m.hadamard_block);
         }
         toc(pprof ? &pprof->norm_fwht_ms : nullptr);
 
@@ -867,14 +1099,14 @@ static void dispatch_prefill_chunk(
     if (df_hook && df_hook->all_logits && df_hook->d_verify_logits) {
         tic();
         batched_rmsnorm_scale_kernel<false><<<N, 256, 0, s>>>(pw.d_x, m.output_norm, nullptr, pw.d_rms_scales, m.n_embd, m.rms_eps);
-        prepare_rotated_x_prefill<true>(pw.d_x, m.output_norm, m.signs_embd, pw.d_rms_scales, pw, N, m.n_embd, s);
+        prepare_rotated_x_prefill<true>(pw.d_x, m.output_norm, m.signs_embd, pw.d_rms_scales, pw, N, m.n_embd, s, m.hadamard_block);
         dispatch_rdna_gemm(m.output_head, m, pw, df_hook->d_verify_logits, N, false, s);
         toc(pprof ? &pprof->lm_head_ms : nullptr);
     } else if (compute_last_logits) {
         tic();
         const float * x_last = pw.d_x + (size_t)(N - 1) * m.n_embd;
         rmsnorm_scale_generic_kernel<false><<<1, 256, 0, s>>>(x_last, m.output_norm, nullptr, st.d_rms_scale, m.n_embd, m.rms_eps);
-        rmsnorm_fwht512_q8_kernel<false><<<m.n_embd / 512, 128, 0, s>>>(x_last, m.output_norm, m.signs_embd, st.d_rms_scale, st.d_q8_embd);
+        dispatch_fwht_q8<false>(m, x_last, m.output_norm, m.signs_embd, st.d_rms_scale, st.d_q8_embd, m.n_embd, 1, s);
         dispatch_rdna_gemv<GEMV_STORE>(m.output_head, st.d_q8_embd, m, st.d_logits, nullptr, arch.cu_count, s);
         toc(pprof ? &pprof->lm_head_ms : nullptr);
     }
@@ -1364,23 +1596,27 @@ static void dispatch_trunk_k2_verify(
     int q8f_stride = m.n_ff / 128;
     int key_dim    = m.gdn_num_k_heads * 128;
 
-    embed_rdna_inv_fwht512_k2_kernel<<<dim3(m.n_embd / 512, 2), 128, 0, s>>>(
-        m.token_embd_raw, m.token_embd_type, m.token_embd_tscale, m.n_embd,
-        mw.d_toks2, m.signs_embd, m.d_v4_64_lut32, m.d_s4_8b_shape16, mw.d_x2);
+    dispatch_embed_inv_fwht(m, mw.d_toks2, 2, mw.d_x2, s, false);
 
     int gdn_idx = 0, fa_idx = 0;
     for (int il = 0; il < m.n_layer; ++il) {
         const RDNALayerWeights & lw = m.layers[il];
         if (!lw.is_fa) {
-            rmsnorm_scale_batched_f32_kernel<true><<<2, 256, 0, s>>>(
-                mw.d_x2, lw.attn_norm, mw.d_x_norm2, mw.d_rms2, m.n_embd, m.rms_eps);
-            rmsnorm_fwht512_q8_batched_kernel<true><<<dim3(m.n_embd / 512, 2), 128, 0, s>>>(
-                mw.d_x_norm2, nullptr, m.signs_embd, mw.d_rms2, mw.d_q8_embd2, m.n_embd);
+            dispatch_rmsnorm_fwht_q8<true>(m, mw.d_x2, lw.attn_norm, m.signs_embd, mw.d_x_norm2, mw.d_rms2, mw.d_q8_embd2, 2, s);
 
-            dispatch_rdna_gemv_k2<GEMV_STORE>(lw.attn_qkv,  mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
-                                              mw.d_gdn_qkv2,  mw.d_gdn_qkv2  + m.gdn_conv_channels, mw.d_splitk0, mw.d_splitk1, cu, s);
-            dispatch_rdna_gemv_k2<GEMV_STORE>(lw.attn_gate, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
-                                              mw.d_gdn_gate2, mw.d_gdn_gate2 + m.gdn_d_inner,       mw.d_splitk0, mw.d_splitk1, cu, s);
+            if (lw.attn_qkv.type == RDNA_TYPE_PTQ1_0 && lw.attn_gate.type == RDNA_TYPE_PTQ1_0) {
+                int t0 = lw.attn_qkv.M / 32, t1 = lw.attn_gate.M / 32;
+                ptq1_0_gemv_multi_k2_kernel<PTQ1_MULTI_KWARPS, 2><<<t0 + t1, dim3(32, PTQ1_MULTI_KWARPS), 0, s>>>(
+                    lw.attn_qkv.soa, lw.attn_gate.soa, nullptr,
+                    mw.d_gdn_qkv2,  mw.d_gdn_qkv2  + m.gdn_conv_channels,
+                    mw.d_gdn_gate2, mw.d_gdn_gate2 + m.gdn_d_inner,
+                    nullptr, nullptr, t0, t1, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m.n_embd / 128);
+            } else {
+                dispatch_rdna_gemv_k2<GEMV_STORE>(lw.attn_qkv,  mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
+                                                  mw.d_gdn_qkv2,  mw.d_gdn_qkv2  + m.gdn_conv_channels, mw.d_splitk0, mw.d_splitk1, cu, s);
+                dispatch_rdna_gemv_k2<GEMV_STORE>(lw.attn_gate, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
+                                                  mw.d_gdn_gate2, mw.d_gdn_gate2 + m.gdn_d_inner,       mw.d_splitk0, mw.d_splitk1, cu, s);
+            }
 
             gdn_alpha_beta_k2_kernel<<<dim3(m.gdn_num_v_heads, 2), 256, 0, s>>>(
                 mw.d_x_norm2, lw.ssm_beta_f16, lw.ssm_alpha_f16, lw.ssm_dt_bias, lw.ssm_a,
@@ -1397,62 +1633,64 @@ static void dispatch_trunk_k2_verify(
                 mw.d_gdn_ge1_all   + (size_t)gdn_idx * m.gdn_num_v_heads,
                 mw.d_gdn_beta1_all + (size_t)gdn_idx * m.gdn_num_v_heads,
                 m.gdn_conv_channels, m.gdn_num_k_heads, m.gdn_num_v_heads, m.gdn_grouped_heads);
-            gdn_norm_gate_batched_kernel<<<dim3(m.gdn_num_v_heads, 2), 128, 0, s>>>(
-                mw.d_gdn_s_out2, mw.d_gdn_gate2, lw.ssm_norm, mw.d_gdn_norm_out2, m.gdn_d_inner, m.rms_eps);
             gdn_idx++;
 
-            rmsnorm_fwht512_q8_batched_kernel<true><<<dim3(m.gdn_d_inner / 512, 2), 128, 0, s>>>(
-                mw.d_gdn_norm_out2, nullptr, m.signs_gdn, nullptr, mw.d_q8_gdn2, m.gdn_d_inner);
+            dispatch_gdn_norm_fwht_q8(m, mw.d_gdn_s_out2, mw.d_gdn_gate2, lw.ssm_norm, mw.d_gdn_norm_out2, mw.d_q8_gdn2, 2, s);
             dispatch_rdna_gemv_k2<GEMV_ADD_RESIDUAL>(lw.ssm_out, mw.d_q8_gdn2, mw.d_q8_gdn2 + q8g_stride, m,
                                                      mw.d_x2, mw.d_x2 + m.n_embd, mw.d_splitk0, mw.d_splitk1, cu, s);
         } else {
-            rmsnorm_scale_batched_f32_kernel<false><<<2, 256, 0, s>>>(
-                mw.d_x2, lw.attn_norm, nullptr, mw.d_rms2, m.n_embd, m.rms_eps);
-            rmsnorm_fwht512_q8_batched_kernel<false><<<dim3(m.n_embd / 512, 2), 128, 0, s>>>(
-                mw.d_x2, lw.attn_norm, m.signs_embd, mw.d_rms2, mw.d_q8_embd2, m.n_embd);
+            dispatch_rmsnorm_fwht_q8<false>(m, mw.d_x2, lw.attn_norm, m.signs_embd, nullptr, mw.d_rms2, mw.d_q8_embd2, 2, s);
 
             int q_dim = m.n_head * 512, kv_dim = m.n_head_kv * 256, fa_out_dim = m.n_head * 256;
-            dispatch_rdna_gemv_k2<GEMV_STORE>(lw.attn_q, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
-                                              mw.d_fa_q2, mw.d_fa_q2 + q_dim,  mw.d_splitk0, mw.d_splitk1, cu, s);
-            dispatch_rdna_gemv_k2<GEMV_STORE>(lw.attn_k, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
-                                              mw.d_fa_k2, mw.d_fa_k2 + kv_dim, mw.d_splitk0, mw.d_splitk1, cu, s);
-            dispatch_rdna_gemv_k2<GEMV_STORE>(lw.attn_v, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
-                                              mw.d_fa_v2, mw.d_fa_v2 + kv_dim, mw.d_splitk0, mw.d_splitk1, cu, s);
+            if (lw.attn_q.type == RDNA_TYPE_PTQ1_0 && lw.attn_k.type == RDNA_TYPE_PTQ1_0 && lw.attn_v.type == RDNA_TYPE_PTQ1_0) {
+                int t0 = lw.attn_q.M / 32, t1 = lw.attn_k.M / 32, t2 = lw.attn_v.M / 32;
+                ptq1_0_gemv_multi_k2_kernel<PTQ1_MULTI_KWARPS, 3><<<t0 + t1 + t2, dim3(32, PTQ1_MULTI_KWARPS), 0, s>>>(
+                    lw.attn_q.soa, lw.attn_k.soa, lw.attn_v.soa,
+                    mw.d_fa_q2, mw.d_fa_q2 + q_dim,
+                    mw.d_fa_k2, mw.d_fa_k2 + kv_dim,
+                    mw.d_fa_v2, mw.d_fa_v2 + kv_dim,
+                    t0, t1, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m.n_embd / 128);
+            } else {
+                dispatch_rdna_gemv_k2<GEMV_STORE>(lw.attn_q, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
+                                                  mw.d_fa_q2, mw.d_fa_q2 + q_dim,  mw.d_splitk0, mw.d_splitk1, cu, s);
+                dispatch_rdna_gemv_k2<GEMV_STORE>(lw.attn_k, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
+                                                  mw.d_fa_k2, mw.d_fa_k2 + kv_dim, mw.d_splitk0, mw.d_splitk1, cu, s);
+                dispatch_rdna_gemv_k2<GEMV_STORE>(lw.attn_v, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
+                                                  mw.d_fa_v2, mw.d_fa_v2 + kv_dim, mw.d_splitk0, mw.d_splitk1, cu, s);
+            }
 
             dispatch_fa_multi_tok<2>(mw.d_fa_q2, mw.d_fa_k2, mw.d_fa_v2, lw.attn_q_norm, lw.attn_k_norm,
                                      mw.d_pos2, mw.d_fa_q_rot2, mw.d_fa_out2,
                                      st.d_page_tables[fa_idx], st, mw, m, arch, s);
             fa_idx++;
 
-            rmsnorm_fwht512_q8_batched_kernel<true><<<dim3(fa_out_dim / 512, 2), 128, 0, s>>>(
-                mw.d_fa_out2, nullptr, m.signs_gdn, nullptr, mw.d_q8_gdn2, fa_out_dim);
+            dispatch_fwht_q8<true>(m, mw.d_fa_out2, nullptr, m.signs_gdn, nullptr, mw.d_q8_gdn2, fa_out_dim, 2, s);
             dispatch_rdna_gemv_k2<GEMV_ADD_RESIDUAL>(lw.attn_output, mw.d_q8_gdn2, mw.d_q8_gdn2 + q8g_stride, m,
                                                      mw.d_x2, mw.d_x2 + m.n_embd, mw.d_splitk0, mw.d_splitk1, cu, s);
         }
 
         // Dense SwiGLU FFN (K=2 single weight read!)
-        rmsnorm_scale_batched_f32_kernel<false><<<2, 256, 0, s>>>(
-            mw.d_x2, lw.post_attn_norm, nullptr, mw.d_rms2, m.n_embd, m.rms_eps);
-        rmsnorm_fwht512_q8_batched_kernel<false><<<dim3(m.n_embd / 512, 2), 128, 0, s>>>(
-            mw.d_x2, lw.post_attn_norm, m.signs_embd, mw.d_rms2, mw.d_q8_embd2, m.n_embd);
+        dispatch_rmsnorm_fwht_q8<false>(m, mw.d_x2, lw.post_attn_norm, m.signs_embd, nullptr, mw.d_rms2, mw.d_q8_embd2, 2, s);
 
-        dispatch_rdna_gemv_k2<GEMV_STORE>(lw.ffn_gate, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
-                                          mw.d_ffn_gate2, mw.d_ffn_gate2 + m.n_ff, mw.d_splitk0, mw.d_splitk1, cu, s);
-        dispatch_rdna_gemv_k2<GEMV_STORE>(lw.ffn_up,   mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
-                                          mw.d_ffn_up2,   mw.d_ffn_up2   + m.n_ff, mw.d_splitk0, mw.d_splitk1, cu, s);
-        swiglu_mul_kernel<<<(2 * m.n_ff + 255) / 256, 256, 0, s>>>(mw.d_ffn_gate2, mw.d_ffn_up2, mw.d_ffn_mid2, 2 * m.n_ff);
+        if (lw.ffn_gate.type == RDNA_TYPE_PTQ1_0 && lw.ffn_up.type == RDNA_TYPE_PTQ1_0) {
+            ptq1_0_ffn_swiglu_k2_kernel<PTQ1_MULTI_KWARPS><<<m.n_ff / 32, dim3(32, PTQ1_MULTI_KWARPS), 0, s>>>(
+                lw.ffn_gate.soa, lw.ffn_up.soa, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride,
+                mw.d_ffn_mid2, mw.d_ffn_mid2 + m.n_ff, m.n_embd / 128);
+        } else {
+            dispatch_rdna_gemv_k2<GEMV_STORE>(lw.ffn_gate, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
+                                              mw.d_ffn_gate2, mw.d_ffn_gate2 + m.n_ff, mw.d_splitk0, mw.d_splitk1, cu, s);
+            dispatch_rdna_gemv_k2<GEMV_STORE>(lw.ffn_up,   mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
+                                              mw.d_ffn_up2,   mw.d_ffn_up2   + m.n_ff, mw.d_splitk0, mw.d_splitk1, cu, s);
+            swiglu_mul_kernel<<<(2 * m.n_ff + 255) / 256, 256, 0, s>>>(mw.d_ffn_gate2, mw.d_ffn_up2, mw.d_ffn_mid2, 2 * m.n_ff);
+        }
 
-        rmsnorm_fwht512_q8_batched_kernel<true><<<dim3(m.n_ff / 512, 2), 128, 0, s>>>(
-            mw.d_ffn_mid2, nullptr, m.signs_ff, nullptr, mw.d_q8_ff2, m.n_ff);
+        dispatch_fwht_q8<true>(m, mw.d_ffn_mid2, nullptr, m.signs_ff, nullptr, mw.d_q8_ff2, m.n_ff, 2, s);
         dispatch_rdna_gemv_k2<GEMV_ADD_RESIDUAL>(lw.ffn_down, mw.d_q8_ff2, mw.d_q8_ff2 + q8f_stride, m,
                                                  mw.d_x2, mw.d_x2 + m.n_embd, mw.d_splitk0, mw.d_splitk1, cu, s);
     }
 
     // Output norm + Single-Pass K=2 LM Head + K=2 Argmax (mw.d_x2 retains exact pre-norm h_0, h_1!)
-    rmsnorm_scale_batched_f32_kernel<false><<<2, 256, 0, s>>>(
-        mw.d_x2, m.output_norm, nullptr, mw.d_rms2, m.n_embd, m.rms_eps);
-    rmsnorm_fwht512_q8_batched_kernel<false><<<dim3(m.n_embd / 512, 2), 128, 0, s>>>(
-        mw.d_x2, m.output_norm, m.signs_embd, mw.d_rms2, mw.d_q8_embd2, m.n_embd);
+    dispatch_rmsnorm_fwht_q8<false>(m, mw.d_x2, m.output_norm, m.signs_embd, nullptr, mw.d_rms2, mw.d_q8_embd2, 2, s);
 
     dispatch_rdna_gemv_k2<GEMV_STORE>(m.output_head, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, m,
                                       mw.d_logits2, mw.d_logits2 + m.n_vocab, nullptr, nullptr, cu, s);
@@ -1488,10 +1726,8 @@ static void dispatch_mtp_step(
     int q8f_stride  = m.n_ff / 128;
     int q_dim = m.n_head * 512, kv_dim = m.n_head_kv * 256;
 
-    // 1. Embed token(s) via trunk's token_embd + Inv-FWHT-512 -> mw.d_mtp_embd2
-    embed_rdna_inv_fwht512_k2_kernel<<<dim3(m.n_embd / 512, batch_k), 128, 0, s>>>(
-        m.token_embd_raw, m.token_embd_type, m.token_embd_tscale, m.n_embd,
-        mw.d_mtp_toks2, m.signs_embd, m.d_v4_64_lut32, m.d_s4_8b_shape16, mw.d_mtp_embd2);
+    // 1. Embed token(s) via trunk's token_embd + Inv-FWHT-512/1024 -> mw.d_mtp_embd2
+    dispatch_embed_inv_fwht(m, mw.d_mtp_toks2, batch_k, mw.d_mtp_embd2, s, false);
 
     // 2. RMSNorm(embd, pre_fc_norm_embd) || RMSNorm(hidden, pre_fc_norm_hidden) -> unrotated Q8 [2*n_embd]
     rmsnorm_scale_batched_f32_kernel<false><<<batch_k, 256, 0, s>>>(
@@ -1564,9 +1800,9 @@ static void dispatch_mtp_step(
     dispatch_rdna_gemv<GEMV_ADD_RESIDUAL>(mtp.ffn_down, mw.d_q8_ff2, m, last_x, mw.d_splitk0, cu, s);
     if (!do_lm_head) return;
 
-    // 6. Final MTP Norm + FWHT-512 + Shared Trunk LM Head (FR-Spec 65K Subset or Full 248K) -> mw.d_mtp_draft[0/1]
+    // 6. Final MTP Norm + FWHT-512/1024 + Shared Trunk LM Head (FR-Spec 65K Subset or Full 248K) -> mw.d_mtp_draft[0/1]
     rmsnorm_scale_generic_kernel<false><<<1, 256, 0, s>>>(last_x, mtp.norm, nullptr, st.d_rms_scale, m.n_embd, m.rms_eps);
-    rmsnorm_fwht512_q8_kernel<false><<<m.n_embd / 512, 128, 0, s>>>(last_x, mtp.norm, m.signs_embd, st.d_rms_scale, st.d_q8_embd);
+    dispatch_fwht_q8<false>(m, last_x, mtp.norm, m.signs_embd, st.d_rms_scale, st.d_q8_embd, m.n_embd, 1, s);
     if (mw.use_fr_spec) {
         dispatch_rdna_gemv_subset(m.output_head, st.d_q8_embd, mw.d_draft_tiles, MTPWorkspace::DRAFT_SUB_TILES, m, mw.d_draft_logits, s);
         argmax_subset_stage1_kernel<<<256, 256, 0, s>>>(mw.d_draft_logits, mw.d_draft_tiles, MTPWorkspace::DRAFT_SUB_VOCAB, st.d_part_val, st.d_part_idx);
@@ -1590,25 +1826,30 @@ static void dispatch_trunk_k3_verify(
     int q8f_stride = m.n_ff / 128;
     int key_dim    = m.gdn_num_k_heads * 128;
 
-    embed_rdna_inv_fwht512_k2_kernel<<<dim3(m.n_embd / 512, 3), 128, 0, s>>>(
-        m.token_embd_raw, m.token_embd_type, m.token_embd_tscale, m.n_embd,
-        mw.d_toks2, m.signs_embd, m.d_v4_64_lut32, m.d_s4_8b_shape16, mw.d_x2);
+    dispatch_embed_inv_fwht(m, mw.d_toks2, 3, mw.d_x2, s, false);
 
     int gdn_idx = 0, fa_idx = 0;
     for (int il = 0; il < m.n_layer; ++il) {
         const RDNALayerWeights & lw = m.layers[il];
         if (!lw.is_fa) {
-            rmsnorm_scale_batched_f32_kernel<true><<<3, 256, 0, s>>>(
-                mw.d_x2, lw.attn_norm, mw.d_x_norm2, mw.d_rms2, m.n_embd, m.rms_eps);
-            rmsnorm_fwht512_q8_batched_kernel<true><<<dim3(m.n_embd / 512, 3), 128, 0, s>>>(
-                mw.d_x_norm2, nullptr, m.signs_embd, mw.d_rms2, mw.d_q8_embd2, m.n_embd);
+            dispatch_rmsnorm_fwht_q8<true>(m, mw.d_x2, lw.attn_norm, m.signs_embd, mw.d_x_norm2, mw.d_rms2, mw.d_q8_embd2, 3, s);
 
-            dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_qkv, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
-                mw.d_gdn_qkv2, mw.d_gdn_qkv2 + m.gdn_conv_channels, mw.d_gdn_qkv2 + 2 * m.gdn_conv_channels,
-                mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
-            dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_gate, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
-                mw.d_gdn_gate2, mw.d_gdn_gate2 + m.gdn_d_inner, mw.d_gdn_gate2 + 2 * m.gdn_d_inner,
-                mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+            if (lw.attn_qkv.type == RDNA_TYPE_PTQ1_0 && lw.attn_gate.type == RDNA_TYPE_PTQ1_0) {
+                int t0 = lw.attn_qkv.M / 32, t1 = lw.attn_gate.M / 32;
+                ptq1_0_gemv_multi_k3_kernel<PTQ1_MULTI_KWARPS, 2><<<t0 + t1, dim3(32, PTQ1_MULTI_KWARPS), 0, s>>>(
+                    lw.attn_qkv.soa, lw.attn_gate.soa, nullptr,
+                    mw.d_gdn_qkv2,  mw.d_gdn_qkv2  + m.gdn_conv_channels, mw.d_gdn_qkv2  + 2 * m.gdn_conv_channels,
+                    mw.d_gdn_gate2, mw.d_gdn_gate2 + m.gdn_d_inner,       mw.d_gdn_gate2 + 2 * m.gdn_d_inner,
+                    nullptr, nullptr, nullptr, t0, t1,
+                    mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m.n_embd / 128);
+            } else {
+                dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_qkv, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+                    mw.d_gdn_qkv2, mw.d_gdn_qkv2 + m.gdn_conv_channels, mw.d_gdn_qkv2 + 2 * m.gdn_conv_channels,
+                    mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+                dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_gate, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+                    mw.d_gdn_gate2, mw.d_gdn_gate2 + m.gdn_d_inner, mw.d_gdn_gate2 + 2 * m.gdn_d_inner,
+                    mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+            }
 
             gdn_alpha_beta_k3_kernel<<<dim3(m.gdn_num_v_heads, 2), 256, 0, s>>>(
                 mw.d_x_norm2, lw.ssm_beta_f16, lw.ssm_alpha_f16, lw.ssm_dt_bias, lw.ssm_a,
@@ -1626,60 +1867,63 @@ static void dispatch_trunk_k3_verify(
                 mw.d_gdn_k2_all + (size_t)gdn_idx * key_dim,       mw.d_gdn_v2_all + (size_t)gdn_idx * m.gdn_d_inner,
                 mw.d_gdn_ge2_all + (size_t)gdn_idx * m.gdn_num_v_heads, mw.d_gdn_beta2_all + (size_t)gdn_idx * m.gdn_num_v_heads,
                 m.gdn_conv_channels, m.gdn_num_k_heads, m.gdn_num_v_heads, m.gdn_grouped_heads);
-            gdn_norm_gate_batched_kernel<<<dim3(m.gdn_num_v_heads, 3), 128, 0, s>>>(
-                mw.d_gdn_s_out2, mw.d_gdn_gate2, lw.ssm_norm, mw.d_gdn_norm_out2, m.gdn_d_inner, m.rms_eps);
             gdn_idx++;
 
-            rmsnorm_fwht512_q8_batched_kernel<true><<<dim3(m.gdn_d_inner / 512, 3), 128, 0, s>>>(
-                mw.d_gdn_norm_out2, nullptr, m.signs_gdn, nullptr, mw.d_q8_gdn2, m.gdn_d_inner);
+            dispatch_gdn_norm_fwht_q8(m, mw.d_gdn_s_out2, mw.d_gdn_gate2, lw.ssm_norm, mw.d_gdn_norm_out2, mw.d_q8_gdn2, 3, s);
             dispatch_rdna_gemv_k3<GEMV_ADD_RESIDUAL>(lw.ssm_out, mw.d_q8_gdn2, mw.d_q8_gdn2 + q8g_stride, mw.d_q8_gdn2 + 2 * q8g_stride, m,
                 mw.d_x2, mw.d_x2 + m.n_embd, mw.d_x2 + 2 * m.n_embd, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
         } else {
-            rmsnorm_scale_batched_f32_kernel<false><<<3, 256, 0, s>>>(
-                mw.d_x2, lw.attn_norm, nullptr, mw.d_rms2, m.n_embd, m.rms_eps);
-            rmsnorm_fwht512_q8_batched_kernel<false><<<dim3(m.n_embd / 512, 3), 128, 0, s>>>(
-                mw.d_x2, lw.attn_norm, m.signs_embd, mw.d_rms2, mw.d_q8_embd2, m.n_embd);
+            dispatch_rmsnorm_fwht_q8<false>(m, mw.d_x2, lw.attn_norm, m.signs_embd, nullptr, mw.d_rms2, mw.d_q8_embd2, 3, s);
 
             int q_dim = m.n_head * 512, kv_dim = m.n_head_kv * 256, fa_out_dim = m.n_head * 256;
-            dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_q, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
-                mw.d_fa_q2, mw.d_fa_q2 + q_dim, mw.d_fa_q2 + 2 * q_dim, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
-            dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_k, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
-                mw.d_fa_k2, mw.d_fa_k2 + kv_dim, mw.d_fa_k2 + 2 * kv_dim, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
-            dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_v, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
-                mw.d_fa_v2, mw.d_fa_v2 + kv_dim, mw.d_fa_v2 + 2 * kv_dim, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+            if (lw.attn_q.type == RDNA_TYPE_PTQ1_0 && lw.attn_k.type == RDNA_TYPE_PTQ1_0 && lw.attn_v.type == RDNA_TYPE_PTQ1_0) {
+                int t0 = lw.attn_q.M / 32, t1 = lw.attn_k.M / 32, t2 = lw.attn_v.M / 32;
+                ptq1_0_gemv_multi_k3_kernel<PTQ1_MULTI_KWARPS, 3><<<t0 + t1 + t2, dim3(32, PTQ1_MULTI_KWARPS), 0, s>>>(
+                    lw.attn_q.soa, lw.attn_k.soa, lw.attn_v.soa,
+                    mw.d_fa_q2, mw.d_fa_q2 + q_dim,  mw.d_fa_q2 + 2 * q_dim,
+                    mw.d_fa_k2, mw.d_fa_k2 + kv_dim, mw.d_fa_k2 + 2 * kv_dim,
+                    mw.d_fa_v2, mw.d_fa_v2 + kv_dim, mw.d_fa_v2 + 2 * kv_dim,
+                    t0, t1, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m.n_embd / 128);
+            } else {
+                dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_q, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+                    mw.d_fa_q2, mw.d_fa_q2 + q_dim, mw.d_fa_q2 + 2 * q_dim, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+                dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_k, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+                    mw.d_fa_k2, mw.d_fa_k2 + kv_dim, mw.d_fa_k2 + 2 * kv_dim, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+                dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_v, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+                    mw.d_fa_v2, mw.d_fa_v2 + kv_dim, mw.d_fa_v2 + 2 * kv_dim, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+            }
 
             dispatch_fa_multi_tok<3>(mw.d_fa_q2, mw.d_fa_k2, mw.d_fa_v2, lw.attn_q_norm, lw.attn_k_norm,
                                      mw.d_pos2, mw.d_fa_q_rot2, mw.d_fa_out2,
                                      st.d_page_tables[fa_idx], st, mw, m, arch, s);
             fa_idx++;
 
-            rmsnorm_fwht512_q8_batched_kernel<true><<<dim3(fa_out_dim / 512, 3), 128, 0, s>>>(
-                mw.d_fa_out2, nullptr, m.signs_gdn, nullptr, mw.d_q8_gdn2, fa_out_dim);
+            dispatch_fwht_q8<true>(m, mw.d_fa_out2, nullptr, m.signs_gdn, nullptr, mw.d_q8_gdn2, fa_out_dim, 3, s);
             dispatch_rdna_gemv_k3<GEMV_ADD_RESIDUAL>(lw.attn_output, mw.d_q8_gdn2, mw.d_q8_gdn2 + q8g_stride, mw.d_q8_gdn2 + 2 * q8g_stride, m,
                 mw.d_x2, mw.d_x2 + m.n_embd, mw.d_x2 + 2 * m.n_embd, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
         }
 
-        rmsnorm_scale_batched_f32_kernel<false><<<3, 256, 0, s>>>(
-            mw.d_x2, lw.post_attn_norm, nullptr, mw.d_rms2, m.n_embd, m.rms_eps);
-        rmsnorm_fwht512_q8_batched_kernel<false><<<dim3(m.n_embd / 512, 3), 128, 0, s>>>(
-            mw.d_x2, lw.post_attn_norm, m.signs_embd, mw.d_rms2, mw.d_q8_embd2, m.n_embd);
+        dispatch_rmsnorm_fwht_q8<false>(m, mw.d_x2, lw.post_attn_norm, m.signs_embd, nullptr, mw.d_rms2, mw.d_q8_embd2, 3, s);
 
-        dispatch_rdna_gemv_k3<GEMV_STORE>(lw.ffn_gate, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
-            mw.d_ffn_gate2, mw.d_ffn_gate2 + m.n_ff, mw.d_ffn_gate2 + 2 * m.n_ff, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
-        dispatch_rdna_gemv_k3<GEMV_STORE>(lw.ffn_up, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
-            mw.d_ffn_up2, mw.d_ffn_up2 + m.n_ff, mw.d_ffn_up2 + 2 * m.n_ff, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
-        swiglu_mul_kernel<<<(3 * m.n_ff + 255) / 256, 256, 0, s>>>(mw.d_ffn_gate2, mw.d_ffn_up2, mw.d_ffn_mid2, 3 * m.n_ff);
+        if (lw.ffn_gate.type == RDNA_TYPE_PTQ1_0 && lw.ffn_up.type == RDNA_TYPE_PTQ1_0) {
+            ptq1_0_ffn_swiglu_k3_kernel<PTQ1_MULTI_KWARPS><<<m.n_ff / 32, dim3(32, PTQ1_MULTI_KWARPS), 0, s>>>(
+                lw.ffn_gate.soa, lw.ffn_up.soa,
+                mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride,
+                mw.d_ffn_mid2, mw.d_ffn_mid2 + m.n_ff, mw.d_ffn_mid2 + 2 * m.n_ff, m.n_embd / 128);
+        } else {
+            dispatch_rdna_gemv_k3<GEMV_STORE>(lw.ffn_gate, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+                mw.d_ffn_gate2, mw.d_ffn_gate2 + m.n_ff, mw.d_ffn_gate2 + 2 * m.n_ff, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+            dispatch_rdna_gemv_k3<GEMV_STORE>(lw.ffn_up, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+                mw.d_ffn_up2, mw.d_ffn_up2 + m.n_ff, mw.d_ffn_up2 + 2 * m.n_ff, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+            swiglu_mul_kernel<<<(3 * m.n_ff + 255) / 256, 256, 0, s>>>(mw.d_ffn_gate2, mw.d_ffn_up2, mw.d_ffn_mid2, 3 * m.n_ff);
+        }
 
-        rmsnorm_fwht512_q8_batched_kernel<true><<<dim3(m.n_ff / 512, 3), 128, 0, s>>>(
-            mw.d_ffn_mid2, nullptr, m.signs_ff, nullptr, mw.d_q8_ff2, m.n_ff);
+        dispatch_fwht_q8<true>(m, mw.d_ffn_mid2, nullptr, m.signs_ff, nullptr, mw.d_q8_ff2, m.n_ff, 3, s);
         dispatch_rdna_gemv_k3<GEMV_ADD_RESIDUAL>(lw.ffn_down, mw.d_q8_ff2, mw.d_q8_ff2 + q8f_stride, mw.d_q8_ff2 + 2 * q8f_stride, m,
             mw.d_x2, mw.d_x2 + m.n_embd, mw.d_x2 + 2 * m.n_embd, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
     }
 
-    rmsnorm_scale_batched_f32_kernel<false><<<3, 256, 0, s>>>(
-        mw.d_x2, m.output_norm, nullptr, mw.d_rms2, m.n_embd, m.rms_eps);
-    rmsnorm_fwht512_q8_batched_kernel<false><<<dim3(m.n_embd / 512, 3), 128, 0, s>>>(
-        mw.d_x2, m.output_norm, m.signs_embd, mw.d_rms2, mw.d_q8_embd2, m.n_embd);
+    dispatch_rmsnorm_fwht_q8<false>(m, mw.d_x2, m.output_norm, m.signs_embd, nullptr, mw.d_rms2, mw.d_q8_embd2, 3, s);
 
     dispatch_rdna_gemv_k3<GEMV_STORE>(m.output_head, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
         mw.d_logits2, mw.d_logits2 + m.n_vocab, mw.d_logits2 + 2 * m.n_vocab, nullptr, nullptr, nullptr, cu, s);
@@ -1788,23 +2032,26 @@ static void dispatch_mtp_kv_prefill_chunk(
         int8_t * d_xi8  = (int8_t *)resv((size_t)n_warm * w2);
         float  * d_xsc  = (float  *)resv((size_t)(w2 / 64) * n_warm * 4);
 
-        batched_embed_rdna_inv_fwht512_kernel<<<dim3(m.n_embd / 512, n_warm), 128, 0, s>>>(
-            m.token_embd_raw, m.token_embd_type, m.token_embd_tscale, m.n_embd,
-            d_mtp_toks, m.signs_embd, m.d_v4_64_lut32, m.d_s4_8b_shape16, d_embd);
+        dispatch_embed_inv_fwht(m, d_mtp_toks, n_warm, d_embd, s, true);
         batched_rmsnorm_scale_kernel<false><<<n_warm, 256, 0, s>>>(d_embd,      mtp.pre_fc_norm_embd,   nullptr, d_rmse, m.n_embd, m.rms_eps);
         batched_rmsnorm_scale_kernel<false><<<n_warm, 256, 0, s>>>(d_hidden_in, mtp.pre_fc_norm_hidden, nullptr, d_rmsh, m.n_embd, m.rms_eps);
         batched_mtp_concat_norm_to_i8_g64_kernel<<<dim3(w2 / 256, n_warm), 128, 0, s>>>(
             d_embd, d_hidden_in, mtp.pre_fc_norm_embd, mtp.pre_fc_norm_hidden, d_rmse, d_rmsh, d_xi8, d_xsc, m.n_embd, n_warm);
-        fused_rdna_wmma_i8_gemm_kernel<RDNA_TYPE_Q4I, true><<<dim3((mtp.fc.M + 127) / 128, (n_warm + 63) / 64), 128, 0, s>>>(
-            mtp.fc.soa, nullptr, d_xi8, d_xsc, d_mx, mtp.fc.M, n_warm, mtp.fc.K, mtp.fc.t_scale, false);
+        auto launch_mtp_wmma = [&](const RDNAMatrix & mat, float * dst) {
+            dim3 gr((mat.M + 127) / 128, (n_warm + 63) / 64);
+            if (mat.type == RDNA_TYPE_Q4_0) {
+                fused_q4_0_wmma_i8_gemm_kernel<<<gr, 128, 0, s>>>(mat.soa, d_xi8, d_xsc, dst, mat.M, n_warm, mat.K, false);
+            } else {
+                fused_rdna_wmma_i8_gemm_kernel<RDNA_TYPE_Q4I, true><<<gr, 128, 0, s>>>(mat.soa, nullptr, d_xi8, d_xsc, dst, mat.M, n_warm, mat.K, mat.t_scale, false);
+            }
+        };
+        launch_mtp_wmma(mtp.fc, d_mx);
 
         batched_rmsnorm_scale_kernel<false><<<n_warm, 256, 0, s>>>(d_mx, mtp.attn_norm, nullptr, d_rmse, m.n_embd, m.rms_eps);
         batched_unrotated_to_i8_g64_kernel<true><<<dim3(m.n_embd / 256, n_warm), 128, 0, s>>>(
             d_mx, mtp.attn_norm, d_rmse, d_xi8, d_xsc, m.n_embd, n_warm);
-        fused_rdna_wmma_i8_gemm_kernel<RDNA_TYPE_Q4I, true><<<dim3((mtp.attn_k.M + 127) / 128, (n_warm + 63) / 64), 128, 0, s>>>(
-            mtp.attn_k.soa, nullptr, d_xi8, d_xsc, d_mk, mtp.attn_k.M, n_warm, mtp.attn_k.K, mtp.attn_k.t_scale, false);
-        fused_rdna_wmma_i8_gemm_kernel<RDNA_TYPE_Q4I, true><<<dim3((mtp.attn_v.M + 127) / 128, (n_warm + 63) / 64), 128, 0, s>>>(
-            mtp.attn_v.soa, nullptr, d_xi8, d_xsc, d_mv, mtp.attn_v.M, n_warm, mtp.attn_v.K, mtp.attn_v.t_scale, false);
+        launch_mtp_wmma(mtp.attn_k, d_mk);
+        launch_mtp_wmma(mtp.attn_v, d_mv);
 
         if      (st.kv_mode == KV_Q8_0)     batched_fa_kv_only_store_kernel<0><<<dim3(m.n_head_kv, n_warm), 32, 0, s>>>(d_mk, d_mv, mtp.attn_k_norm, pos0, mw.d_page_table, m.n_head_kv, m.rope_freq_base, m.rms_eps);
         else if (st.kv_mode == KV_RDNA2_K4) batched_fa_kv_only_store_kernel<2><<<dim3(m.n_head_kv, n_warm), 32, 0, s>>>(d_mk, d_mv, mtp.attn_k_norm, pos0, mw.d_page_table, m.n_head_kv, m.rope_freq_base, m.rms_eps);
@@ -3538,6 +3785,372 @@ static bool run_unit_tests(const RDNAArchInfo & arch) {
         if (!ok_kv) return false;
     }
 
+    // ---- Test F: PrismML PTQ1_0 + 1-Barrier FWHT-1024 + Fused GDN Norm+Perm + Q4_0 SoA + D1 INT8 WMMA ----
+    {
+        printf("\n=== PTQ1_0 + 1-Barrier FWHT-1024 + Fused GDN Norm+Perm + Q4_0 SoA + D1 INT8 WMMA Unit Tests ===\n");
+        auto cpu_dequant_ptq1 = [](const BlockPTQ1_0 * src, float * dst, int k) {
+            int nb = k / 128;
+            const uint8_t pow3[5] = {1, 3, 9, 27, 81};
+            const size_t stages[3] = {32, 16, 8};
+            for (int i = 0; i < nb; ++i) {
+                __half dh; memcpy(&dh, &src[i].d_bits, 2);
+                float d = __half2float(dh);
+                size_t j = 0;
+                for (int s = 0; s < 3; ++s) {
+                    size_t c = stages[s];
+                    for (; j + c <= 24; j += c) {
+                        for (int n = 0; n < 5; ++n)
+                            for (size_t m = 0; m < c; ++m) {
+                                uint8_t q = (uint8_t)(src[i].qs[j + m] * pow3[n]);
+                                int xi = ((uint16_t)q * 3) >> 8;
+                                *dst++ = (float)(xi - 1) * d;
+                            }
+                    }
+                }
+                for (int n = 0; n < 4; ++n)
+                    for (int h = 0; h < 2; ++h) {
+                        uint8_t q = (uint8_t)(src[i].qh[h] * pow3[n]);
+                        int xi = ((uint16_t)q * 3) >> 8;
+                        *dst++ = (float)(xi - 1) * d;
+                    }
+            }
+        };
+        auto cpu_fwht1024 = [](float * data) {
+            for (int st = 512; st >= 1; st >>= 1)
+                for (int b = 0; b < 1024; b += st * 2)
+                    for (int i = 0; i < st; ++i) {
+                        float u = data[b + i], v = data[b + i + st];
+                        data[b + i] = u + v; data[b + i + st] = u - v;
+                    }
+            for (int i = 0; i < 1024; ++i) data[i] *= (1.0f / 32.0f);
+        };
+
+        // F1. Adversarial PTQ1_0 GEMV (row 0 = all -1 [0x00], row 1 = all 0 [0x80], row 2 = all +1 [0xFF], rest random)
+        //     + 1-Barrier FWHT-1024 + Inv-FWHT-1024 Embed + 0-ULP K1==K2==K3 + 0-ULP FR-Spec Subset!
+        const int M_p = 256, K_p = 2048, n128_p = K_p / 128;
+        std::vector<BlockPTQ1_0> h_wp(M_p * n128_p);
+        for (int r = 0; r < M_p; ++r) {
+            for (int kb = 0; kb < n128_p; ++kb) {
+                BlockPTQ1_0 & b = h_wp[r * n128_p + kb];
+                uint8_t fill = (r == 0) ? 0x00u : (r == 1) ? 0x80u : (r == 2) ? 0xFFu : 0x55u;
+                for (int i = 0; i < 24; ++i) b.qs[i] = (r < 3) ? fill : (uint8_t)(rand() & 255);
+                b.qh[0] = (r < 3) ? fill : (uint8_t)(rand() & 255);
+                b.qh[1] = (r < 3) ? fill : (uint8_t)(rand() & 255);
+                __half dh = __float2half((r == 1) ? 0.125f : (0.03f + 0.01f * (rand() % 15)));
+                memcpy(&b.d_bits, &dh, 2);
+            }
+        }
+        std::vector<float> h_xp(3 * K_p), h_sgp(K_p);
+        for (int i = 0; i < 3 * K_p; ++i) h_xp[i] = ((rand() % 2001) - 1000) * 0.003f;
+        for (int i = 0; i < K_p; ++i) h_sgp[i] = (rand() & 1) ? 1.0f : -1.0f;
+
+        std::vector<float> xp_rot(3 * K_p);
+        for (int b = 0; b < 3; ++b) {
+            for (int i = 0; i < K_p; ++i) xp_rot[b * K_p + i] = h_xp[b * K_p + i] * h_sgp[i];
+            for (int blk = 0; blk < K_p; blk += 1024) cpu_fwht1024(&xp_rot[b * K_p + blk]);
+        }
+        std::vector<float> wrow(K_p), yp_ref(3 * M_p), emb_ref(K_p);
+        for (int r = 0; r < M_p; ++r) {
+            cpu_dequant_ptq1(&h_wp[r * n128_p], wrow.data(), K_p);
+            if (r == 7) {
+                emb_ref = wrow;
+                for (int blk = 0; blk < K_p; blk += 1024) cpu_fwht1024(&emb_ref[blk]);
+                for (int i = 0; i < K_p; ++i) emb_ref[i] *= h_sgp[i];
+            }
+            for (int b = 0; b < 3; ++b) {
+                double acc = 0.0;
+                for (int c = 0; c < K_p; ++c) acc += (double)wrow[c] * (double)xp_rot[b * K_p + c];
+                yp_ref[b * M_p + r] = (float)acc;
+            }
+        }
+
+        uint32_t * d_wp_raw = nullptr, * d_wp_soa = nullptr;
+        float * d_xp = nullptr, * d_sgp = nullptr, * d_embp = nullptr;
+        float * d_y1 = nullptr, * d_y2 = nullptr, * d_y3 = nullptr, * d_ysub = nullptr;
+        float * d_skp0 = nullptr, * d_skp1 = nullptr, * d_skp2 = nullptr;
+        Q8Blk128 * d_q8p = nullptr;
+        int32_t * d_tokp = nullptr, * d_sub_idx = nullptr;
+        HIP_CHECK(hipMalloc(&d_wp_raw, M_p * n128_p * 28));
+        HIP_CHECK(hipMalloc(&d_wp_soa, M_p * n128_p * 28));
+        HIP_CHECK(hipMalloc(&d_xp, 3 * K_p * 4));
+        HIP_CHECK(hipMalloc(&d_sgp, K_p * 4));
+        HIP_CHECK(hipMalloc(&d_embp, K_p * 4));
+        HIP_CHECK(hipMalloc(&d_q8p, 3 * n128_p * sizeof(Q8Blk128)));
+        HIP_CHECK(hipMalloc(&d_y1, 3 * M_p * 4));
+        HIP_CHECK(hipMalloc(&d_y2, 2 * M_p * 4));
+        HIP_CHECK(hipMalloc(&d_y3, 3 * M_p * 4));
+        HIP_CHECK(hipMalloc(&d_ysub, 4 * 32 * 4));
+        HIP_CHECK(hipMalloc(&d_skp0, 4 * M_p * 4));
+        HIP_CHECK(hipMalloc(&d_skp1, 4 * M_p * 4));
+        HIP_CHECK(hipMalloc(&d_skp2, 4 * M_p * 4));
+        HIP_CHECK(hipMalloc(&d_tokp, 4));
+        HIP_CHECK(hipMalloc(&d_sub_idx, 4 * 4));
+        HIP_CHECK(hipMemcpy(d_wp_raw, h_wp.data(), M_p * n128_p * 28, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_xp, h_xp.data(), 3 * K_p * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_sgp, h_sgp.data(), K_p * 4, hipMemcpyHostToDevice));
+        int32_t tok7 = 7; HIP_CHECK(hipMemcpy(d_tokp, &tok7, 4, hipMemcpyHostToDevice));
+        int32_t sub_t[4] = {0, 2, 5, 7}; HIP_CHECK(hipMemcpy(d_sub_idx, sub_t, 16, hipMemcpyHostToDevice));
+
+        repack_ptq1_0_to_soa_kernel<<<dim3(M_p / 32, (n128_p + 3) / 4), dim3(32, 4)>>>(d_wp_raw, d_wp_soa, M_p, n128_p);
+        embed_ptq1_0_inv_fwht1024_kernel<<<dim3(K_p / 1024, 1), 128>>>(d_wp_raw, K_p, d_tokp, d_sgp, d_embp);
+        rmsnorm_fwht1024_q8_batched_kernel<true><<<dim3(K_p / 1024, 3), 128>>>(d_xp, nullptr, d_sgp, nullptr, d_q8p, K_p);
+
+        for (int b = 0; b < 3; ++b) {
+            ptq1_0_gemv_kw_kernel<8, GEMV_STORE, 2><<<dim3(M_p / 32, 2), dim3(32, 8)>>>(d_wp_soa, d_q8p + b * n128_p, d_skp0, n128_p);
+            splitk_reduce_kernel<2, GEMV_STORE><<<(M_p + 255) / 256, 256>>>(d_skp0, d_y1 + b * M_p, M_p);
+        }
+        ptq1_0_gemv_k2_kernel<8, GEMV_STORE, 2><<<dim3(M_p / 32, 2), dim3(32, 8)>>>(d_wp_soa, d_q8p, d_q8p + n128_p, d_skp0, d_skp1, n128_p);
+        splitk_reduce_k2_kernel<2, GEMV_STORE><<<(M_p + 255) / 256, 256>>>(d_skp0, d_skp1, d_y2, d_y2 + M_p, M_p);
+        ptq1_0_gemv_k3_kernel<8, GEMV_STORE, 2><<<dim3(M_p / 32, 2), dim3(32, 8)>>>(d_wp_soa, d_q8p, d_q8p + n128_p, d_q8p + 2 * n128_p, d_skp0, d_skp1, d_skp2, n128_p);
+        splitk_reduce_k3_kernel<2, GEMV_STORE><<<(M_p + 255) / 256, 256>>>(d_skp0, d_skp1, d_skp2, d_y3, d_y3 + M_p, d_y3 + 2 * M_p, M_p);
+
+        // Full vs FR-Spec Subset 0-ULP check (K_WARPS=1)
+        float * d_yfull1 = nullptr; HIP_CHECK(hipMalloc(&d_yfull1, M_p * 4));
+        ptq1_0_gemv_kw_kernel<1, GEMV_STORE, 1><<<M_p / 32, dim3(32, 1)>>>(d_wp_soa, d_q8p, d_yfull1, n128_p);
+        ptq1_0_gemv_subset_tiles_kernel<1><<<4, dim3(32, 1)>>>(d_wp_soa, d_q8p, d_sub_idx, d_ysub, n128_p);
+        HIP_CHECK(hipDeviceSynchronize());
+
+        std::vector<float> h_y1(3 * M_p), h_y2(2 * M_p), h_y3(3 * M_p), h_embp(K_p), h_yfull1(M_p), h_ysub(128);
+        HIP_CHECK(hipMemcpy(h_y1.data(), d_y1, 3 * M_p * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_y2.data(), d_y2, 2 * M_p * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_y3.data(), d_y3, 3 * M_p * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_embp.data(), d_embp, K_p * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_yfull1.data(), d_yfull1, M_p * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_ysub.data(), d_ysub, 128 * 4, hipMemcpyDeviceToHost));
+
+        double ld = 0.0, lr = 0.0, emb_max = 0.0;
+        for (int i = 0; i < 3 * M_p; ++i) { double d = h_y1[i] - yp_ref[i]; ld += d * d; lr += yp_ref[i] * yp_ref[i]; }
+        for (int i = 0; i < K_p; ++i) emb_max = std::max(emb_max, fabs((double)h_embp[i] - (double)emb_ref[i]));
+        int k12_bits = 0, k13_bits = 0, sub_bits = 0;
+        for (int i = 0; i < 2 * M_p; ++i) { uint32_t a, b; memcpy(&a, &h_y1[i], 4); memcpy(&b, &h_y2[i], 4); if (a != b) k12_bits++; }
+        for (int i = 0; i < 3 * M_p; ++i) { uint32_t a, b; memcpy(&a, &h_y1[i], 4); memcpy(&b, &h_y3[i], 4); if (a != b) k13_bits++; }
+        for (int ti = 0; ti < 4; ++ti) for (int l = 0; l < 32; ++l) {
+            uint32_t a, b; memcpy(&a, &h_yfull1[sub_t[ti] * 32 + l], 4); memcpy(&b, &h_ysub[ti * 32 + l], 4); if (a != b) sub_bits++;
+        }
+        bool row1_zero = (fabsf(h_y1[1]) == 0.0f && fabsf(h_y1[M_p + 1]) == 0.0f);
+        double rel_ptq = sqrt(ld / (lr + 1e-12));
+        bool ok_f1 = (rel_ptq < 0.015 && emb_max < 1e-4 && k12_bits == 0 && k13_bits == 0 && sub_bits == 0 && row1_zero);
+        printf("  [F1 PTQ1_0+1B-FWHT1024] relL2=%.5f | emb_max=%.2e | row0_zero=%d | K1==K2:%d K1==K3:%d Sub:%d  %s\n",
+               rel_ptq, emb_max, (int)row1_zero, k12_bits, k13_bits, sub_bits, ok_f1 ? "PASS" : "FAIL");
+
+        // F2. Fused 1-Barrier GDN Norm+Gate+gdn_v_grouped Permute+Signs+FWHT-1024+Q8 (6144 dims = 48 heads!)
+        {
+            const int D_g = 6144;
+            std::vector<float> s_out(D_g), z_g(D_g), sn(128), sg6(D_g), ref_perm(D_g);
+            for (int i = 0; i < D_g; ++i) { s_out[i] = ((rand() % 200) - 100) * 0.01f; z_g[i] = ((rand() % 200) - 100) * 0.01f; sg6[i] = (rand() & 1) ? 1.0f : -1.0f; }
+            for (int i = 0; i < 128; ++i) sn[i] = 0.8f + 0.01f * (rand() % 40);
+            for (int h = 0; h < 48; ++h) {
+                double ss = 0.0;
+                for (int c = 0; c < 128; ++c) ss += (double)s_out[h * 128 + c] * s_out[h * 128 + c];
+                double rsc = 1.0 / sqrt(ss / 128.0 + 1e-6);
+                int h_out = (h / 16) + 3 * (h % 16);
+                for (int c = 0; c < 128; ++c) {
+                    float zv = z_g[h * 128 + c];
+                    ref_perm[h_out * 128 + c] = (float)(s_out[h * 128 + c] * rsc * sn[c] * (zv / (1.0f + expf(-zv)))) * sg6[h_out * 128 + c];
+                }
+            }
+            for (int blk = 0; blk < D_g; blk += 1024) cpu_fwht1024(&ref_perm[blk]);
+            float * d_so = nullptr, * d_zg = nullptr, * d_sn = nullptr, * d_sg6 = nullptr;
+            Q8Blk128 * d_qg6 = nullptr;
+            HIP_CHECK(hipMalloc(&d_so, D_g * 4)); HIP_CHECK(hipMalloc(&d_zg, D_g * 4));
+            HIP_CHECK(hipMalloc(&d_sn, 128 * 4)); HIP_CHECK(hipMalloc(&d_sg6, D_g * 4));
+            HIP_CHECK(hipMalloc(&d_qg6, (D_g / 128) * sizeof(Q8Blk128)));
+            HIP_CHECK(hipMemcpy(d_so, s_out.data(), D_g * 4, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_zg, z_g.data(), D_g * 4, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_sn, sn.data(), 128 * 4, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_sg6, sg6.data(), D_g * 4, hipMemcpyHostToDevice));
+            gdn_norm_gate_fwht1024_q8_kernel<true><<<dim3(D_g / 1024, 1), 128>>>(d_so, d_zg, d_sn, d_sg6, d_qg6, 16, 48, 1e-6f);
+            HIP_CHECK(hipDeviceSynchronize());
+            std::vector<Q8Blk128> h_qg6(D_g / 128);
+            HIP_CHECK(hipMemcpy(h_qg6.data(), d_qg6, h_qg6.size() * sizeof(Q8Blk128), hipMemcpyDeviceToHost));
+            double ld_g = 0.0, lr_g = 0.0;
+            for (int kb = 0; kb < D_g / 128; ++kb) {
+                for (int sk = 0; sk < 4; ++sk) {
+                    float d8 = __low2float(h_qg6[kb].ds[sk]);
+                    for (int w = 0; w < 8; ++w) {
+                        uint32_t ww = (uint32_t)h_qg6[kb].q[sk * 8 + w];
+                        for (int j = 0; j < 4; ++j) {
+                            float gval = (float)(int8_t)((ww >> (8 * j)) & 0xFFu) * d8;
+                            float rval = ref_perm[kb * 128 + sk * 32 + w * 4 + j];
+                            double df = gval - rval; ld_g += df * df; lr_g += rval * rval;
+                        }
+                    }
+                }
+            }
+            double rel_g = sqrt(ld_g / (lr_g + 1e-12));
+            bool ok_f2 = (rel_g < 0.015);
+            printf("  [F2 Fused GDN-Norm+Perm+FWHT1024] relL2=%.5f  %s\n", rel_g, ok_f2 ? "PASS" : "FAIL");
+            HIP_CHECK(hipFree(d_so)); HIP_CHECK(hipFree(d_zg)); HIP_CHECK(hipFree(d_sn));
+            HIP_CHECK(hipFree(d_sg6)); HIP_CHECK(hipFree(d_qg6));
+            if (!ok_f2) return false;
+        }
+
+        // F3. Lossless GGML Q4_0 SoA (36 u32/256w) K1==K2==K3 0-ULP + Fused Q4_0 INT8 WMMA
+        {
+            const int M_q = 128, K_q = 512, N_q = 24;
+            std::vector<uint16_t> h_q4raw(M_q * (K_q / 32) * 9);
+            std::vector<float> w_q4_f32(M_q * K_q);
+            for (int r = 0; r < M_q; ++r) {
+                for (int b32 = 0; b32 < K_q / 32; ++b32) {
+                    uint16_t * blk = &h_q4raw[(r * (K_q / 32) + b32) * 9];
+                    __half dh = __float2half(0.02f + 0.005f * (rand() % 12));
+                    float d = __half2float(dh);
+                    memcpy(&blk[0], &dh, 2);
+                    uint8_t * qs = (uint8_t *)&blk[1];
+                    for (int j = 0; j < 16; ++j) {
+                        uint8_t lo = rand() % 16, hi = rand() % 16;
+                        qs[j] = lo | (hi << 4);
+                        w_q4_f32[r * K_q + b32 * 32 + j]      = ((float)lo - 8.0f) * d;
+                        w_q4_f32[r * K_q + b32 * 32 + j + 16] = ((float)hi - 8.0f) * d;
+                    }
+                }
+            }
+            std::vector<float> yq_ref(M_q, 0.0f);
+            for (int r = 0; r < M_q; ++r) {
+                double acc = 0.0;
+                for (int c = 0; c < K_q; ++c) acc += (double)w_q4_f32[r * K_q + c] * (double)x_deq[c];
+                yq_ref[r] = (float)acc;
+            }
+            uint16_t * d_q4raw = nullptr; uint32_t * d_q4soa = nullptr;
+            Q8Blk128 * d_q8_f3 = nullptr;
+            float * d_yq1 = nullptr, * d_yq2 = nullptr, * d_yq3 = nullptr;
+            HIP_CHECK(hipMalloc(&d_q4raw, h_q4raw.size() * 2));
+            HIP_CHECK(hipMalloc(&d_q4soa, (M_q / 32) * (K_q / 256) * 36 * 32 * 4));
+            HIP_CHECK(hipMalloc(&d_q8_f3, h_q8.size() * sizeof(Q8Blk128)));
+            HIP_CHECK(hipMalloc(&d_yq1, M_q * 4)); HIP_CHECK(hipMalloc(&d_yq2, 2 * M_q * 4)); HIP_CHECK(hipMalloc(&d_yq3, 3 * M_q * 4));
+            HIP_CHECK(hipMemcpy(d_q4raw, h_q4raw.data(), h_q4raw.size() * 2, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_q8_f3, h_q8.data(), h_q8.size() * sizeof(Q8Blk128), hipMemcpyHostToDevice));
+            repack_q4_0_to_soa_kernel<<<dim3(M_q / 32, (K_q / 256 + 3) / 4), dim3(32, 4)>>>(d_q4raw, d_q4soa, M_q, K_q / 256);
+            q4_0_gemv_kw_kernel<4, GEMV_STORE, 1><<<M_q / 32, dim3(32, 4)>>>(d_q4soa, d_q8_f3, d_yq1, K_q / 256);
+            q4_0_gemv_k2_kernel<4, GEMV_STORE, 1><<<M_q / 32, dim3(32, 4)>>>(d_q4soa, d_q8_f3, d_q8_f3, d_yq2, d_yq2 + M_q, K_q / 256);
+            q4_0_gemv_k3_kernel<4, GEMV_STORE, 1><<<M_q / 32, dim3(32, 4)>>>(d_q4soa, d_q8_f3, d_q8_f3, d_q8_f3, d_yq3, d_yq3 + M_q, d_yq3 + 2 * M_q, K_q / 256);
+            HIP_CHECK(hipDeviceSynchronize());
+            HIP_CHECK(hipFree(d_q8_f3));
+            std::vector<float> h_yq1(M_q), h_yq2(2 * M_q), h_yq3(3 * M_q);
+            HIP_CHECK(hipMemcpy(h_yq1.data(), d_yq1, M_q * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_yq2.data(), d_yq2, 2 * M_q * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_yq3.data(), d_yq3, 3 * M_q * 4, hipMemcpyDeviceToHost));
+            double max_q4 = 0.0; int b12 = 0, b13 = 0;
+            for (int r = 0; r < M_q; ++r) {
+                max_q4 = std::max(max_q4, fabs((double)h_yq1[r] - (double)yq_ref[r]));
+                uint32_t a, b, c; memcpy(&a, &h_yq1[r], 4); memcpy(&b, &h_yq2[M_q + r], 4); memcpy(&c, &h_yq3[2 * M_q + r], 4);
+                if (a != b) b12++; if (a != c) b13++;
+            }
+            double wmma_q4_rel = 0.0;
+            if (arch.has_hw_fp8) {
+                std::vector<float> h_xq(N_q * K_q);
+                for (auto & v : h_xq) v = ((rand() % 2001) - 1000) * 0.002f;
+                float * d_xq = nullptr, * d_xscq = nullptr, * d_ywq = nullptr; int8_t * d_xi8q = nullptr;
+                HIP_CHECK(hipMalloc(&d_xq, N_q * K_q * 4)); HIP_CHECK(hipMalloc(&d_xi8q, N_q * K_q));
+                HIP_CHECK(hipMalloc(&d_xscq, (K_q / 64) * N_q * 4)); HIP_CHECK(hipMalloc(&d_ywq, N_q * M_q * 4));
+                HIP_CHECK(hipMemcpy(d_xq, h_xq.data(), N_q * K_q * 4, hipMemcpyHostToDevice));
+                batched_unrotated_to_i8_g64_kernel<false><<<dim3(K_q / 256, N_q), 128>>>(d_xq, nullptr, nullptr, d_xi8q, d_xscq, K_q, N_q);
+                fused_q4_0_wmma_i8_gemm_kernel<<<dim3((M_q + 127) / 128, (N_q + 63) / 64), 128>>>(d_q4soa, d_xi8q, d_xscq, d_ywq, M_q, N_q, K_q, false);
+                HIP_CHECK(hipDeviceSynchronize());
+                std::vector<float> h_ywq(N_q * M_q);
+                HIP_CHECK(hipMemcpy(h_ywq.data(), d_ywq, N_q * M_q * 4, hipMemcpyDeviceToHost));
+                double ld_w = 0.0, lr_w = 0.0;
+                for (int t = 0; t < N_q; ++t) for (int r = 0; r < M_q; ++r) {
+                    double ref = 0.0;
+                    for (int c = 0; c < K_q; ++c) ref += (double)w_q4_f32[r * K_q + c] * (double)h_xq[t * K_q + c];
+                    double df = h_ywq[t * M_q + r] - ref; ld_w += df * df; lr_w += ref * ref;
+                }
+                wmma_q4_rel = sqrt(ld_w / (lr_w + 1e-12));
+                HIP_CHECK(hipFree(d_xq)); HIP_CHECK(hipFree(d_xi8q)); HIP_CHECK(hipFree(d_xscq)); HIP_CHECK(hipFree(d_ywq));
+            }
+            bool ok_f3 = (max_q4 < 1e-4 && b12 == 0 && b13 == 0 && wmma_q4_rel < 0.015);
+            printf("  [F3 Q4_0 SoA+WMMA] gemv_max=%.2e | K1==K2:%d K1==K3:%d | wmma_relL2=%.5f  %s\n",
+                   max_q4, b12, b13, wmma_q4_rel, ok_f3 ? "PASS" : "FAIL");
+            HIP_CHECK(hipFree(d_q4raw)); HIP_CHECK(hipFree(d_q4soa));
+            HIP_CHECK(hipFree(d_yq1)); HIP_CHECK(hipFree(d_yq2)); HIP_CHECK(hipFree(d_yq3));
+            if (!ok_f3) return false;
+        }
+
+        // F4. D1 Fused PTQ1_0 Exact Signed INT8 WMMA GEMM (N=137 SplitK1/SplitK2/MultiMat2/3 + N=12) + SwiGLU vs CPU FP64!
+        if (arch.has_hw_fp8) {
+            const int N_w = 137;
+            std::vector<float> h_xw(N_w * K_p);
+            for (auto & v : h_xw) v = ((rand() % 2001) - 1000) * 0.002f;
+            float * d_xw = nullptr, * d_xscw = nullptr, * d_yw = nullptr, * d_yw_sk2 = nullptr, * d_ypart = nullptr, * d_yswg = nullptr, * d_yn16 = nullptr;
+            float * d_ym0 = nullptr, * d_ym1 = nullptr, * d_ym2 = nullptr;
+            int8_t * d_xi8w = nullptr;
+            HIP_CHECK(hipMalloc(&d_xw, N_w * K_p * 4));
+            HIP_CHECK(hipMalloc(&d_xi8w, N_w * K_p));
+            HIP_CHECK(hipMalloc(&d_xscw, n128_p * N_w * sizeof(float)));
+            HIP_CHECK(hipMalloc(&d_yw, N_w * M_p * 4));
+            HIP_CHECK(hipMalloc(&d_yw_sk2, N_w * M_p * 4));
+            HIP_CHECK(hipMalloc(&d_ypart, 2 * N_w * M_p * 4));
+            HIP_CHECK(hipMalloc(&d_yswg, N_w * M_p * 4));
+            HIP_CHECK(hipMalloc(&d_yn16, 12 * M_p * 4));
+            HIP_CHECK(hipMalloc(&d_ym0, N_w * M_p * 4));
+            HIP_CHECK(hipMalloc(&d_ym1, N_w * M_p * 4));
+            HIP_CHECK(hipMalloc(&d_ym2, N_w * M_p * 4));
+            HIP_CHECK(hipMemcpy(d_xw, h_xw.data(), N_w * K_p * 4, hipMemcpyHostToDevice));
+
+            batched_fwht1024_prefill_kernel<false, false><<<dim3(K_p / 1024, N_w), 128>>>(d_xw, nullptr, d_sgp, nullptr, d_xi8w, d_xscw, nullptr, K_p, N_w);
+            fused_ptq1_wmma_i8_gemm_kernel<1, 1><<<dim3((M_p + 127) / 128, (N_w + 63) / 64), 128>>>(d_wp_soa, nullptr, nullptr, d_xi8w, d_xscw, d_yw, nullptr, nullptr, M_p, 0, 0, N_w, K_p, false);
+            fused_ptq1_wmma_i8_gemm_kernel<2, 1><<<dim3((M_p + 127) / 128, (N_w + 63) / 64, 2), 128>>>(d_wp_soa, nullptr, nullptr, d_xi8w, d_xscw, d_ypart, nullptr, nullptr, M_p, 0, 0, N_w, K_p, false);
+            prefill_splitk2_reduce_f32_kernel<<<(int)((((size_t)N_w * M_p >> 2) + 255) / 256), 256>>>(d_ypart, d_yw_sk2, (size_t)N_w * M_p, false);
+            fused_ptq1_wmma_i8_gemm_kernel<1, 3><<<dim3((3 * M_p) / 128, (N_w + 63) / 64), 128>>>(d_wp_soa, d_wp_soa, d_wp_soa, d_xi8w, d_xscw, d_ym0, d_ym1, d_ym2, M_p, M_p, M_p, N_w, K_p, false);
+            fused_ptq1_wmma_i8_swiglu_kernel<<<dim3((M_p + 63) / 64, (N_w + 63) / 64), 128>>>(d_wp_soa, d_wp_soa, d_xi8w, d_xscw, d_yswg, M_p, N_w, K_p);
+
+            // N=12 small-batch N16 kernel
+            float * d_xsc12 = nullptr; HIP_CHECK(hipMalloc(&d_xsc12, n128_p * 12 * sizeof(float)));
+            batched_fwht1024_prefill_kernel<false, false><<<dim3(K_p / 1024, 12), 128>>>(d_xw, nullptr, d_sgp, nullptr, d_xi8w, d_xsc12, nullptr, K_p, 12);
+            fused_ptq1_wmma_i8_gemm_n16_kernel<<<dim3(M_p / 32, 1), 128>>>(d_wp_soa, d_xi8w, d_xsc12, d_yn16, M_p, 12, K_p, false);
+            HIP_CHECK(hipDeviceSynchronize());
+
+            std::vector<float> h_yw(N_w * M_p), h_yw_sk2(N_w * M_p), h_yswg(N_w * M_p), h_yn16(12 * M_p);
+            std::vector<float> h_ym0(N_w * M_p), h_ym1(N_w * M_p), h_ym2(N_w * M_p);
+            HIP_CHECK(hipMemcpy(h_yw.data(), d_yw, N_w * M_p * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_yw_sk2.data(), d_yw_sk2, N_w * M_p * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_yswg.data(), d_yswg, N_w * M_p * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_yn16.data(), d_yn16, 12 * M_p * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_ym0.data(), d_ym0, N_w * M_p * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_ym1.data(), d_ym1, N_w * M_p * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_ym2.data(), d_ym2, N_w * M_p * 4, hipMemcpyDeviceToHost));
+
+            std::vector<float> wmat(M_p * K_p);
+            for (int r = 0; r < M_p; ++r) cpu_dequant_ptq1(&h_wp[r * n128_p], &wmat[r * K_p], K_p);
+            double ld_m = 0.0, lr_m = 0.0, ld_sk2 = 0.0, ld_s = 0.0, lr_s = 0.0, ld_12 = 0.0, lr_12 = 0.0;
+            int m3_ulp = 0;
+            for (int t = 0; t < N_w; ++t) {
+                std::vector<float> xr(K_p);
+                for (int i = 0; i < K_p; ++i) xr[i] = h_xw[t * K_p + i] * h_sgp[i];
+                for (int blk = 0; blk < K_p; blk += 1024) cpu_fwht1024(&xr[blk]);
+                for (int r = 0; r < M_p; ++r) {
+                    int idx = t * M_p + r;
+                    double ref = 0.0;
+                    for (int c = 0; c < K_p; ++c) ref += (double)wmat[r * K_p + c] * (double)xr[c];
+                    double df = h_yw[idx] - ref; ld_m += df * df; lr_m += ref * ref;
+                    double d2 = h_yw_sk2[idx] - ref; ld_sk2 += d2 * d2;
+                    if (h_ym0[idx] != h_yw[idx] || h_ym1[idx] != h_yw[idx] || h_ym2[idx] != h_yw[idx]) m3_ulp++;
+                    double sref = (ref / (1.0 + exp(-ref))) * ref;
+                    double dfs = h_yswg[idx] - sref; ld_s += dfs * dfs; lr_s += sref * sref;
+                    if (t < 12) { double d12 = h_yn16[idx] - ref; ld_12 += d12 * d12; lr_12 += ref * ref; }
+                }
+            }
+            double rel_m = sqrt(ld_m / (lr_m + 1e-12)), rel_sk2 = sqrt(ld_sk2 / (lr_m + 1e-12));
+            double rel_s = sqrt(ld_s / (lr_s + 1e-12)), rel_12 = sqrt(ld_12 / (lr_12 + 1e-12));
+            bool ok_f4 = (rel_m < 0.015 && rel_sk2 < 0.015 && m3_ulp == 0 && rel_s < 0.025 && rel_12 < 0.015);
+            printf("  [F4 D1 PTQ1_0 INT8 WMMA] N137_gemm=%.5f | N137_sk2=%.5f | m3_ulp=%d | N137_swiglu=%.5f | N12_gemm=%.5f  %s\n",
+                   rel_m, rel_sk2, m3_ulp, rel_s, rel_12, ok_f4 ? "PASS" : "FAIL");
+            HIP_CHECK(hipFree(d_xw)); HIP_CHECK(hipFree(d_xi8w)); HIP_CHECK(hipFree(d_xscw));
+            HIP_CHECK(hipFree(d_yw)); HIP_CHECK(hipFree(d_yw_sk2)); HIP_CHECK(hipFree(d_ypart));
+            HIP_CHECK(hipFree(d_yswg)); HIP_CHECK(hipFree(d_yn16)); HIP_CHECK(hipFree(d_xsc12));
+            HIP_CHECK(hipFree(d_ym0)); HIP_CHECK(hipFree(d_ym1)); HIP_CHECK(hipFree(d_ym2));
+            if (!ok_f4) return false;
+        }
+
+        HIP_CHECK(hipFree(d_wp_raw)); HIP_CHECK(hipFree(d_wp_soa)); HIP_CHECK(hipFree(d_xp));
+        HIP_CHECK(hipFree(d_sgp)); HIP_CHECK(hipFree(d_embp)); HIP_CHECK(hipFree(d_q8p));
+        HIP_CHECK(hipFree(d_y1)); HIP_CHECK(hipFree(d_y2)); HIP_CHECK(hipFree(d_y3));
+        HIP_CHECK(hipFree(d_ysub)); HIP_CHECK(hipFree(d_yfull1));
+        HIP_CHECK(hipFree(d_skp0)); HIP_CHECK(hipFree(d_skp1)); HIP_CHECK(hipFree(d_skp2));
+        HIP_CHECK(hipFree(d_tokp)); HIP_CHECK(hipFree(d_sub_idx));
+        if (!ok_f1) return false;
+    }
+
     printf("\nALL RDNA9070 ENGINE + ROTATED KV UNIT TESTS PASSED!\n");
     return true;
 }
@@ -3546,7 +4159,7 @@ int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     bool unit_test = false, bench_mode = false, profile_mode = false, use_graph = true, pp_verify = false, pp_fp8 = false;
     bool no_eos_stop = false, bench_real_fill = false, arch_info_only = false, daemon_mode = false, use_fr_spec = true, cpu_embd = false;
-    bool dflash_verify = false, bench_dflash = false;
+    bool dflash_verify = false, bench_dflash = false, no_mtp = false;
     std::string model_path, mtp_path, dflash_path, dflash_dump_seq, dflash_dump_out, dflash_batch_gen, dflash_batch_out;
     std::string kv_str = "q8_0", dump_logits_path, pp_mode_str = "auto";
     DFlashConfig df_cfg;
@@ -3572,6 +4185,7 @@ int main(int argc, char ** argv) {
         else if (a == "--bench-real-fill") bench_real_fill = true;
         else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
+        else if (a == "--no-mtp") no_mtp = true;
         else if (a == "--dflash" && i + 1 < argc) dflash_path = argv[++i];
         else if (a == "--dflash-verify") dflash_verify = true;
         else if (a == "--bench-dflash") bench_dflash = true;
@@ -3646,6 +4260,8 @@ int main(int argc, char ** argv) {
     RDNAMTPModel mtp;
     if (!mtp_path.empty()) {
         if (!load_rdna_mtp_model(mtp_path.c_str(), mtp, model)) return 1;
+    } else if (model.has_embedded_mtp && dflash_path.empty() && !no_mtp) {
+        if (!load_embedded_mtp_from_gguf(model_path.c_str(), mtp, model)) return 1;
     }
     RDNADFlashModel df;
     if (!dflash_path.empty()) {
@@ -3655,10 +4271,14 @@ int main(int argc, char ** argv) {
         }
         if (!load_rdna_dflash_model(dflash_path.c_str(), df, model)) return 1;
     }
+    const char * mtp_tag = "OFF";
+    if (mtp.loaded) {
+        if (mtp.fc.type == RDNA_TYPE_Q4_0) mtp_tag = (mtp_k >= 3 ? "ON(Q4_0-K3)" : "ON(Q4_0-K2)");
+        else                               mtp_tag = (mtp_k >= 3 ? "ON(Q4I-K3)"  : "ON(Q4I-K2)");
+    }
     printf("Load time: %.2f s | KV mode: %s | MTP: %s | DFlash: %s\n",
            std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count(),
-           kv_str.c_str(),
-           mtp.loaded ? (mtp_k >= 3 ? "ON(Q4I-K3)" : "ON(Q4I-K2)") : "OFF",
+           kv_str.c_str(), mtp_tag,
            df.loaded ? (df_cfg.adaptive ? "ON(Adaptive-K)" : "ON(Fixed-K)") : "OFF");
 
     int total_len = std::max({(int)prompt_tokens.size() + n_predict, depth + n_gen, n_pp}) + 64;

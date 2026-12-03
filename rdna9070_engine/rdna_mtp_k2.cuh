@@ -90,7 +90,9 @@ struct RDNAMTPModel {
     }
 };
 
-static inline bool load_rdna_mtp_model(const char * path, RDNAMTPModel & mtp, const RDNAModel & trunk, bool quiet = false) {
+static inline bool load_rdna_mtp_model_impl(
+        const char * path, RDNAMTPModel & mtp, const RDNAModel & trunk,
+        int embedded_layer, bool quiet) {
     RDNAGGUFFile gg;
     std::string err;
     if (!gg.open_and_parse(path, err)) {
@@ -103,19 +105,85 @@ static inline bool load_rdna_mtp_model(const char * path, RDNAMTPModel & mtp, co
     mtp.n_embd = trunk.n_embd; mtp.n_ff = trunk.n_ff;
     mtp.n_head = trunk.n_head; mtp.n_head_kv = trunk.n_head_kv; mtp.head_dim = trunk.head_dim;
 
-    const char * q_names[8] = {
-        "mtp.fc.weight", "mtp.attn_q.weight", "mtp.attn_k.weight", "mtp.attn_v.weight",
-        "mtp.attn_output.weight", "mtp.ffn_gate.weight", "mtp.ffn_up.weight", "mtp.ffn_down.weight"
+    std::string pfx = (embedded_layer >= 0) ? ("blk." + std::to_string(embedded_layer) + ".") : "mtp.";
+    std::string nm_fc     = (embedded_layer >= 0) ? (pfx + "nextn.eh_proj.weight")          : "mtp.fc.weight";
+    std::string nm_q      = pfx + "attn_q.weight";
+    std::string nm_k      = pfx + "attn_k.weight";
+    std::string nm_v      = pfx + "attn_v.weight";
+    std::string nm_o      = pfx + "attn_output.weight";
+    std::string nm_fg     = pfx + "ffn_gate.weight";
+    std::string nm_fu     = pfx + "ffn_up.weight";
+    std::string nm_fd     = pfx + "ffn_down.weight";
+    std::string nm_ne     = (embedded_layer >= 0) ? (pfx + "nextn.enorm.weight")            : "mtp.pre_fc_norm_embd.weight";
+    std::string nm_nh     = (embedded_layer >= 0) ? (pfx + "nextn.hnorm.weight")            : "mtp.pre_fc_norm_hidden.weight";
+    std::string nm_an     = pfx + "attn_norm.weight";
+    std::string nm_qn     = pfx + "attn_q_norm.weight";
+    std::string nm_kn     = pfx + "attn_k_norm.weight";
+    std::string nm_pn     = (embedded_layer >= 0) ? (pfx + "post_attention_norm.weight")    : "mtp.post_attn_norm.weight";
+    std::string nm_shn    = (embedded_layer >= 0) ? (pfx + "nextn.shared_head_norm.weight") : "mtp.norm.weight";
+
+    const std::string q_names[8] = { nm_fc, nm_q, nm_k, nm_v, nm_o, nm_fg, nm_fu, nm_fd };
+    const int64_t q_exp_k[8] = {
+        (int64_t)2 * (int64_t)mtp.n_embd, (int64_t)mtp.n_embd, (int64_t)mtp.n_embd, (int64_t)mtp.n_embd,
+        (int64_t)mtp.n_head * (int64_t)mtp.head_dim, (int64_t)mtp.n_embd, (int64_t)mtp.n_embd, (int64_t)mtp.n_ff
     };
-    const char * f_names[7] = {
-        "mtp.pre_fc_norm_embd.weight", "mtp.pre_fc_norm_hidden.weight", "mtp.attn_norm.weight",
-        "mtp.attn_q_norm.weight", "mtp.attn_k_norm.weight", "mtp.post_attn_norm.weight", "mtp.norm.weight"
+    const int64_t q_exp_m[8] = {
+        (int64_t)mtp.n_embd, (int64_t)mtp.n_head * (int64_t)2 * (int64_t)mtp.head_dim,
+        (int64_t)mtp.n_head_kv * (int64_t)mtp.head_dim, (int64_t)mtp.n_head_kv * (int64_t)mtp.head_dim,
+        (int64_t)mtp.n_embd, (int64_t)mtp.n_ff, (int64_t)mtp.n_ff, (int64_t)mtp.n_embd
     };
-    for (const char * nm : q_names) mtp.plan_alloc(gg.get(nm).n_bytes());
-    for (const char * nm : f_names) mtp.plan_alloc(gg.get(nm).n_bytes());
-    mtp.finish_plan();
+    const std::string f_names[7] = { nm_ne, nm_nh, nm_an, nm_qn, nm_kn, nm_pn, nm_shn };
+    const size_t f_exp_cnt[7] = {
+        (size_t)mtp.n_embd, (size_t)mtp.n_embd, (size_t)mtp.n_embd,
+        (size_t)mtp.head_dim, (size_t)mtp.head_dim, (size_t)mtp.n_embd, (size_t)mtp.n_embd
+    };
 
     const size_t STAGE = 16ULL * 1024 * 1024;
+    for (int i = 0; i < 8; ++i) {
+        if (q_exp_k[i] <= 0 || q_exp_k[i] > (int64_t)INT_MAX || q_exp_m[i] <= 0 || q_exp_m[i] > (int64_t)INT_MAX) {
+            fprintf(stderr, "MTP %s expected dims overflow\n", q_names[i].c_str());
+            fclose(fp); return false;
+        }
+        const auto & ti = gg.get(q_names[i]);
+        if (ti.n_dims != 2 || ti.dims[0] != q_exp_k[i] || ti.dims[1] != q_exp_m[i]) {
+            fprintf(stderr, "MTP %s shape mismatch: got [%lld,%lld] expected [%lld,%lld]\n",
+                    q_names[i].c_str(), (long long)ti.dims[0], (long long)ti.dims[1],
+                    (long long)q_exp_k[i], (long long)q_exp_m[i]);
+            fclose(fp); return false;
+        }
+        int K = (int)q_exp_k[i], M = (int)q_exp_m[i];
+        if ((M % 32) != 0 || (K % 256) != 0) {
+            fprintf(stderr, "MTP %s unaligned shape [%d,%d]\n", q_names[i].c_str(), K, M);
+            fclose(fp); return false;
+        }
+        size_t row_b = 0;
+        if (ti.type == RDNA_TYPE_Q4_0) {
+            row_b = (size_t)(K / 32) * 18;
+        } else {
+            int nw = rdna_words_per_256(ti.type);
+            if (nw <= 0) {
+                fprintf(stderr, "Unsupported MTP matrix type %u on %s\n", ti.type, q_names[i].c_str());
+                fclose(fp); return false;
+            }
+            row_b = (size_t)(K / 256) * (size_t)nw * 4;
+        }
+        if (row_b == 0 || row_b > STAGE / 32 || ti.n_bytes() != (size_t)M * row_b) {
+            fprintf(stderr, "MTP %s row_bytes=%zu / byte-size validation failed\n", q_names[i].c_str(), row_b);
+            fclose(fp); return false;
+        }
+        mtp.plan_alloc(ti.n_bytes());
+    }
+    for (int i = 0; i < 7; ++i) {
+        const auto & ti = gg.get(f_names[i]);
+        if (ti.type != RDNA_TYPE_F32 || ti.n_elements() != f_exp_cnt[i] || ti.n_bytes() != f_exp_cnt[i] * 4) {
+            fprintf(stderr, "MTP norm %s mismatch: type=%u elems=%zu expected F32x%zu\n",
+                    f_names[i].c_str(), ti.type, ti.n_elements(), f_exp_cnt[i]);
+            fclose(fp); return false;
+        }
+        mtp.plan_alloc(ti.n_bytes());
+    }
+    mtp.finish_plan();
+
     void * h_stage = nullptr, * d_raw = nullptr;
     HIP_CHECK(hipHostMalloc(&h_stage, 8ULL * 1024 * 1024));
     HIP_CHECK(hipMalloc(&d_raw, STAGE));
@@ -134,11 +202,27 @@ static inline bool load_rdna_mtp_model(const char * path, RDNAMTPModel & mtp, co
     auto load_mat = [&](const std::string & name) -> RDNAMatrix {
         const auto & ti = gg.get(name);
         int K = (int)ti.dims[0], M = (int)ti.dims[1];
+        if (ti.type == RDNA_TYPE_Q4_0) {
+            int n256 = K / 256;
+            size_t row_b = (size_t)(K / 32) * 18;
+            uint32_t * d_soa = mtp.alloc_gpu<uint32_t>((size_t)(M / 32) * n256 * 36 * 32);
+            int chunk_rows = (int)((STAGE / row_b) & ~31ULL);
+            for (int r0 = 0; r0 < M; r0 += chunk_rows) {
+                int take = std::min(chunk_rows, M - r0);
+                read_slice(name, (size_t)r0 * row_b, (size_t)take * row_b, d_raw);
+                uint32_t * dst = d_soa + ((size_t)(r0 >> 5) * n256) * (36 * 32);
+                dim3 bl(32, 4), gr((take + 31) / 32, (n256 + 3) / 4);
+                repack_q4_0_to_soa_kernel<<<gr, bl>>>((const uint16_t *)d_raw, dst, take, n256);
+                HIP_CHECK(hipGetLastError());
+                HIP_CHECK(hipDeviceSynchronize());
+            }
+            return {d_soa, ti.type, M, K, 1.0f};
+        }
         int nw = rdna_words_per_256(ti.type);
         int n256 = K / 256;
         size_t row_b = (size_t)n256 * nw * 4;
         uint32_t * d_soa = mtp.alloc_gpu<uint32_t>((size_t)(M / 32) * n256 * nw * 32);
-        int chunk_rows = std::max(32, (int)((STAGE / row_b) & ~31ULL));
+        int chunk_rows = (int)((STAGE / row_b) & ~31ULL);
         for (int r0 = 0; r0 < M; r0 += chunk_rows) {
             int take = std::min(chunk_rows, M - r0);
             read_slice(name, (size_t)r0 * row_b, (size_t)take * row_b, d_raw);
@@ -164,22 +248,22 @@ static inline bool load_rdna_mtp_model(const char * path, RDNAMTPModel & mtp, co
         return d;
     };
 
-    mtp.fc          = load_mat("mtp.fc.weight");
-    mtp.attn_q      = load_mat("mtp.attn_q.weight");
-    mtp.attn_k      = load_mat("mtp.attn_k.weight");
-    mtp.attn_v      = load_mat("mtp.attn_v.weight");
-    mtp.attn_output = load_mat("mtp.attn_output.weight");
-    mtp.ffn_gate    = load_mat("mtp.ffn_gate.weight");
-    mtp.ffn_up      = load_mat("mtp.ffn_up.weight");
-    mtp.ffn_down    = load_mat("mtp.ffn_down.weight");
+    mtp.fc          = load_mat(nm_fc);
+    mtp.attn_q      = load_mat(nm_q);
+    mtp.attn_k      = load_mat(nm_k);
+    mtp.attn_v      = load_mat(nm_v);
+    mtp.attn_output = load_mat(nm_o);
+    mtp.ffn_gate    = load_mat(nm_fg);
+    mtp.ffn_up      = load_mat(nm_fu);
+    mtp.ffn_down    = load_mat(nm_fd);
 
-    mtp.pre_fc_norm_embd   = load_f32("mtp.pre_fc_norm_embd.weight",   mtp.n_embd);
-    mtp.pre_fc_norm_hidden = load_f32("mtp.pre_fc_norm_hidden.weight", mtp.n_embd);
-    mtp.attn_norm          = load_f32("mtp.attn_norm.weight",          mtp.n_embd);
-    mtp.attn_q_norm        = load_f32("mtp.attn_q_norm.weight",        mtp.head_dim);
-    mtp.attn_k_norm        = load_f32("mtp.attn_k_norm.weight",        mtp.head_dim);
-    mtp.post_attn_norm     = load_f32("mtp.post_attn_norm.weight",     mtp.n_embd);
-    mtp.norm               = load_f32("mtp.norm.weight",               mtp.n_embd);
+    mtp.pre_fc_norm_embd   = load_f32(nm_ne,  mtp.n_embd);
+    mtp.pre_fc_norm_hidden = load_f32(nm_nh,  mtp.n_embd);
+    mtp.attn_norm          = load_f32(nm_an,  mtp.n_embd);
+    mtp.attn_q_norm        = load_f32(nm_qn,  mtp.head_dim);
+    mtp.attn_k_norm        = load_f32(nm_kn,  mtp.head_dim);
+    mtp.post_attn_norm     = load_f32(nm_pn,  mtp.n_embd);
+    mtp.norm               = load_f32(nm_shn, mtp.n_embd);
 
     HIP_CHECK(hipDeviceSynchronize());
     HIP_CHECK(hipFree(d_raw));
@@ -187,10 +271,20 @@ static inline bool load_rdna_mtp_model(const char * path, RDNAMTPModel & mtp, co
     fclose(fp);
     mtp.loaded = true;
     if (!quiet) {
-        printf("Loaded MTP-Q4I sidecar (slabs=%zu): %.2f MiB GPU weights\n",
-               mtp.device_allocations.size(), mtp.total_vram_weights / (1024.0 * 1024.0));
+        printf("Loaded %s MTP (type=%u, slabs=%zu): %.2f MiB GPU weights\n",
+               (embedded_layer >= 0) ? "Embedded" : "Sidecar",
+               mtp.fc.type, mtp.device_allocations.size(), mtp.total_vram_weights / (1024.0 * 1024.0));
     }
     return true;
+}
+
+static inline bool load_rdna_mtp_model(const char * path, RDNAMTPModel & mtp, const RDNAModel & trunk, bool quiet = false) {
+    return load_rdna_mtp_model_impl(path, mtp, trunk, -1, quiet);
+}
+
+static inline bool load_embedded_mtp_from_gguf(const char * path, RDNAMTPModel & mtp, const RDNAModel & trunk, bool quiet = false) {
+    if (!trunk.has_embedded_mtp || trunk.embedded_mtp_layer < 0) return false;
+    return load_rdna_mtp_model_impl(path, mtp, trunk, trunk.embedded_mtp_layer, quiet);
 }
 
 // ============================================================================
@@ -1452,19 +1546,23 @@ struct MTPWorkspace {
 
     void ensure_pages(int needed) {
         if (needed <= allocated_pages) return;
+        if (needed > max_pages || kv_pg_bytes == 0 || (size_t)needed > SIZE_MAX / kv_pg_bytes) {
+            fprintf(stderr, "ERROR: MTP KV ensure_pages(%d) invalid (max_pages=%d, pg_bytes=%zu)\n", needed, max_pages, kv_pg_bytes);
+            exit(1);
+        }
         int add_p = needed - allocated_pages;
         uint8_t * sl = nullptr;
         HIP_CHECK(hipMalloc(&sl, (size_t)add_p * kv_pg_bytes));
         kv_slabs.push_back(sl);
         for (int i = 0; i < add_p; ++i) h_pages.push_back(sl + (size_t)i * kv_pg_bytes);
-        HIP_CHECK(hipMemcpy(d_page_table, h_pages.data(), needed * sizeof(uint8_t *), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_page_table, h_pages.data(), (size_t)needed * sizeof(uint8_t *), hipMemcpyHostToDevice));
         allocated_pages = needed;
     }
 
     void snapshot_kv_to_host(int n_pages, std::vector<uint8_t> & h_buf) const {
         int np = std::max(0, std::min(n_pages, allocated_pages));
+        if (np == 0 || kv_pg_bytes == 0 || (size_t)np > SIZE_MAX / kv_pg_bytes) { h_buf.clear(); return; }
         h_buf.resize((size_t)np * kv_pg_bytes);
-        if (np == 0) return;
         size_t off = 0;
         int p = 0;
         while (p < np) {
@@ -1479,11 +1577,12 @@ struct MTPWorkspace {
     }
 
     void restore_kv_from_host(int n_pages, const std::vector<uint8_t> & h_buf, hipStream_t s) {
-        int np = std::max(0, n_pages);
-        if (np == 0 || !d_page_table || kv_pg_bytes == 0) return;
-        ensure_pages(np);
-        size_t need = (size_t)np * kv_pg_bytes;
+        if (n_pages <= 0 || n_pages > max_pages || !d_page_table || kv_pg_bytes == 0) return;
+        if ((size_t)n_pages > SIZE_MAX / kv_pg_bytes) return;
+        size_t need = (size_t)n_pages * kv_pg_bytes;
         if (h_buf.size() < need) return;
+        ensure_pages(n_pages);
+        int np = n_pages;
         size_t off = 0;
         int p = 0;
         while (p < np) {
@@ -1505,9 +1604,9 @@ struct MTPWorkspace {
     }
 
     void restore_kv_page_from_host(int page_idx, const std::vector<uint8_t> & h_buf, hipStream_t s) {
-        if (page_idx < 0 || !d_page_table || kv_pg_bytes == 0) return;
-        ensure_pages(page_idx + 1);
+        if (page_idx < 0 || page_idx >= max_pages || !d_page_table || kv_pg_bytes == 0) return;
         if (h_buf.size() < kv_pg_bytes) return;
+        ensure_pages(page_idx + 1);
         HIP_CHECK(hipMemcpyAsync(h_pages[page_idx], h_buf.data(), kv_pg_bytes, hipMemcpyHostToDevice, s));
     }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RDNA-QuantKit Resident OpenAI-Compatible Server (v2.15.0)
+RDNA-QuantKit Resident OpenAI-Compatible Server (v2.17.0)
   - Persistent rdna9070.exe --daemon (0 model reload, 0 per-request hipMalloc!)
   - Real-time Token-by-Token SSE Streaming (UTF-8 multi-byte safe + stop strings + delta.tool_calls)
   - Native OpenAI Tool Calling (tools, tool_choice=auto/none/required/named, role=tool, parallel_tool_calls)
@@ -4998,7 +4998,7 @@ def _parse_opt_bool(body: Dict[str, Any], key: str, default: bool) -> bool:
     return val
 
 
-SERVER_VERSION = "2.16.0"
+SERVER_VERSION = "2.17.0"
 
 
 def create_app(

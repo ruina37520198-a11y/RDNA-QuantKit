@@ -15,6 +15,7 @@
 #include "rdna_kernels.cuh"
 #include "rdna_wmma_fp8.cuh"
 #include "rdna_wmma_i8.cuh"
+#include "rdna_ptq1.cuh"
 
 enum PrefillBackend {
     PP_BACKEND_NATIVE    = 0, // Pure-HIP Wave32 tiled FP16 GEMM (0 external Tensile/rocBLAS/hipBLASLt needed; works on ALL RDNA 1/2/3/3.5/4!)
@@ -2166,6 +2167,7 @@ struct PrefillWorkspace {
     uint8_t * d_w_slab = nullptr;      // Sub-slab A: dequant weight buffer (<=85 MiB FP8; avoids WDDM >200 MiB shared-spill!)
     uint8_t * d_core_slab = nullptr;   // Sub-slab B: core activations + hipBLASLt ws (<=73 MiB)
     uint8_t * d_stage_slab = nullptr;  // Sub-slab C: union-aliased GDN / FA / FFN stage buffer (<=68 MiB)
+    size_t stage_slab_bytes = 0;       // Capacity of d_stage_slab (reused for deterministic Split-K=2 when d_y==d_x!)
 
     __half  * d_w_f16 = nullptr;       // max body weight matrix dequantized to FP16 (FP16 mode)
     uint8_t * d_w_fp8 = nullptr;       // max body weight matrix dequantized to FP8 E4M3 (FP8 mode, 2x smaller!)
@@ -2349,10 +2351,15 @@ struct PrefillWorkspace {
                 break;
             }
         }
+        bool has_ptq1 = (!m.layers.empty() && m.layers[0].ffn_gate.type == RDNA_TYPE_PTQ1_0);
         bool want_i8     = (mode_str == "i8" || mode_str == "i8-fused" || (mode_str == "auto" && arch.has_hw_fp8 && !pure_q2u_body));
         bool want_fused  = (mode_str == "fused" || mode_str == "fp8-fused" || mode_str == "fp8" || (mode_str == "auto" && arch.has_hw_fp8 && pure_q2u_body));
         bool want_fp8_lt = (mode_str == "fp8-lt" || mode_str == "hipblaslt");
         bool want_native = (mode_str == "native");
+        if (has_ptq1 && (want_fused || want_fp8_lt)) {
+            fprintf(stderr, "[RDNA-PREFILL] Note: PTQ1_0 uses exact signed INT8 {-1,0,+1} WMMA -> promoting %s to i8-fused.\n", mode_str.c_str());
+            want_fused = false; want_fp8_lt = false; want_i8 = true;
+        }
 
         if ((want_i8 || want_fused || want_fp8_lt) && !arch.has_hw_fp8) {
             fprintf(stderr, "[RDNA-PREFILL] Note: Fused INT8/FP8 WMMA requires RDNA 4 (gfx12xx); detected %s (%s) -> falling back to FP16.\n",
@@ -2460,7 +2467,7 @@ struct PrefillWorkspace {
         size_t ff_gate = 0;
         size_t ff_up   = a256((size_t)chunk * m.n_ff * sizeof(float));
         size_t ffn_sz  = ff_up + a256((size_t)chunk * m.n_ff * sizeof(float));
-        size_t stage_slab_bytes = std::max({gdn_wy_sz, fa_sz, ffn_sz});
+        stage_slab_bytes = std::max({gdn_wy_sz, fa_sz, ffn_sz});
 
         total_bytes = w_slab_bytes + core_slab_bytes + stage_slab_bytes;
         if (w_slab_bytes > 0) HIP_CHECK(hipMalloc(&d_w_slab, w_slab_bytes));
@@ -2546,7 +2553,17 @@ struct PrefillWorkspace {
 template <bool APPLY_NORM>
 static inline void prepare_rotated_x_prefill(
         const float * d_src, const float * d_norm, const float * d_signs, const float * d_rms_scales,
-        PrefillWorkspace & pw, int N, int width, hipStream_t s) {
+        PrefillWorkspace & pw, int N, int width, hipStream_t s, int hadamard_block = 512) {
+    if (hadamard_block == 1024) {
+        if (pw.use_i8) {
+            batched_fwht1024_prefill_kernel<APPLY_NORM, false><<<dim3(width / 1024, N), 128, 0, s>>>(
+                d_src, d_norm, d_signs, d_rms_scales, pw.d_x_rot_i8, pw.d_x_rot_i8_sc, nullptr, width, N);
+        } else {
+            batched_fwht1024_prefill_kernel<APPLY_NORM, true><<<dim3(width / 1024, N), 128, 0, s>>>(
+                d_src, d_norm, d_signs, d_rms_scales, nullptr, nullptr, pw.d_x_rot_f16, width, N);
+        }
+        return;
+    }
     if (pw.use_i8) {
         int cur_slot  = pw.amax_pp_slot;
         int next_slot = cur_slot ^ 1;
@@ -2578,7 +2595,17 @@ static inline void prepare_rotated_x_prefill(
 
 static inline void prepare_swiglu_rotated_x_prefill(
         const float * d_gate, const float * d_up, const float * d_signs,
-        PrefillWorkspace & pw, int N, int width, hipStream_t s) {
+        PrefillWorkspace & pw, int N, int width, hipStream_t s, int hadamard_block = 512) {
+    if (hadamard_block == 1024) {
+        if (pw.use_i8) {
+            batched_swiglu_fwht1024_prefill_kernel<false><<<dim3(width / 1024, N), 128, 0, s>>>(
+                d_gate, d_up, d_signs, pw.d_x_rot_i8, pw.d_x_rot_i8_sc, nullptr, width, N);
+        } else {
+            batched_swiglu_fwht1024_prefill_kernel<true><<<dim3(width / 1024, N), 128, 0, s>>>(
+                d_gate, d_up, d_signs, nullptr, nullptr, pw.d_x_rot_f16, width, N);
+        }
+        return;
+    }
     if (pw.use_i8) {
         int cur_slot  = pw.amax_pp_slot;
         int next_slot = cur_slot ^ 1;
@@ -2642,6 +2669,7 @@ static inline bool dispatch_rdna_ffn_swiglu_fused(
             case RDNA_TYPE_Q6I:      fused_rdna_wmma_i8_swiglu_kernel<RDNA_TYPE_Q6I>     <<<gr, 128, 0, s>>>(gate.soa, up.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
             case RDNA_TYPE_Q5A:      fused_rdna_wmma_i8_swiglu_kernel<RDNA_TYPE_Q5A>     <<<gr, 128, 0, s>>>(gate.soa, up.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
             case RDNA_TYPE_Q3A:      fused_rdna_wmma_i8_swiglu_kernel<RDNA_TYPE_Q3A>     <<<gr, 128, 0, s>>>(gate.soa, up.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K, gate.t_scale, up.t_scale); return true;
+            case RDNA_TYPE_PTQ1_0:   fused_ptq1_wmma_i8_swiglu_kernel<<<gr, 128, 0, s>>>(gate.soa, up.soa, pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_mid_f32, gate.M, N, gate.K); return true;
             default: return false;
         }
     }
@@ -2681,6 +2709,7 @@ static inline void dispatch_rdna_gemm(
                 case RDNA_TYPE_Q6I:      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q6I>     <<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
                 case RDNA_TYPE_Q5A:      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q5A>     <<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
                 case RDNA_TYPE_Q3A:      fused_rdna_wmma_i8_gemm_n16_kernel<RDNA_TYPE_Q3A>     <<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
+                case RDNA_TYPE_PTQ1_0:   fused_ptq1_wmma_i8_gemm_n16_kernel                    <<<gr, 128, 0, s>>>(mat.soa, pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, add_residual); break;
                 default: fprintf(stderr, "Unsupported matrix type %u in Fused INT8 WMMA N16\n", mat.type); exit(1);
             }
             return;
@@ -2697,6 +2726,21 @@ static inline void dispatch_rdna_gemm(
             case RDNA_TYPE_Q6I:      fused_rdna_wmma_i8_gemm_kernel<RDNA_TYPE_Q6I,      false><<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
             case RDNA_TYPE_Q5A:      fused_rdna_wmma_i8_gemm_kernel<RDNA_TYPE_Q5A,      false><<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
             case RDNA_TYPE_Q3A:      fused_rdna_wmma_i8_gemm_kernel<RDNA_TYPE_Q3A,      false><<<gr, 128, 0, s>>>(mat.soa, nullptr,              pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, mat.M, N, mat.K, mat.t_scale, add_residual); break;
+            case RDNA_TYPE_PTQ1_0: {
+                size_t n_elems = (size_t)N * mat.M;
+                bool use_sk2 = (N > 64 && d_y_f32 == pw.d_x && pw.d_stage_slab != nullptr &&
+                                (mat.M / 128) <= 48 && (mat.K / 128) >= 80 && ((n_elems & 3ULL) == 0) &&
+                                (2ULL * n_elems * sizeof(float) <= pw.stage_slab_bytes));
+                if (use_sk2) {
+                    dim3 gr2(gr.x, gr.y, 2);
+                    float * d_part = (float *)pw.d_stage_slab;
+                    fused_ptq1_wmma_i8_gemm_kernel<2, 1><<<gr2, 128, 0, s>>>(mat.soa, nullptr, nullptr, pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_part, nullptr, nullptr, mat.M, 0, 0, N, mat.K, false);
+                    prefill_splitk2_reduce_f32_kernel<<<(int)(((n_elems >> 2) + 255) / 256), 256, 0, s>>>(d_part, d_y_f32, n_elems, add_residual);
+                } else {
+                    fused_ptq1_wmma_i8_gemm_kernel<1, 1><<<gr, 128, 0, s>>>(mat.soa, nullptr, nullptr, pw.d_x_rot_i8, pw.d_x_rot_i8_sc, d_y_f32, nullptr, nullptr, mat.M, 0, 0, N, mat.K, add_residual);
+                }
+                break;
+            }
             default: fprintf(stderr, "Unsupported matrix type %u in Fused INT8 WMMA prefill\n", mat.type); exit(1);
         }
         return;
@@ -2764,9 +2808,47 @@ static inline void dispatch_rdna_gemm(
                 case RDNA_TYPE_Q6I:      dequant_rdna_soa_to_f16_kernel<RDNA_TYPE_Q6I>     <<<gr_s, bl, 0, s>>>(mat.soa, nullptr,           pw.d_w_f16, mc, mat.K, mat.t_scale, tile0); break;
                 case RDNA_TYPE_Q5A:      dequant_rdna_soa_to_f16_kernel<RDNA_TYPE_Q5A>     <<<gr_s, bl, 0, s>>>(mat.soa, nullptr,           pw.d_w_f16, mc, mat.K, mat.t_scale, tile0); break;
                 case RDNA_TYPE_Q3A:      dequant_rdna_soa_to_f16_kernel<RDNA_TYPE_Q3A>     <<<gr_s, bl, 0, s>>>(mat.soa, nullptr,           pw.d_w_f16, mc, mat.K, mat.t_scale, tile0); break;
+                case RDNA_TYPE_PTQ1_0:   dequant_ptq1_0_soa_to_f16_kernel                  <<<dim3(mc / 32, mat.K / 128), 32, 0, s>>>(mat.soa, pw.d_w_f16, mc, mat.K, tile0); break;
                 default: fprintf(stderr, "Unsupported matrix type %u in prefill\n", mat.type); exit(1);
             }
             pw.gemm_f16_tn(pw.d_w_f16, pw.d_x_rot_f16, d_y_f32 + m0, mc, N, mat.K, add_residual, s, mat.M);
         }
     }
+}
+
+static inline void dispatch_rdna_gemm_2(
+        const RDNAMatrix & m0, float * y0,
+        const RDNAMatrix & m1, float * y1,
+        const RDNAModel & m, PrefillWorkspace & pw, int N, hipStream_t s) {
+    if (pw.backend == PP_BACKEND_I8_FUSED && N > 16 &&
+        m0.type == RDNA_TYPE_PTQ1_0 && m1.type == RDNA_TYPE_PTQ1_0 &&
+        m0.K == m1.K && (m0.M & 127) == 0 && (m1.M & 127) == 0) {
+        dim3 gr((m0.M + m1.M) / 128, (N + 63) / 64);
+        fused_ptq1_wmma_i8_gemm_kernel<1, 2><<<gr, 128, 0, s>>>(
+            m0.soa, m1.soa, nullptr, pw.d_x_rot_i8, pw.d_x_rot_i8_sc,
+            y0, y1, nullptr, m0.M, m1.M, 0, N, m0.K, false);
+        return;
+    }
+    dispatch_rdna_gemm(m0, m, pw, y0, N, false, s);
+    dispatch_rdna_gemm(m1, m, pw, y1, N, false, s);
+}
+
+static inline void dispatch_rdna_gemm_3(
+        const RDNAMatrix & m0, float * y0,
+        const RDNAMatrix & m1, float * y1,
+        const RDNAMatrix & m2, float * y2,
+        const RDNAModel & m, PrefillWorkspace & pw, int N, hipStream_t s) {
+    if (pw.backend == PP_BACKEND_I8_FUSED && N > 16 &&
+        m0.type == RDNA_TYPE_PTQ1_0 && m1.type == RDNA_TYPE_PTQ1_0 && m2.type == RDNA_TYPE_PTQ1_0 &&
+        m0.K == m1.K && m0.K == m2.K &&
+        (m0.M & 127) == 0 && (m1.M & 127) == 0 && (m2.M & 127) == 0) {
+        dim3 gr((m0.M + m1.M + m2.M) / 128, (N + 63) / 64);
+        fused_ptq1_wmma_i8_gemm_kernel<1, 3><<<gr, 128, 0, s>>>(
+            m0.soa, m1.soa, m2.soa, pw.d_x_rot_i8, pw.d_x_rot_i8_sc,
+            y0, y1, y2, m0.M, m1.M, m2.M, N, m0.K, false);
+        return;
+    }
+    dispatch_rdna_gemm(m0, m, pw, y0, N, false, s);
+    dispatch_rdna_gemm(m1, m, pw, y1, N, false, s);
+    dispatch_rdna_gemm(m2, m, pw, y2, N, false, s);
 }

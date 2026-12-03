@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    One-click Quickstart for RDNA-QuantKit v2.16.0 (Windows x64 + AMD RDNA / ROCm HIP + Native DFlash + CPU Embeddings).
+    One-click Quickstart for RDNA-QuantKit v2.17.0 (Windows x64 + AMD RDNA / ROCm HIP + Bonsai PTQ1_0 + Native DFlash + CPU Embeddings).
 .DESCRIPTION
     1. Creates local Python virtualenv (`server_venv`) and installs `requirements.txt`.
     2. Downloads prebuilt `rdna9070.exe` + `rdna_embed_cpu.exe` + matched ROCm 7 DLLs from GitHub Releases if missing.
@@ -14,7 +14,7 @@ param(
     [string]$HfRepo         = "Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M",
     [string]$HfFile         = "",
     [string]$DFlash         = "",
-    [string]$ReleaseTag     = "v2.16.0",
+    [string]$ReleaseTag     = "v2.17.0",
     [string]$GhRepo         = "ruina37520198-a11y/RDNA-QuantKit",
     [int]$Port              = 8090,
     [int]$MaxCtx            = 16384,
