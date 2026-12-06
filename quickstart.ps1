@@ -14,7 +14,7 @@ param(
     [string]$HfRepo         = "Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M",
     [string]$HfFile         = "",
     [string]$DFlash         = "",
-    [string]$ReleaseTag     = "v2.18.2",
+    [string]$ReleaseTag     = "latest",
     [string]$GhRepo         = "ruina37520198-a11y/RDNA-QuantKit",
     [string]$Device         = "auto",
     [int]$Port              = 8090,
@@ -37,6 +37,76 @@ $kit    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $venvPy = Join-Path $kit "server_venv\Scripts\python.exe"
 $exe    = Join-Path $kit "rdna9070_engine\rdna9070.exe"
 $reqTxt = Join-Path $kit "requirements.txt"
+
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+
+$script:ResolvedReleaseTag = ""
+function Resolve-ReleaseTag {
+    param([string]$RequestedTag, [string]$Repo)
+    if ($script:ResolvedReleaseTag -ne "") {
+        return $script:ResolvedReleaseTag
+    }
+    $tag = if ($null -eq $RequestedTag) { "" } else { $RequestedTag.Trim() }
+    if ($tag -eq "" -or $tag.ToLowerInvariant() -eq "latest") {
+        $latestUrl = "https://github.com/$Repo/releases/latest"
+        $resolved = ""
+        # 1) Fast redirect-header probe (avoids GitHub REST API 60/hr unauthenticated rate limit)
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($latestUrl)
+            $req.Method = "HEAD"
+            $req.AllowAutoRedirect = $false
+            $req.Timeout = 15000
+            $req.UserAgent = "RDNA-QuantKit-Quickstart"
+            $resp = $req.GetResponse()
+            try {
+                $loc = $resp.Headers["Location"]
+                if (-not $loc -and $resp.ResponseUri) { $loc = $resp.ResponseUri.AbsoluteUri }
+                if ($loc -match "/releases/tag/([A-Za-z0-9][A-Za-z0-9._-]*)(?:[/?#]|$)" -and ($Matches[1] -notmatch "\.\.")) {
+                    $resolved = $Matches[1]
+                }
+            } finally {
+                $resp.Close()
+            }
+        } catch [System.Net.WebException] {
+            if ($_.Exception.Response) {
+                try {
+                    $loc = $_.Exception.Response.Headers["Location"]
+                    if ($loc -match "/releases/tag/([A-Za-z0-9][A-Za-z0-9._-]*)(?:[/?#]|$)" -and ($Matches[1] -notmatch "\.\.")) {
+                        $resolved = $Matches[1]
+                    }
+                } finally {
+                    $_.Exception.Response.Close()
+                }
+            }
+        } catch {}
+
+        # 2) Fallback: GitHub REST API
+        if ($resolved -eq "") {
+            try {
+                $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
+                $meta = Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "RDNA-QuantKit-Quickstart" } -TimeoutSec 15
+                if ($meta -and $meta.tag_name -and ($meta.tag_name -match "^[A-Za-z0-9][A-Za-z0-9._-]*$") -and ($meta.tag_name -notmatch "\.\.")) {
+                    $resolved = [string]$meta.tag_name
+                }
+            } catch {}
+        }
+
+        if ($resolved -eq "") {
+            throw "Failed to resolve latest release tag from $latestUrl. Check network access or pass an explicit tag (e.g. -ReleaseTag v2.18.2)."
+        }
+        Write-Host "[QUICKSTART] Resolved latest GitHub Release: $resolved"
+        $script:ResolvedReleaseTag = $resolved
+        return $resolved
+    }
+
+    if (($tag -notmatch "^[A-Za-z0-9][A-Za-z0-9._-]*$") -or ($tag -match "\.\.")) {
+        throw "Invalid -ReleaseTag '$tag' (expected 'latest' or a tag like 'v2.18.2')."
+    }
+    $script:ResolvedReleaseTag = $tag
+    return $tag
+}
 
 if ($HfFile -eq "") {
     $HfFile = "Ornith-1.5-9B-uncensored-RDNA-$Quant.gguf"
@@ -76,8 +146,9 @@ if ($needEngine) {
             throw "rdna9070.exe not found at $exe (rerun without -SkipDownload or extract GitHub Release ZIP)."
         }
     } else {
-        $zipName = "RDNA-QuantKit-$ReleaseTag-Windows-x64.zip"
-        $relUrl  = "https://github.com/$GhRepo/releases/download/$ReleaseTag/$zipName"
+        $activeTag = Resolve-ReleaseTag -RequestedTag $ReleaseTag -Repo $GhRepo
+        $zipName = "RDNA-QuantKit-$activeTag-Windows-x64.zip"
+        $relUrl  = "https://github.com/$GhRepo/releases/download/$activeTag/$zipName"
         $tmpZip  = Join-Path $env:TEMP $zipName
         Write-Host "[QUICKSTART] Downloading prebuilt engine + core ROCm DLLs from $relUrl ..."
         Invoke-WebRequest -Uri $relUrl -OutFile $tmpZip -UseBasicParsing
@@ -117,8 +188,9 @@ foreach ($d in $comgrCheckDirs) {
     if ($d -and (Test-Path (Join-Path $d "amd_comgr.dll"))) { $hasComgr = $true; break }
 }
 if (-not $hasComgr -and -not $SkipDownload) {
-    $comgrZipName = "RDNA-QuantKit-$ReleaseTag-ROCm7-Comgr-DLL.zip"
-    $comgrUrl     = "https://github.com/$GhRepo/releases/download/$ReleaseTag/$comgrZipName"
+    $activeTag    = Resolve-ReleaseTag -RequestedTag $ReleaseTag -Repo $GhRepo
+    $comgrZipName = "RDNA-QuantKit-$activeTag-ROCm7-Comgr-DLL.zip"
+    $comgrUrl     = "https://github.com/$GhRepo/releases/download/$activeTag/$comgrZipName"
     $tmpComgrZip  = Join-Path $env:TEMP $comgrZipName
     Write-Host "[QUICKSTART] Downloading matched ROCm 7 amd_comgr.dll from $comgrUrl ..."
     Invoke-WebRequest -Uri $comgrUrl -OutFile $tmpComgrZip -UseBasicParsing
@@ -177,9 +249,10 @@ foreach ($d in $dllDirs) {
     if ($d -and (Test-Path (Join-Path $d "amd_comgr.dll")))  { $hasComgrFinal = $true }
 }
 if (-not $hasHip -or -not $hasComgrFinal) {
+    $warnTag = if ($script:ResolvedReleaseTag -ne "") { $script:ResolvedReleaseTag } elseif ($ReleaseTag -and $ReleaseTag.ToLowerInvariant() -ne "latest") { $ReleaseTag } else { "<version>" }
     Write-Warning (
         "Required Windows AMD ROCm 7 HIP runtime DLLs (amdhip64_7.dll / amd_comgr.dll) were not all detected. " +
-        "Extract both GitHub Release ZIPs (RDNA-QuantKit-$ReleaseTag-Windows-x64.zip + RDNA-QuantKit-$ReleaseTag-ROCm7-Comgr-DLL.zip), " +
+        "Extract both GitHub Release ZIPs (RDNA-QuantKit-$warnTag-Windows-x64.zip + RDNA-QuantKit-$warnTag-ROCm7-Comgr-DLL.zip from https://github.com/$GhRepo/releases/latest), " +
         "rerun without -SkipDownload, or pass -RocmBin <dir>."
     )
 }
