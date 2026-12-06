@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RDNA-QuantKit Resident OpenAI-Compatible Server (v2.17.0)
+RDNA-QuantKit Resident OpenAI-Compatible Server (v2.18.2)
   - Persistent rdna9070.exe --daemon (0 model reload, 0 per-request hipMalloc!)
   - Real-time Token-by-Token SSE Streaming (UTF-8 multi-byte safe + stop strings + delta.tool_calls)
   - Native OpenAI Tool Calling (tools, tool_choice=auto/none/required/named, role=tool, parallel_tool_calls)
@@ -32,7 +32,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 import llguidance
 import uvicorn
@@ -212,10 +212,8 @@ class IncrementalNgramIndex:
         n = min(len(seq), len(committed))
         if n == 0:
             return 0
-        # Fast C-level slice check for the dominant append-only / pure-truncation paths
         if seq[:n] == committed[:n]:
             return n
-        # O(log N) binary search using C-level list slice comparisons on branch/fork
         lo, hi = 0, n
         while lo < hi:
             mid = (lo + hi + 1) // 2
@@ -227,7 +225,6 @@ class IncrementalNgramIndex:
 
     def sync(self, committed_tokens: List[int], target_cur: Optional[int] = None) -> None:
         comm_n = len(committed_tokens)
-        # Ultra-fast path: index already equals committed_tokens + [target_cur]
         if target_cur is not None and len(self.seq) == comm_n + 1 and self.seq[-1] == target_cur:
             if comm_n == 0 or self.seq[:comm_n] == committed_tokens:
                 self.total_reused += len(self.seq)
@@ -333,7 +330,6 @@ class _CachedLLMatcher:
         self._cur = nxt
         self._depth += 1
         if self._depth > self._max_parent_depth * 2:
-            # Detach ancient ancestors far beyond any rollback window to keep memory bounded
             anc: Optional[_MatcherCacheNode] = self._cur
             steps = 0
             while anc is not None and steps < self._max_parent_depth:
@@ -467,6 +463,15 @@ _QWEN_TOOL_INSTRUCTIONS = (
     "</IMPORTANT>"
 )
 
+_MINICPM5_TOOL_INSTRUCTIONS = (
+    '\n</tools>\n\nTool usage guidelines:\n'
+    '- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n'
+    '- When calling a function, return an XML object within <function ... </function> using:\n'
+    '<function name="function-name"><param name="param-name">param-value</param></function>\n'
+    '- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: '
+    '<param name="param-name"><![CDATA[...multi-line value...]]></param>'
+)
+
 
 def _render_msg_content(content: Any) -> str:
     if content is None:
@@ -566,6 +571,25 @@ def _format_xml_param_value(val: Any) -> str:
     return str(val)
 
 
+def _format_minicpm5_param_value(val: Any) -> str:
+    s = _format_xml_param_value(val)
+    if isinstance(val, str) and ("<" in s or "&" in s or "\n" in s):
+        return "<![CDATA[" + s.replace("]]>", "]]]]><![CDATA[>") + "]]>"
+    return s
+
+
+_RE_CDATA_SEG = re.compile(r"<!\[CDATA\[([\s\S]*?)\]\]>")
+
+
+def _strip_cdata(raw_val: str) -> str:
+    s = raw_val.strip()
+    if s.startswith("<![CDATA[") and s.endswith("]]>"):
+        parts = _RE_CDATA_SEG.findall(s)
+        if parts and "".join(f"<![CDATA[{p}]]>" for p in parts) == s:
+            return "".join(parts)
+    return raw_val
+
+
 def _coerce_param_value(
     raw_val: str, schema: Optional[Dict[str, Any]], root_defs: Optional[Dict[str, Any]] = None
 ) -> Any:
@@ -638,6 +662,111 @@ def _strip_single_edge_newline(s: str) -> str:
 _RE_TOOL_CALL_BLOCK = re.compile(r"<tool_call>([\s\S]*?)</tool_call>")
 _RE_FUNC_BLOCK = re.compile(r"<function=([^\s>]+)>([\s\S]*?)</function>")
 _RE_PARAM_BLOCK = re.compile(r"<parameter=([^\s>]+)>([\s\S]*?)</parameter>")
+_RE_MCPM_FUNC_OPEN = re.compile(r'<function\s+name="([^"]+)">')
+_RE_MCPM_PARAM_OPEN = re.compile(r'<param\s+name="([^"]+)">')
+
+
+def _find_outside_cdata(text: str, needle: str, start: int = 0) -> int:
+    """Find `needle` in `text[start:]` ignoring occurrences inside `<![CDATA[...]]>` (O(N), no regex backtracking)."""
+    pos = start
+    n = len(text)
+    while pos < n:
+        idx = text.find(needle, pos)
+        if idx < 0:
+            return -1
+        cd = text.find("<![CDATA[", pos, idx)
+        if cd < 0:
+            return idx
+        cd_end = text.find("]]>", cd + 9)
+        if cd_end < 0:
+            return -1
+        pos = cd_end + 3
+    return -1
+
+
+def _parse_single_minicpm5_func(
+    block: str, tool_schemas: Dict[str, Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    fm = _RE_MCPM_FUNC_OPEN.search(block)
+    if not fm:
+        return None
+    fn_end = _find_outside_cdata(block, "</function>", fm.end())
+    if fn_end < 0:
+        return None
+    fn_name = fm.group(1).strip()
+    fn_body = block[fm.end() : fn_end]
+    params_schema = tool_schemas.get(fn_name) or {}
+    props = params_schema.get("properties") if isinstance(params_schema, dict) else None
+    props = props if isinstance(props, dict) else {}
+    root_defs: Dict[str, Any] = {}
+    if isinstance(params_schema, dict):
+        if isinstance(params_schema.get("$defs"), dict):
+            root_defs["$defs"] = params_schema["$defs"]
+        if isinstance(params_schema.get("definitions"), dict):
+            root_defs["definitions"] = params_schema["definitions"]
+    args: Dict[str, Any] = {}
+    pos = 0
+    while pos < len(fn_body):
+        pm = _RE_MCPM_PARAM_OPEN.search(fn_body, pos)
+        if pm is None:
+            break
+        p_end = _find_outside_cdata(fn_body, "</param>", pm.end())
+        if p_end < 0:
+            break
+        p_name = pm.group(1).strip()
+        raw_val = _strip_cdata(fn_body[pm.end() : p_end])
+        args[p_name] = _coerce_param_value(raw_val, props.get(p_name), root_defs=root_defs)
+        pos = p_end + len("</param>")
+    return {
+        "id": f"call_{uuid.uuid4().hex[:12]}",
+        "type": "function",
+        "function": {
+            "name": fn_name,
+            "arguments": json.dumps(args, ensure_ascii=False),
+        },
+    }
+
+
+def parse_minicpm5_tool_calls(
+    raw_text: str, tools: List[Dict[str, Any]]
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Parse MiniCPM5 <function name="..."><param name="...">...</param></function> XML blocks."""
+    tool_schemas = {
+        t["function"]["name"]: (t["function"].get("parameters") or {})
+        for t in tools
+        if isinstance(t, dict) and isinstance(t.get("function"), dict)
+    }
+    calls: List[Dict[str, Any]] = []
+    out_parts: List[str] = []
+    last_end = 0
+    pos = 0
+    while pos < len(raw_text):
+        fm = _RE_MCPM_FUNC_OPEN.search(raw_text, pos)
+        if fm is None:
+            break
+        fn_end = _find_outside_cdata(raw_text, "</function>", fm.end())
+        if fn_end < 0:
+            break
+        block_end = fn_end + len("</function>")
+        tc = _parse_single_minicpm5_func(raw_text[fm.start() : block_end], tool_schemas)
+        if tc is not None:
+            out_parts.append(raw_text[last_end : fm.start()])
+            calls.append(tc)
+            last_end = block_end
+        pos = block_end
+    out_parts.append(raw_text[last_end:])
+    clean_content = "".join(out_parts)
+    if calls:
+        clean_content = clean_content.strip()
+    return clean_content, calls
+
+
+def parse_tool_calls(
+    raw_text: str, tools: List[Dict[str, Any]], xml_style: str = "qwen35"
+) -> Tuple[str, List[Dict[str, Any]]]:
+    if xml_style == "minicpm5":
+        return parse_minicpm5_tool_calls(raw_text, tools)
+    return parse_qwen35_tool_calls(raw_text, tools)
 
 
 def _parse_single_tool_call_inner(
@@ -727,12 +856,15 @@ def parse_qwen35_tool_calls(
 
 
 class ToolCallStreamRouter:
-    """Real-time SSE router: streams normal text live, intercepts <tool_call> XML into delta.tool_calls."""
+    """Real-time SSE router: streams normal text live, intercepts Qwen3.5 or MiniCPM5 XML tool calls into delta.tool_calls."""
 
     OPEN_TAG = "<tool_call>"
     CLOSE_TAG = "</tool_call>"
 
-    def __init__(self, tools: List[Dict[str, Any]]) -> None:
+    def __init__(self, tools: List[Dict[str, Any]], xml_style: str = "qwen35") -> None:
+        self.xml_style = xml_style
+        self._open_tag = "<function " if xml_style == "minicpm5" else self.OPEN_TAG
+        self._close_tag = "</function>" if xml_style == "minicpm5" else self.CLOSE_TAG
         self.tool_schemas = {
             t["function"]["name"]: (t["function"].get("parameters") or {})
             for t in tools
@@ -743,6 +875,11 @@ class ToolCallStreamRouter:
         self._call_idx = 0
         self.has_tool_calls = False
 
+    def _parse_block(self, inner: str) -> Optional[Dict[str, Any]]:
+        if self.xml_style == "minicpm5":
+            return _parse_single_minicpm5_func(self._open_tag + inner + self._close_tag, self.tool_schemas)
+        return _parse_single_tool_call_inner(inner, self.tool_schemas)
+
     def feed(self, piece: str) -> List[Tuple[str, Any]]:
         if not piece:
             return []
@@ -750,21 +887,21 @@ class ToolCallStreamRouter:
         events: List[Tuple[str, Any]] = []
         while self._buf:
             if not self._in_call:
-                pos = self._buf.find(self.OPEN_TAG)
+                pos = self._buf.find(self._open_tag)
                 if pos >= 0:
                     before = self._buf[:pos]
                     if before:
                         # Avoid emitting stray whitespace-only separator between consecutive tool calls
                         if not (self.has_tool_calls and before.strip() == ""):
                             events.append(("content", before))
-                    self._buf = self._buf[pos + len(self.OPEN_TAG) :]
+                    self._buf = self._buf[pos + len(self._open_tag) :]
                     self._in_call = True
                     continue
-                # Hold back ONLY if the tail is a literal prefix of "<tool_call>"
+                # Hold back ONLY if the tail is a literal prefix of open_tag
                 hold = 0
-                max_k = min(len(self._buf), len(self.OPEN_TAG) - 1)
+                max_k = min(len(self._buf), len(self._open_tag) - 1)
                 for k in range(max_k, 0, -1):
-                    if self._buf.endswith(self.OPEN_TAG[:k]):
+                    if self._buf.endswith(self._open_tag[:k]):
                         hold = k
                         break
                 emit_len = len(self._buf) - hold
@@ -775,13 +912,17 @@ class ToolCallStreamRouter:
                         events.append(("content", chunk))
                 break
             else:
-                end_pos = self._buf.find(self.CLOSE_TAG)
+                end_pos = (
+                    _find_outside_cdata(self._buf, self._close_tag)
+                    if self.xml_style == "minicpm5"
+                    else self._buf.find(self._close_tag)
+                )
                 if end_pos < 0:
                     break
                 inner = self._buf[:end_pos]
-                self._buf = self._buf[end_pos + len(self.CLOSE_TAG) :]
+                self._buf = self._buf[end_pos + len(self._close_tag) :]
                 self._in_call = False
-                tc = _parse_single_tool_call_inner(inner, self.tool_schemas)
+                tc = self._parse_block(inner)
                 if tc is not None:
                     idx = self._call_idx
                     self._call_idx += 1
@@ -804,13 +945,13 @@ class ToolCallStreamRouter:
                     ))
                 else:
                     # Malformed block: emit raw text rather than silently dropping
-                    events.append(("content", self.OPEN_TAG + inner + self.CLOSE_TAG))
+                    events.append(("content", self._open_tag + inner + self._close_tag))
         return events
 
     def finish(self) -> List[Tuple[str, Any]]:
         events: List[Tuple[str, Any]] = []
         if self._in_call:
-            tc = _parse_single_tool_call_inner(self._buf, self.tool_schemas)
+            tc = self._parse_block(self._buf)
             if tc is not None:
                 idx = self._call_idx
                 self._call_idx += 1
@@ -832,7 +973,7 @@ class ToolCallStreamRouter:
                     },
                 ))
             elif self._buf:
-                events.append(("content", self.OPEN_TAG + self._buf))
+                events.append(("content", self._open_tag + self._buf))
             self._buf = ""
             self._in_call = False
         elif self._buf:
@@ -1074,6 +1215,10 @@ def _schema_needs_json_ban(
     return False
 
 
+class _UnsupportedBanSchemaBoundError(ValueError):
+    """Raised when a ban-targeted JSON schema string has length bounds exceeding the regex DFA cap."""
+
+
 def _emit_json_schema_rule_with_ban(
     schema: Dict[str, Any],
     rule_name: str,
@@ -1084,6 +1229,7 @@ def _emit_json_schema_rule_with_ban(
     rules_out: List[str],
     need_jws: List[bool],
     depth: int = 0,
+    strict_ban_bounds: bool = True,
 ) -> None:
     """Emit Lark rules for a JSON schema parameter, enforcing ban complement on matching nested string fields."""
     s, non_null, nullable = _unwrap_nullable_schema(schema, root_defs)
@@ -1116,10 +1262,17 @@ def _emit_json_schema_rule_with_ban(
             str_expr = '"\\"\\""'
             rules_out.append(f'{rule_name}: {str_expr} | "null"' if nullable else f"{rule_name}: {str_expr}")
             return
-        # Cap bounded repetition under `& ~(...)` ban complement to 32 chars: larger bounded counts
-        # (e.g. maxLength=200/500) multiply with Brzozowski derivative ban states across the 248K vocab trie
-        # and trigger llguidance `LexerTooComplex` when a partial ban prefix (e.g. "[c") is generated.
+        # Bounded repetition > 32 under `& ~(...)` ban complement multiplies with Brzozowski derivative
+        # ban states across the 248K vocab trie and triggers llguidance `LexerTooComplex`.
+        # When strict_ban_bounds=True (explicit per-request phrase_rules), fail closed with 400;
+        # when strict_ban_bounds=False (server default phrase_rules, e.g. reply maxLength=4096),
+        # relax only the >32 regex repeat bound while ALWAYS keeping the phrase-ban complement active.
         _BAN_REGEX_MAX_REPEAT = 32
+        over_cap = (min_l > _BAN_REGEX_MAX_REPEAT) or (max_l is not None and max_l > _BAN_REGEX_MAX_REPEAT)
+        if over_cap and strict_ban_bounds:
+            raise _UnsupportedBanSchemaBoundError(
+                f"JSON schema string bounds (minLength={min_l}, maxLength={max_l}) exceed phrase-ban regex limit ({_BAN_REGEX_MAX_REPEAT})"
+            )
         if max_l is not None and max_l <= _BAN_REGEX_MAX_REPEAT:
             q = f"{{{min_l},{max_l}}}" if min_l != max_l else f"{{{min_l}}}"
         elif min_l > 1 and min_l <= _BAN_REGEX_MAX_REPEAT:
@@ -1142,7 +1295,8 @@ def _emit_json_schema_rule_with_ban(
     if non_null == ["array"]:
         item_r = f"{rule_name}_it"
         _emit_json_schema_rule_with_ban(
-            s["items"], item_r, path_parts + ["[]"], ban_phrases, ban_fields_set, root_defs, rules_out, need_jws, depth + 1
+            s["items"], item_r, path_parts + ["[]"], ban_phrases, ban_fields_set, root_defs, rules_out, need_jws, depth + 1,
+            strict_ban_bounds=strict_ban_bounds,
         )
         min_i_raw = s.get("minItems")
         if min_i_raw is not None:
@@ -1201,6 +1355,7 @@ def _emit_json_schema_rule_with_ban(
             rules_out,
             need_jws,
             depth + 1,
+            strict_ban_bounds=strict_ban_bounds,
         )
         key_lit = json.dumps(json.dumps(pk, ensure_ascii=False))
         kv_exprs.append((f'{key_lit} JWS? ":" JWS? {val_r}', pk in req_set))
@@ -1263,6 +1418,7 @@ def build_json_schema_ban_lark(
     schema: Dict[str, Any],
     ban_phrases: List[str],
     ban_fields: Optional[List[str]] = None,
+    strict_ban_bounds: bool = True,
 ) -> Optional[str]:
     """Build Lark grammar enforcing JSON Schema + phrase ban on matching string fields (None if no field matches)."""
     if not ban_phrases or not isinstance(schema, dict):
@@ -1278,7 +1434,8 @@ def build_json_schema_ban_lark(
     rules: List[str] = []
     need_jws: List[bool] = [True]
     _emit_json_schema_rule_with_ban(
-        schema, "root_val", [], ban_phrases, ban_fields_set, root_defs, rules, need_jws
+        schema, "root_val", [], ban_phrases, ban_fields_set, root_defs, rules, need_jws,
+        strict_ban_bounds=strict_ban_bounds,
     )
     lines = ["start: JWS? root_val JWS?", *rules, f"JWS: /{_JSON_WS_GUARD_REGEX}/"]
     return "\n".join(lines) + "\n"
@@ -1296,8 +1453,14 @@ def build_tool_call_lark(
     ban_phrases: Optional[List[str]] = None,
     ban_fields: Optional[List[str]] = None,
     apply_to_plain_text: bool = True,
+    strict_ban_bounds: bool = True,
+    xml_style: str = "qwen35",
+    fn_open_id: Optional[int] = None,
+    fn_close_id: Optional[int] = None,
+    param_open_id: Optional[int] = None,
+    param_close_id: Optional[int] = None,
 ) -> str:
-    """Build an llguidance Lark grammar enforcing Qwen3.5 native XML <tool_call> schema."""
+    """Build an llguidance Lark grammar enforcing Qwen3.5 or MiniCPM5 native XML tool schema."""
     selected = (
         [t for t in tools if t["function"]["name"] == forced_name]
         if tool_choice_mode == "function"
@@ -1306,9 +1469,14 @@ def build_tool_call_lark(
     if not selected:
         raise ValueError(f"No matching tool found for tool_choice={forced_name!r}")
 
+    is_mcpm = (xml_style == "minicpm5")
     tc_open = f"<[{tool_call_start_id}]>" if tool_call_start_id is not None else '"<tool_call>"'
     tc_close = f"<[{tool_call_end_id}]>" if tool_call_end_id is not None else '"</tool_call>"'
     think_close = f"<[{think_end_id}]>" if think_end_id is not None else '"</think>"'
+    fn_open_tok = f"<[{fn_open_id}]>" if fn_open_id is not None else '"<function"'
+    fn_close_tok = f"<[{fn_close_id}]>" if fn_close_id is not None else '"</function>"'
+    param_open_tok = f"<[{param_open_id}]>" if param_open_id is not None else '"<param"'
+    param_close_tok = f"<[{param_close_id}]>" if param_close_id is not None else '"</param>"'
 
     rules: List[str] = []
     fn_refs: List[str] = []
@@ -1333,29 +1501,39 @@ def build_tool_call_lark(
 
         fn_rule = f"fn_{i}"
         fn_refs.append(fn_rule)
-        open_hdr = json.dumps(f"<function={fn_name}>\n")
+        open_hdr = (
+            f'{fn_open_tok} {json.dumps(f" name=\"{fn_name}\">")}'
+            if is_mcpm
+            else json.dumps(f"<function={fn_name}>\n")
+        )
+        fn_close_expr = fn_close_tok if is_mcpm else '"</function>"'
 
         if not props:
             if params.get("type") == "object" and "properties" not in params and params.get("additionalProperties", True) is not False:
                 need_free = True
-                rules.append(f'{fn_rule}: {open_hdr} free_param* "</function>"')
+                rules.append(f"{fn_rule}: {open_hdr} free_param* {fn_close_expr}")
             else:
-                rules.append(f'{fn_rule}: {open_hdr} "</function>"')
+                rules.append(f"{fn_rule}: {open_hdr} {fn_close_expr}")
             continue
 
         p_terms: List[str] = []
+        p_close_expr = param_close_tok if is_mcpm else '"\\n</parameter>\\n"'
         for j, (p_name, p_schema) in enumerate(props.items()):
             ps_raw = p_schema if isinstance(p_schema, dict) else {}
             ps, non_null, nullable = _unwrap_nullable_schema(ps_raw, root_defs)
             is_req = p_name in req_set
             pr = f"fn_{i}_p_{j}"
             p_terms.append(pr if is_req else f"{pr}?")
-            p_open = json.dumps(f"<parameter={p_name}>\n")
+            p_open = (
+                f'{param_open_tok} {json.dumps(f" name=\"{p_name}\">")}'
+                if is_mcpm
+                else json.dumps(f"<parameter={p_name}>\n")
+            )
 
             if "const" in ps:
                 lit = json.dumps(_format_xml_param_value(ps["const"]))
                 val_expr = f'({lit} | "null")' if nullable and ps["const"] is not None else lit
-                rules.append(f'{pr}: {p_open} {val_expr} "\\n</parameter>\\n"')
+                rules.append(f"{pr}: {p_open} {val_expr} {p_close_expr}")
                 continue
 
             if isinstance(ps.get("enum"), list) and len(ps["enum"]) > 0:
@@ -1363,7 +1541,7 @@ def build_tool_call_lark(
                 if nullable and '"null"' not in alts_list:
                     alts_list.append('"null"')
                 alts = " | ".join(alts_list)
-                rules.append(f'{pr}: {p_open} ({alts}) "\\n</parameter>\\n"')
+                rules.append(f"{pr}: {p_open} ({alts}) {p_close_expr}")
                 continue
 
             ptype = non_null[0] if len(non_null) == 1 else ("null" if (nullable and not non_null) else None)
@@ -1371,7 +1549,7 @@ def build_tool_call_lark(
             if ptype == "boolean":
                 need_bool = True
                 val_expr = '(BOOL_VAL | "null")' if nullable else "BOOL_VAL"
-                rules.append(f'{pr}: {p_open} {val_expr} "\\n</parameter>\\n"')
+                rules.append(f"{pr}: {p_open} {val_expr} {p_close_expr}")
             elif ptype in ("integer", "number"):
                 has_bounds = any(
                     k in ps for k in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf")
@@ -1383,24 +1561,28 @@ def build_tool_call_lark(
                             sub[bk] = ps[bk]
                     sub["x-guidance"] = {"whitespace_pattern": ""}
                     vr = f"{pr}_num"
-                    rules.append(f'{pr}: {p_open} {vr} "\\n</parameter>\\n"')
+                    rules.append(f"{pr}: {p_open} {vr} {p_close_expr}")
                     rules.append(f"{vr}: %json {json.dumps(sub, ensure_ascii=False)}")
                 elif ptype == "integer":
                     need_int = True
                     val_expr = '(INT_VAL | "null")' if nullable else "INT_VAL"
-                    rules.append(f'{pr}: {p_open} {val_expr} "\\n</parameter>\\n"')
+                    rules.append(f"{pr}: {p_open} {val_expr} {p_close_expr}")
                 else:
                     need_num = True
                     val_expr = '(NUM_VAL | "null")' if nullable else "NUM_VAL"
-                    rules.append(f'{pr}: {p_open} {val_expr} "\\n</parameter>\\n"')
+                    rules.append(f"{pr}: {p_open} {val_expr} {p_close_expr}")
             elif ptype == "null":
-                rules.append(f'{pr}: {p_open} "null\\n</parameter>\\n"')
+                rules.append(f'{pr}: {p_open} "null" {p_close_expr}')
             elif ptype in ("object", "array"):
                 vr = f"{pr}_json"
-                rules.append(f'{pr}: {p_open} {vr} "\\n</parameter>\\n"')
+                if is_mcpm:
+                    rules.append(f'{pr}: {p_open} ({vr} | "<![CDATA[" {vr} "]]>") {p_close_expr}')
+                else:
+                    rules.append(f"{pr}: {p_open} {vr} {p_close_expr}")
                 if ban_phrases and _schema_needs_json_ban(ps_raw, [p_name], ban_fields_set, root_defs):
                     _emit_json_schema_rule_with_ban(
-                        ps_raw, vr, [p_name], ban_phrases, ban_fields_set, root_defs, rules, need_jws
+                        ps_raw, vr, [p_name], ban_phrases, ban_fields_set, root_defs, rules, need_jws,
+                        strict_ban_bounds=strict_ban_bounds,
                     )
                 else:
                     sub = dict(ps_raw)
@@ -1413,30 +1595,84 @@ def build_tool_call_lark(
                     rules.append(f"{vr}: %json {json.dumps(sub, ensure_ascii=False)}")
             else:
                 vr = f"{pr}_str"
-                min_len = ps.get("minLength")
-                if _is_int_not_bool(min_len):
-                    require_nonempty = min_len > 0
-                else:
-                    require_nonempty = is_req
-                pat = r"/[\s\S]+/" if require_nonempty else r"/[\s\S]*/"
+                min_l_raw = ps.get("minLength")
+                max_l_raw = ps.get("maxLength")
+                min_l: Optional[int] = None
+                max_l: Optional[int] = None
+                if min_l_raw is not None:
+                    if not _is_int_not_bool(min_l_raw) or min_l_raw < 0:
+                        raise ValueError(f"Invalid string schema bound: minLength={min_l_raw!r}")
+                    min_l = int(min_l_raw)
+                if max_l_raw is not None:
+                    if not _is_int_not_bool(max_l_raw) or max_l_raw < 0 or (min_l is not None and max_l_raw < min_l):
+                        raise ValueError(f"Invalid string schema bounds: minLength={min_l}, maxLength={max_l_raw!r}")
+                    max_l = int(max_l_raw)
                 use_ban = bool(ban_phrases) and _field_path_matches([p_name], ban_fields_set)
-                rules.append(f'{pr}: {p_open} {vr} "\\n"')
-                if use_ban:
-                    btok = f"FN_{i}_P_{j}_BODY"
-                    rules.append(f'{vr}[suffix="\\n</parameter>"]: {btok}')
-                    rules.append(f"{btok}: {pat} & {_ban_complement_expr(ban_phrases or [])}")
+                over_cap = (min_l is not None and min_l > 32) or (max_l is not None and max_l > 32)
+                if use_ban and over_cap and strict_ban_bounds:
+                    raise _UnsupportedBanSchemaBoundError(
+                        f"Tool string parameter '{p_name}' bounds (minLength={min_l}, maxLength={max_l}) exceed phrase-ban regex limit (32)"
+                    )
+                if use_ban and not over_cap and (min_l is not None or max_l is not None):
+                    if max_l == 0:
+                        pat = r'""'
+                        raw_pat = r'""'
+                    else:
+                        eff_min = min_l if min_l is not None else 0
+                        if max_l is not None:
+                            q = f"{{{eff_min},{max_l}}}" if eff_min != max_l else f"{{{eff_min}}}"
+                            pat = f"/[\\s\\S]{q}/"
+                            raw_pat = f"/[^<]{q}/"
+                        elif eff_min > 1:
+                            pat = f"/[\\s\\S]{{{eff_min},}}/"
+                            raw_pat = f"/[^<]{{{eff_min},}}/"
+                        elif eff_min == 1:
+                            pat = r"/[\s\S]+/"
+                            raw_pat = r"/[^<]+/"
+                        else:
+                            pat = r"/[\s\S]*/"
+                            raw_pat = r"/[^<]*/"
                 else:
-                    rules.append(f'{vr}[suffix="\\n</parameter>"]: {pat}')
+                    require_nonempty = (min_l > 0) if min_l is not None else is_req
+                    pat = r"/[\s\S]+/" if require_nonempty else r"/[\s\S]*/"
+                    raw_pat = r"/[^<]+/" if require_nonempty else r"/[^<]*/"
+                if is_mcpm:
+                    cdata_tok = f"FN_{i}_P_{j}_CDATA"
+                    raw_tok = f"FN_{i}_P_{j}_RAW"
+                    cdata_rule = f"{pr}_cdata"
+                    rules.append(f"{pr}: {p_open} {vr} {p_close_expr}")
+                    rules.append(f'{vr}: ("<![CDATA[" {cdata_rule}) | {raw_tok}')
+                    rules.append(f'{cdata_rule}[suffix="]]>"]: {cdata_tok}')
+                    if use_ban and max_l != 0:
+                        ban_expr = _ban_complement_expr(ban_phrases or [])
+                        rules.append(f"{cdata_tok}: {pat} & {ban_expr}")
+                        rules.append(f"{raw_tok}: {raw_pat} & {ban_expr}")
+                    else:
+                        rules.append(f"{cdata_tok}: {pat}")
+                        rules.append(f"{raw_tok}: {raw_pat}")
+                else:
+                    rules.append(f'{pr}: {p_open} {vr} "\\n"')
+                    if use_ban and max_l != 0:
+                        btok = f"FN_{i}_P_{j}_BODY"
+                        rules.append(f'{vr}[suffix="\\n</parameter>"]: {btok}')
+                        rules.append(f"{btok}: {pat} & {_ban_complement_expr(ban_phrases or [])}")
+                    else:
+                        rules.append(f'{vr}[suffix="\\n</parameter>"]: {pat}')
 
-        rules.append(f'{fn_rule}: {open_hdr} {" ".join(p_terms)} "</function>"')
+        rules.append(f'{fn_rule}: {open_hdr} {" ".join(p_terms)} {fn_close_expr}')
 
     allow_multi = (tool_choice_mode in ("required", "auto")) and bool(parallel_tool_calls)
-    call_seq = 'call ("\\n" call)*' if allow_multi else "call"
+    if is_mcpm:
+        call_seq = 'call ("\\n"? call)*' if allow_multi else "call"
+    else:
+        call_seq = 'call ("\\n" call)*' if allow_multi else "call"
     extra_rules: List[str] = []
     if tool_choice_mode == "auto":
         think_pfx = f'(/[\\s\\S]*/ {think_close} "\\n\\n")? ' if enable_thinking else ""
         plain_bans: List[str] = list(ban_phrases or []) if apply_to_plain_text else []
-        if tool_call_start_id is None:
+        if is_mcpm:
+            plain_bans.append("<function ")
+        elif tool_call_start_id is None:
             plain_bans.append("<tool_call>")
         if plain_bans:
             extra_rules.append(f"AUTO_PLAIN: /[\\s\\S]*/ & {_ban_complement_expr(plain_bans)}")
@@ -1447,9 +1683,14 @@ def build_tool_call_lark(
         think_pfx = f'(/[\\s\\S]*/ {think_close} "\\n\\n") ' if enable_thinking else ""
         start_body = call_seq
 
+    call_rule = (
+        f'call: ({" | ".join(fn_refs)})'
+        if is_mcpm
+        else f'call: {tc_open} "\\n" ({" | ".join(fn_refs)}) "\\n" {tc_close}'
+    )
     lines = [
         f"start: {think_pfx}{start_body}",
-        f'call: {tc_open} "\\n" ({" | ".join(fn_refs)}) "\\n" {tc_close}',
+        call_rule,
         *extra_rules,
         *rules,
     ]
@@ -1462,9 +1703,15 @@ def build_tool_call_lark(
     if need_jws[0]:
         lines.append(f"JWS: /{_JSON_WS_GUARD_REGEX}/")
     if need_free:
-        lines.append(r'free_param: "<parameter=" FREE_KEY ">\n" free_val "\n"')
-        lines.append(r"FREE_KEY: /[A-Za-z_][A-Za-z0-9_.-]*/")
-        lines.append(r'free_val[suffix="\n</parameter>"]: /[\s\S]*/')
+        if is_mcpm:
+            lines.append(f'free_param: {param_open_tok} " name=\\"" FREE_KEY "\\">" free_val {param_close_tok}')
+            lines.append(r"FREE_KEY: /[A-Za-z_][A-Za-z0-9_.-]*/")
+            lines.append(r'free_val: ("<![CDATA[" free_cdata) | /[^<]*/')
+            lines.append(r'free_cdata[suffix="]]>"]: /[\s\S]*/')
+        else:
+            lines.append(r'free_param: "<parameter=" FREE_KEY ">\n" free_val "\n"')
+            lines.append(r"FREE_KEY: /[A-Za-z_][A-Za-z0-9_.-]*/")
+            lines.append(r'free_val[suffix="\n</parameter>"]: /[\s\S]*/')
     return "\n".join(lines) + "\n"
 
 
@@ -1521,6 +1768,134 @@ def _discover_rocm_dirs(exe_path: Path, explicit_dirs: Optional[List[str]] = Non
     return out
 
 
+_CPU_ISA_NAMES = {0: "SCALAR", 1: "AVX2+FMA", 2: "AVX-512-VNNI"}
+
+
+def _attach_win32_kill_on_close_job(pid: int) -> Optional[int]:
+    """Windows-only: bind a child daemon PID to a Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+    Guarantees the OS kernel immediately terminates rdna9070.exe if rdna_server.py crashes or is force-killed.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        HANDLE = wintypes.HANDLE
+        DWORD = wintypes.DWORD
+        BOOL = wintypes.BOOL
+        LPVOID = wintypes.LPVOID
+        SIZE_T = ctypes.c_size_t
+        ULONG_PTR = ctypes.c_size_t
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", DWORD),
+                ("MinimumWorkingSetSize", SIZE_T),
+                ("MaximumWorkingSetSize", SIZE_T),
+                ("ActiveProcessLimit", DWORD),
+                ("Affinity", ULONG_PTR),
+                ("PriorityClass", DWORD),
+                ("SchedulingClass", DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", SIZE_T),
+                ("JobMemoryLimit", SIZE_T),
+                ("PeakProcessMemoryUsed", SIZE_T),
+                ("PeakJobMemoryUsed", SIZE_T),
+            ]
+
+        kernel32.CreateJobObjectW.argtypes = [LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = HANDLE
+        kernel32.SetInformationJobObject.argtypes = [HANDLE, ctypes.c_int, LPVOID, DWORD]
+        kernel32.SetInformationJobObject.restype = BOOL
+        kernel32.OpenProcess.argtypes = [DWORD, BOOL, DWORD]
+        kernel32.OpenProcess.restype = HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [HANDLE, HANDLE]
+        kernel32.AssignProcessToJobObject.restype = BOOL
+        kernel32.CloseHandle.argtypes = [HANDLE]
+        kernel32.CloseHandle.restype = BOOL
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000)
+        info.BasicLimitInformation.LimitFlags = 0x2000
+        # JobObjectExtendedLimitInformation = 9
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            kernel32.CloseHandle(job)
+            return None
+        # PROCESS_SET_QUOTA (0x0100) | PROCESS_TERMINATE (0x0001)
+        hproc = kernel32.OpenProcess(0x0101, False, int(pid))
+        if not hproc:
+            kernel32.CloseHandle(job)
+            return None
+        try:
+            ok = kernel32.AssignProcessToJobObject(job, hproc)
+        finally:
+            kernel32.CloseHandle(hproc)
+        if not ok:
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _close_win32_handle(handle: Optional[int]) -> None:
+    if handle is None or sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
+    except Exception:
+        pass
+
+
+def _normalize_device_arg(device: Union[int, str]) -> str:
+    """Validate --device: 'auto' / -1 (auto-select discrete RDNA GPU) or non-negative GPU index 0..64."""
+    if isinstance(device, bool):
+        raise ValueError("Invalid parameter 'device': bool is not allowed")
+    if isinstance(device, int):
+        if device == -1:
+            return "auto"
+        if 0 <= device <= 64:
+            return str(device)
+        raise ValueError(f"Invalid parameter 'device': must be 'auto' or 0..64, got {device}")
+    if isinstance(device, str):
+        s = device.strip().lower()
+        if s in ("auto", "-1"):
+            return "auto"
+        if s.isdigit():
+            v = int(s)
+            if 0 <= v <= 64:
+                return str(v)
+    raise ValueError(f"Invalid parameter 'device': expected 'auto' or 0..64, got {device!r}")
+
+
 class RDNADaemonClient:
     """Thread-safe binary stdio RPC client for persistent rdna9070.exe --daemon."""
 
@@ -1532,7 +1907,8 @@ class RDNADaemonClient:
         kv_mode: str = "rdna2_k4",
         pp_mode: str = "auto",
         max_ctx: int = 16384,
-        device: int = 0,
+        device: Union[int, str] = "auto",
+        strict_device: bool = False,
         use_graph: bool = True,
         mtp_k: int = 3,
         use_fr_spec: bool = True,
@@ -1546,6 +1922,9 @@ class RDNADaemonClient:
         dflash_max_k: int = 16,
         dflash_k1_thresh: float = 1.50,
         dflash_k1_burst: int = 32,
+        moe_cpu_experts: str = "0",
+        moe_cpu_threads: int = 0,
+        moe_dynamic_cache: bool = True,
     ) -> None:
         if mtp_path is not None and dflash_path is not None:
             raise ValueError("mtp_path and dflash_path are mutually exclusive; supply only one speculative sidecar")
@@ -1563,9 +1942,15 @@ class RDNADaemonClient:
         self.kv_mode = kv_mode
         self.pp_mode = pp_mode
         self.max_ctx = max_ctx
+        self.device_spec = _normalize_device_arg(device)
+        self.strict_device = bool(strict_device)
         self.mtp_k = 3 if int(mtp_k) >= 3 else 2
         self.use_fr_spec = bool(use_fr_spec)
         self.cpu_embd = bool(cpu_embd)
+        self.moe_cpu_experts_spec = str(moe_cpu_experts or "0").strip()
+        self.moe_cpu_threads_req = max(0, int(moe_cpu_threads))
+        self.moe_dynamic_cache_req = bool(moe_dynamic_cache)
+        self._win32_job_handle: Optional[int] = None
         self.lock = threading.Lock()
 
         env = os.environ.copy()
@@ -1596,16 +1981,23 @@ class RDNADaemonClient:
             "--kv", kv_mode,
             "--pp-mode", pp_mode,
             "--max-ctx", str(max_ctx),
-            "--device", str(device),
+            "--device", self.device_spec,
             "--graph", "1" if use_graph else "0",
             "--fr-spec", "1" if self.use_fr_spec else "0",
         ]
+        if self.strict_device:
+            cmd.append("--strict-device")
         if mtp_path is not None:
             cmd.extend(["--mtp", str(mtp_path)])
         if dflash_path is not None:
             cmd.extend(["--dflash", str(dflash_path)])
         if self.cpu_embd:
             cmd.append("--cpu-embd")
+        if self.moe_cpu_experts_spec and self.moe_cpu_experts_spec != "0":
+            cmd.extend(["--moe-cpu-experts", self.moe_cpu_experts_spec])
+            cmd.extend(["--moe-cache", "1" if self.moe_dynamic_cache_req else "0"])
+        if self.moe_cpu_threads_req > 0:
+            cmd.extend(["--moe-cpu-threads", str(self.moe_cpu_threads_req)])
 
         self.proc = subprocess.Popen(
             cmd,
@@ -1615,6 +2007,7 @@ class RDNADaemonClient:
             bufsize=0,
             env=env,
         )
+        self._win32_job_handle = _attach_win32_kill_on_close_job(self.proc.pid)
         assert self.proc.stdin is not None and self.proc.stdout is not None
         self._in = self.proc.stdin
         self._out = self.proc.stdout
@@ -1639,6 +2032,12 @@ class RDNADaemonClient:
         self.has_ckpt_drop = bool(info["has_ckpt_drop"])
         self.has_cpu_embd = bool(info.get("has_cpu_embd", self.cpu_embd))
         self.has_dflash = bool(info.get("has_dflash", dflash_path is not None))
+        self.has_cpu_moe = bool(info.get("has_cpu_moe", False))
+        self.moe_dynamic_cache = bool(info.get("moe_dynamic_cache", False))
+        self.moe_gpu_experts = int(info.get("moe_gpu_experts", 0))
+        self.moe_cpu_experts = int(info.get("moe_cpu_experts", 0))
+        self.moe_cpu_threads = int(info.get("moe_cpu_threads", 0))
+        self.moe_cpu_isa = str(info.get("moe_cpu_isa", ""))
 
         # Prefix Cache bookkeeping:
         #   slots 0..3 = 4-slot LRU system-prompt cache (multi-locale zh/en/ja/custom!)
@@ -1699,6 +2098,10 @@ class RDNADaemonClient:
         raw = self._rpc(D_CMD_INFO)
         vals = struct.unpack("<8iQ", raw[:40])
         caps = struct.unpack("<I", raw[40:44])[0] if len(raw) >= 44 else 0
+        moe_gpu_exp, moe_cpu_exp, moe_cpu_th, moe_cpu_isa_id = (
+            struct.unpack("<4i", raw[44:60]) if len(raw) >= 60 else (0, 0, 0, 0)
+        )
+        has_cpu_moe = bool(caps & 32)
         return {
             "n_vocab": vals[0], "n_embd": vals[1], "n_layer": vals[2],
             "eos_id": vals[3], "eot_id": vals[4], "has_mtp": vals[5],
@@ -1709,15 +2112,28 @@ class RDNADaemonClient:
             "has_ckpt_drop": bool(caps & 4),
             "has_cpu_embd": bool(caps & 8),
             "has_dflash": bool(caps & 16),
+            "has_cpu_moe": has_cpu_moe,
+            "moe_dynamic_cache": bool(caps & 64),
+            "moe_gpu_experts": int(moe_gpu_exp),
+            "moe_cpu_experts": int(moe_cpu_exp),
+            "moe_cpu_threads": int(moe_cpu_th),
+            "moe_cpu_isa": _CPU_ISA_NAMES.get(int(moe_cpu_isa_id), "SCALAR") if has_cpu_moe else "",
         }
 
     def _est_ckpt_bytes(self, pos: int) -> int:
         # Conservative estimate of Host-RAM footprint (GDN + FA KV + optional MTP/DFlash KV)
         n_pages = (pos + 15) // 16 if pos > 0 else 0
-        fa_layers = max(1, self.n_layer // 4) + (1 if self.has_mtp else 0)
-        b_per_ht = 544 if self.kv_mode_id == 0 else (208 if self.kv_mode_id == 2 else 144)
-        # n_head_kv <= 4 across 0.8B/9B/27B
-        kv_bytes = fa_layers * n_pages * 16 * 4 * b_per_ht
+        if int(self.gdn_snap_bytes) == 0:
+            # All-FA models (e.g. MiniCPM5: 28 FA layers, n_head_kv=2, head_dim=128 Q8_0 -> 272 B/ht)
+            fa_layers = max(1, self.n_layer) + (1 if self.has_mtp else 0)
+            n_kv = max(1, int(getattr(self, "n_head_kv", 2) or 2))
+            b_per_ht = 272 if self.kv_mode_id == 0 else (208 if self.kv_mode_id == 2 else 144)
+            kv_bytes = fa_layers * n_pages * 16 * n_kv * b_per_ht
+        else:
+            fa_layers = max(1, self.n_layer // 4) + (1 if self.has_mtp else 0)
+            b_per_ht = 544 if self.kv_mode_id == 0 else (208 if self.kv_mode_id == 2 else 144)
+            # n_head_kv <= 4 across 0.8B/9B/27B
+            kv_bytes = fa_layers * n_pages * 16 * 4 * b_per_ht
         df_bytes = (6 * n_pages * 16 * 8 * 128 * 2 * 2) if getattr(self, "has_dflash", False) else 0
         return int(self.gdn_snap_bytes) + kv_bytes + df_bytes + self.n_embd * 4
 
@@ -1737,17 +2153,67 @@ class RDNADaemonClient:
         self.checkpoints.pop(slot, None)
         self._slot_lru.pop(slot, None)
 
-    def _evict_if_over_budget(self, incoming_bytes: int, protect_slot: int = -1) -> None:
+    def _main_sys_slots(self) -> Tuple[int, ...]:
+        if len(self._sys_slots) >= 2:
+            return self._sys_slots[: len(self._sys_slots) // 2]
+        return self._sys_slots
+
+    def _aux_sys_slots(self) -> Tuple[int, ...]:
+        if len(self._sys_slots) >= 2:
+            return self._sys_slots[len(self._sys_slots) // 2 :]
+        return ()
+
+    def _evict_if_over_budget(
+        self,
+        incoming_bytes: int,
+        protect_slot: int = -1,
+        allowed_victims: Optional[Tuple[int, ...]] = None,
+    ) -> bool:
+        """Evict LRU checkpoints until incoming_bytes fits under MAX_HOST_CKPT_BYTES.
+        When allowed_victims is provided (e.g. auxiliary jobs), eviction is strictly confined to
+        that pool and returns False without displacing chat state if the cap would still be crossed."""
         if not self.has_ckpt_drop:
-            return
-        while len(self._slot_lru) > 2:
+            if allowed_victims is None:
+                return True
+            cur_total = sum(self._slot_lru.values()) - self._slot_lru.get(protect_slot, 0)
+            return (cur_total + incoming_bytes) <= MAX_HOST_CKPT_BYTES
+        if allowed_victims is not None:
+            outside_pool = sum(
+                b for s, b in self._slot_lru.items() if s != protect_slot and s not in allowed_victims
+            )
+            if (outside_pool + incoming_bytes) > MAX_HOST_CKPT_BYTES:
+                return False
+        aux_slots = self._aux_sys_slots()
+        while True:
             cur_total = sum(self._slot_lru.values()) - self._slot_lru.get(protect_slot, 0)
             if (cur_total + incoming_bytes) <= MAX_HOST_CKPT_BYTES:
-                break
-            victim = next((s for s in self._slot_lru.keys() if s != protect_slot), None)
-            if victim is None:
-                break
-            self.cmd_ckpt_drop(victim)
+                return True
+            if allowed_victims is not None:
+                victim = next(
+                    (s for s in self._slot_lru.keys() if s != protect_slot and s in allowed_victims),
+                    None,
+                )
+                if victim is None:
+                    return False
+                self.cmd_ckpt_drop(victim)
+            else:
+                if len(self._slot_lru) <= 2:
+                    return True
+                # Evict auxiliary slots first, then turn slots, keeping core system slots (0, 1) last.
+                victim = next(
+                    (s for s in self._slot_lru.keys() if s != protect_slot and s in aux_slots),
+                    None,
+                )
+                if victim is None:
+                    victim = next(
+                        (s for s in self._slot_lru.keys() if s != protect_slot and s in self._turn_slots),
+                        None,
+                    )
+                if victim is None:
+                    victim = next((s for s in self._slot_lru.keys() if s != protect_slot), None)
+                if victim is None:
+                    return True
+                self.cmd_ckpt_drop(victim)
 
     def _pick_lru_slot(self, pool: Tuple[int, ...]) -> int:
         for s in pool:
@@ -1758,15 +2224,23 @@ class RDNADaemonClient:
                 return s
         return pool[0]
 
-    def cmd_ckpt_save(self, slot: int, tokens: List[int]) -> None:
+    def cmd_ckpt_save(
+        self,
+        slot: int,
+        tokens: List[int],
+        *,
+        allowed_victims: Optional[Tuple[int, ...]] = None,
+    ) -> bool:
         est_b = self._est_ckpt_bytes(len(tokens))
-        self._evict_if_over_budget(est_b, protect_slot=slot)
+        if not self._evict_if_over_budget(est_b, protect_slot=slot, allowed_victims=allowed_victims):
+            return False
         ok = struct.unpack("<i", self._rpc(D_CMD_CKPT_SAVE, struct.pack("<Ii", slot, len(tokens))))[0]
         if ok != 0:
             raise RuntimeError(f"Daemon D_CMD_CKPT_SAVE rejected (code={ok}, slot={slot}, pos={len(tokens)})")
         self.checkpoints[slot] = tuple(tokens)
         self._slot_lru[slot] = est_b
         self._slot_lru.move_to_end(slot)
+        return True
 
     def cmd_ckpt_restore(self, slot: int, pos: int) -> bool:
         ok = struct.unpack("<i", self._rpc(D_CMD_CKPT_RESTORE, struct.pack("<Ii", slot, pos)))[0]
@@ -2050,12 +2524,18 @@ class RDNADaemonClient:
                         stream.close()
                     except Exception:
                         pass
+            job_h = getattr(self, "_win32_job_handle", None)
+            if job_h is not None:
+                self._win32_job_handle = None
+                _close_win32_handle(job_h)
             if acquired:
                 self.lock.release()
 
 
 _XML_FUNC_OPEN_RE = re.compile(r"<function=([^\s>]+)>\r?\n")
 _XML_PARAM_OPEN_RE = re.compile(r"<parameter=([A-Za-z0-9_.\-]+)>\r?\n")
+_XML_MCPM_FUNC_OPEN_RE = re.compile(r'<function\s+name="([^"]+)">')
+_XML_MCPM_PARAM_OPEN_RE = re.compile(r'<param\s+name="([A-Za-z0-9_.\-]+)">')
 
 
 def _build_tool_param_modes(tools: List[Dict[str, Any]]) -> Dict[Tuple[Optional[str], str], str]:
@@ -2099,7 +2579,9 @@ class _PhraseRedirector:
         param_modes: Optional[Dict[Tuple[Optional[str], str], str]] = None,
         allow_plain_outside_tool_call: bool = False,
         root_json_mode: bool = False,
+        xml_style: str = "qwen35",
     ) -> None:
+        self.xml_style = xml_style
         self.replace_items: List[Tuple[str, str]] = sorted(
             replace_map.items(), key=lambda kv: (-len(kv[0]), kv[0])
         )
@@ -2337,9 +2819,32 @@ class _PhraseRedirector:
                     continue
                 if ch == ">" and self.xml_tail.endswith("</function>"):
                     _trim_tail(idx, len("</function>") - 1)
+                    if self.xml_style == "minicpm5":
+                        self.in_tool_call = False
                     self.active_xml_fn = None
                     self.xml_tail = ""
                     continue
+                if self.xml_style == "minicpm5" and ch == ">":
+                    m_fn = _XML_MCPM_FUNC_OPEN_RE.search(self.xml_tail)
+                    if m_fn is not None and m_fn.end() == len(self.xml_tail):
+                        _trim_tail(idx, m_fn.end() - m_fn.start() - 1)
+                        self.in_tool_call = True
+                        self.active_xml_fn = m_fn.group(1)
+                        self.xml_tail = ""
+                        continue
+                    m_open = _XML_MCPM_PARAM_OPEN_RE.search(self.xml_tail)
+                    if m_open is not None and m_open.end() == len(self.xml_tail):
+                        _trim_tail(idx, m_open.end() - m_open.start() - 1)
+                        self.in_tool_call = True
+                        self.active_xml_param = m_open.group(1)
+                        self.param_mode = self._lookup_param_mode(self.active_xml_param)
+                        self.json_stack = []
+                        self.json_in_str = False
+                        self.json_esc = False
+                        self.json_str_is_val = False
+                        self.json_key_buf = ""
+                        self.xml_tail = ""
+                        continue
                 if ch == "\n":
                     m_fn = _XML_FUNC_OPEN_RE.search(self.xml_tail)
                     if m_fn is not None and m_fn.end() == len(self.xml_tail):
@@ -2369,6 +2874,13 @@ class _PhraseRedirector:
                 _mark(idx, elig, False)
                 continue
 
+            if self.xml_style == "minicpm5" and self.param_mode in ("unknown", "raw", "json"):
+                if not self.json_stack and not self.json_in_str and "<![CDATA[".startswith(self.xml_tail):
+                    _mark(idx, False, False)
+                    if self.xml_tail == "<![CDATA[":
+                        self.xml_tail = ""
+                    continue
+
             if self.param_mode == "unknown":
                 if ch in " \t\r\n":
                     _mark(idx, False, False)
@@ -2379,10 +2891,14 @@ class _PhraseRedirector:
                     self.param_mode = "raw"
 
             if self.param_mode == "raw":
-                if ch == ">" and self.xml_tail.endswith("</parameter>"):
-                    _trim_tail(idx, len("</parameter>") - 1)
+                close_tag = "</param>" if self.xml_style == "minicpm5" else "</parameter>"
+                if ch == ">" and self.xml_tail.endswith(close_tag):
+                    _trim_tail(idx, len(close_tag) - 1)
                     self.active_xml_param = None
                     self.param_mode = "none"
+                    self.xml_tail = ""
+                elif self.xml_style == "minicpm5" and ch == ">" and self.xml_tail.endswith("]]>"):
+                    _trim_tail(idx, 2)
                     self.xml_tail = ""
                 else:
                     elig = (
@@ -2455,7 +2971,10 @@ class _PhraseRedirector:
                         self.json_str_is_val = False
                     else:
                         self.json_str_is_val = True
-                elif self.tools_active and ch == ">" and self.xml_tail.endswith("</parameter>"):
+                elif self.tools_active and ch == ">" and (
+                    self.xml_tail.endswith("</parameter>")
+                    or (self.xml_style == "minicpm5" and self.xml_tail.endswith("</param>"))
+                ):
                     self.active_xml_param = None
                     self.param_mode = "none"
                     self.json_stack = []
@@ -2548,6 +3067,13 @@ class _PhraseRedirector:
 class RDNAInferenceEngine:
     """High-level tokenizer + llguidance grammar + prefix cache + streaming generator."""
 
+    is_minicpm5: bool = False
+    xml_style: str = "qwen35"
+    mcpm_fn_open_id: Optional[int] = None
+    mcpm_fn_close_id: Optional[int] = None
+    mcpm_param_open_id: Optional[int] = None
+    mcpm_param_close_id: Optional[int] = None
+
     def __init__(
         self,
         daemon: RDNADaemonClient,
@@ -2559,12 +3085,20 @@ class RDNAInferenceEngine:
         self.daemon = daemon
         self.model_id = model_id
         self.tok = Qwen35GGUFTokenizer(model_path, fallback_gguf=vocab_fallback)
+        self.is_minicpm5: bool = bool(getattr(self.tok, "is_minicpm5", False))
+        self.xml_style: str = "minicpm5" if self.is_minicpm5 else "qwen35"
+        if getattr(self.tok, "n_head_kv", 0) > 0:
+            self.daemon.n_head_kv = self.tok.n_head_kv
 
         # Build fast byte table + llguidance LLTokenizer directly from GGUF metadata (0 HF downloads!)
         special_set = set(self.tok.special.values())
         self.special_set = special_set
         self.tool_call_start_id: Optional[int] = self.tok.special.get("<tool_call>")
         self.tool_call_end_id: Optional[int] = self.tok.special.get("</tool_call>")
+        self.mcpm_fn_open_id: Optional[int] = self.tok.special.get("<function")
+        self.mcpm_fn_close_id: Optional[int] = self.tok.special.get("</function>")
+        self.mcpm_param_open_id: Optional[int] = self.tok.special.get("<param")
+        self.mcpm_param_close_id: Optional[int] = self.tok.special.get("</param>")
         self.think_start_id: Optional[int] = self.tok.special.get("<think>")
         self.think_end_id: Optional[int] = self.tok.special.get("</think>")
         self.id_to_bytes: List[bytes] = []
@@ -2576,7 +3110,7 @@ class RDNAInferenceEngine:
 
         class _GTok:
             def __init__(self, outer: RDNAInferenceEngine) -> None:
-                self.eos_token_id = outer.tok.eos_id
+                self.eos_token_id = getattr(outer.tok, "chat_eos_id", outer.tok.eos_id)
                 self.bos_token_id = None
                 self.tokens = outer.id_to_bytes
                 self.special_token_ids = sorted(outer.special_set)
@@ -2587,7 +3121,7 @@ class RDNAInferenceEngine:
                 # Pure ordinary BPE (never split into special token IDs during byte-sequence encoding)
                 ids: List[int] = []
                 tok = self._outer.tok
-                for ch in qwen35_pretokenize(s):
+                for ch in tok.pretokenize(s):
                     u = "".join(tok.b2u[b] for b in ch.encode("utf-8"))
                     for piece in tok._bpe(u):
                         if piece in tok.tok2id:
@@ -2597,7 +3131,19 @@ class RDNAInferenceEngine:
         self._gtok = _GTok(self)
         self.ltok = llguidance.LLTokenizer(llguidance.TokenizerWrapper(self._gtok))
         self._grammar_cache_lock = threading.Lock()
-        self._grammar_cache: "collections.OrderedDict[Tuple[str, str], str]" = collections.OrderedDict()
+        self._grammar_cache: "collections.OrderedDict[Tuple[str, str], llguidance.LLMatcher]" = collections.OrderedDict()
+        self._sys_tok_cache_lock = threading.Lock()
+        self._sys_tok_cache: "collections.OrderedDict[str, Tuple[int, ...]]" = collections.OrderedDict()
+        # Safe split invariant: encode(A + B, add_bos=True) == encode(A, add_bos=True) + encode(B, add_bos=False)
+        # whenever A ends with '\n', B starts with '<|im_start|>', and no special token spans '\n<' or extends '<|im_start|>'.
+        self._im_start_boundary_safe: bool = (
+            ("<|im_start|>" in self.tok.special)
+            and (getattr(self.tok, "_sp_re", None) is not None)
+            and not any(
+                ("\n<" in sp) or (sp != "<|im_start|>" and ("<|im_start|>" in sp))
+                for sp in self.tok.special
+            )
+        )
         self._phrase_rules_lock = threading.Lock()
         self._phrase_rules_path: Optional[Path] = phrase_rules_path
         self._phrase_rules_sig: Optional[Tuple[int, int]] = None
@@ -2902,7 +3448,7 @@ class RDNAInferenceEngine:
                 variants = (lit, "\n" + lit, " " + lit, '"' + lit) if len(lit) <= 24 else (lit,)
                 stop_extra = False
                 for v in variants:
-                    for tid in self.tok.encode(v):
+                    for tid in self._tok_encode(v, add_bos=False):
                         if _add_tid(tid):
                             stop_extra = True
                             break
@@ -2928,11 +3474,13 @@ class RDNAInferenceEngine:
 
     def compile_grammar(self, kind: str, spec: str) -> llguidance.LLMatcher:
         key = (kind, spec)
+        m: Optional[llguidance.LLMatcher] = None
         with self._grammar_cache_lock:
-            ir = self._grammar_cache.get(key)
-            if ir is not None:
+            base_m = self._grammar_cache.get(key)
+            if base_m is not None:
                 self._grammar_cache.move_to_end(key)
-        if ir is None:
+                m = base_m.deep_copy()
+        if m is None:
             try:
                 if kind == "json_schema":
                     spec_eff = spec
@@ -2958,63 +3506,124 @@ class RDNAInferenceEngine:
                 raise
             except Exception as exc:
                 raise ValueError(f"Invalid {kind} grammar: {type(exc).__name__}") from exc
+            tmpl = llguidance.LLMatcher(self.ltok, ir)
+            if tmpl.is_error():
+                raise ValueError(f"Invalid {kind} grammar: {tmpl.get_error()}")
             with self._grammar_cache_lock:
-                self._grammar_cache[key] = ir
-                self._grammar_cache.move_to_end(key)
-                while len(self._grammar_cache) > 128:
-                    self._grammar_cache.popitem(last=False)
-        m = llguidance.LLMatcher(self.ltok, ir)
+                existing = self._grammar_cache.get(key)
+                if existing is not None:
+                    self._grammar_cache.move_to_end(key)
+                    m = existing.deep_copy()
+                else:
+                    self._grammar_cache[key] = tmpl
+                    self._grammar_cache.move_to_end(key)
+                    while len(self._grammar_cache) > 64:
+                        self._grammar_cache.popitem(last=False)
+                    m = tmpl.deep_copy()
         if m.is_error():
             raise ValueError(f"Invalid {kind} grammar: {m.get_error()}")
         return _CachedLLMatcher(m)
 
+    def _tok_encode(self, text: str, *, add_bos: bool = True) -> List[int]:
+        if not add_bos and getattr(self.tok, "add_bos_token", False):
+            return self.tok.encode(text, add_bos=False)
+        return self.tok.encode(text)
+
     @staticmethod
-    def format_chat_messages(
+    def format_chat_messages_with_cuts(
         messages: List[Dict[str, Any]],
         enable_thinking: bool = False,
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice_mode: str = "auto",
-    ) -> Tuple[str, int]:
-        """Format OpenAI messages + tools into official Qwen3.5/3.8 ChatML.
-        Returns (full_prompt, system_prefix_char_end)."""
+        xml_style: str = "qwen35",
+    ) -> Tuple[str, int, int]:
+        """Format OpenAI messages + tools into official Qwen3.5/3.8 or MiniCPM5 ChatML.
+        Returns (full_prompt, system_prefix_char_end, history_prefix_char_end).
+
+        history_prefix_char_end marks the exact boundary right before the active turn's
+        trailing user / tool-call exchange (so multi-turn history up to the last completed
+        plain assistant turn stays byte-identical across turns and multi-hop tool calls)."""
+        is_mcpm = (xml_style == "minicpm5")
         parts: List[str] = []
+        char_len = 0
+
+        def _append(chunk: str) -> None:
+            nonlocal char_len
+            parts.append(chunk)
+            char_len += len(chunk)
+
+        if is_mcpm:
+            _append("<s>")
         sys_end_char = 0
+        hist_end_char = 0
         use_tools = bool(tools) and (tool_choice_mode != "none")
         has_first_sys = bool(messages) and (messages[0].get("role") == "system")
 
         if use_tools:
-            sys_parts = [
-                "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>"
-            ]
-            for tool in (tools or []):
-                sys_parts.append("\n" + json.dumps(tool, ensure_ascii=False))
-            sys_parts.append("\n</tools>")
-            sys_parts.append(_QWEN_TOOL_INSTRUCTIONS)
-            if has_first_sys:
-                first_sys_txt = _render_msg_content(messages[0].get("content")).strip()
-                if first_sys_txt:
-                    sys_parts.append("\n\n" + first_sys_txt)
-            sys_parts.append("<|im_end|>\n")
-            sys_block = "".join(sys_parts)
-            parts.append(sys_block)
-            sys_end_char = len(sys_block)
+            if is_mcpm:
+                tdef_parts = [
+                    "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>"
+                ]
+                for tool in (tools or []):
+                    tdef_parts.append("\n" + json.dumps(tool, ensure_ascii=False))
+                tdef_parts.append(_MINICPM5_TOOL_INSTRUCTIONS)
+                tool_defs = "".join(tdef_parts)
+                if has_first_sys:
+                    first_sys_txt = _render_msg_content(messages[0].get("content"))
+                    if "<tool_def_sep>" in first_sys_txt:
+                        sys_inner = first_sys_txt.replace("<tool_def_sep>", tool_defs)
+                    else:
+                        first_strip = first_sys_txt.strip()
+                        sys_inner = f"{first_strip}\n\n{tool_defs}" if first_strip else tool_defs
+                else:
+                    sys_inner = tool_defs
+                _append(f"<|im_start|>system\n{sys_inner}<|im_end|>\n")
+            else:
+                sys_parts = [
+                    "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>"
+                ]
+                for tool in (tools or []):
+                    sys_parts.append("\n" + json.dumps(tool, ensure_ascii=False))
+                sys_parts.append("\n</tools>")
+                sys_parts.append(_QWEN_TOOL_INSTRUCTIONS)
+                if has_first_sys:
+                    first_sys_txt = _render_msg_content(messages[0].get("content")).strip()
+                    if first_sys_txt:
+                        sys_parts.append("\n\n" + first_sys_txt)
+                sys_parts.append("<|im_end|>\n")
+                _append("".join(sys_parts))
+            sys_end_char = char_len
         elif has_first_sys:
             first_sys_txt = _render_msg_content(messages[0].get("content")).strip()
-            sys_block = f"<|im_start|>system\n{first_sys_txt}<|im_end|>\n"
-            parts.append(sys_block)
-            sys_end_char = len(sys_block)
+            _append(f"<|im_start|>system\n{first_sys_txt}<|im_end|>\n")
+            sys_end_char = char_len
 
         n_msg = len(messages)
+        # Walk back past the active turn's trailing user / tool / assistant(tool_calls) messages
+        # so every hop of a turn shares the exact same immutable history checkpoint boundary.
+        hist_cut_idx = n_msg
+        while hist_cut_idx > 0:
+            prev_m = messages[hist_cut_idx - 1]
+            prev_r = prev_m.get("role", "user")
+            if prev_r in ("user", "tool"):
+                hist_cut_idx -= 1
+            elif prev_r == "assistant" and isinstance(prev_m.get("tool_calls"), list) and prev_m["tool_calls"]:
+                hist_cut_idx -= 1
+            else:
+                break
+
         for idx, msg in enumerate(messages):
+            if idx == hist_cut_idx and hist_cut_idx < n_msg and char_len > sys_end_char:
+                hist_end_char = char_len
             role = msg.get("role", "user")
             if idx == 0 and role == "system":
                 continue
             content = _render_msg_content(msg.get("content")).strip()
 
             if role == "system":
-                parts.append(f"<|im_start|>system\n{content}<|im_end|>\n")
+                _append(f"<|im_start|>system\n{content}<|im_end|>\n")
             elif role == "user":
-                parts.append(f"<|im_start|>user\n{content}<|im_end|>\n")
+                _append(f"<|im_start|>user\n{content}<|im_end|>\n")
             elif role == "assistant":
                 rc = ""
                 if isinstance(msg.get("reasoning_content"), str):
@@ -3025,7 +3634,7 @@ class RDNAInferenceEngine:
 
                 if rc:
                     asst = f"<|im_start|>assistant\n<think>\n{rc}\n</think>\n\n{content}"
-                elif not enable_thinking:
+                elif (not enable_thinking) or is_mcpm:
                     # Keep <think>\n\n</think>\n\n uniform across history & generation prompt for 100% prefix-cache hit!
                     asst = f"<|im_start|>assistant\n<think>\n\n</think>\n\n{content}"
                 else:
@@ -3052,16 +3661,24 @@ class RDNAInferenceEngine:
                         else:
                             parsed_args = {}
 
-                        lines = [f"<tool_call>\n<function={fn_name}>\n"]
-                        if isinstance(parsed_args, dict):
-                            for k, v in parsed_args.items():
-                                lines.append(f"<parameter={k}>\n{_format_xml_param_value(v)}\n</parameter>\n")
-                        lines.append("</function>\n</tool_call>")
-                        prefix_sep = ("\n\n" if content else "") if tc_i == 0 else "\n"
+                        if is_mcpm:
+                            lines = [f'<function name="{fn_name}">']
+                            if isinstance(parsed_args, dict):
+                                for k, v in parsed_args.items():
+                                    lines.append(f'<param name="{k}">{_format_minicpm5_param_value(v)}</param>')
+                            lines.append("</function>")
+                            prefix_sep = ("\n" if content else "") if tc_i == 0 else "\n"
+                        else:
+                            lines = [f"<tool_call>\n<function={fn_name}>\n"]
+                            if isinstance(parsed_args, dict):
+                                for k, v in parsed_args.items():
+                                    lines.append(f"<parameter={k}>\n{_format_xml_param_value(v)}\n</parameter>\n")
+                            lines.append("</function>\n</tool_call>")
+                            prefix_sep = ("\n\n" if content else "") if tc_i == 0 else "\n"
                         tc_blocks.append(prefix_sep + "".join(lines))
                     asst += "".join(tc_blocks)
                 asst += "<|im_end|>\n"
-                parts.append(asst)
+                _append(asst)
             elif role == "tool":
                 prev_is_tool = (idx > 0 and messages[idx - 1].get("role") == "tool")
                 next_is_tool = (idx + 1 < n_msg and messages[idx + 1].get("role") == "tool")
@@ -3071,18 +3688,119 @@ class RDNAInferenceEngine:
                 blk += f"\n<tool_response>\n{content}\n</tool_response>"
                 if not next_is_tool:
                     blk += "<|im_end|>\n"
-                parts.append(blk)
+                _append(blk)
             else:
-                parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+                _append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
 
         if enable_thinking:
-            parts.append("<|im_start|>assistant\n<think>\n")
+            _append("<|im_start|>assistant\n<think>\n")
         else:
-            parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-        return "".join(parts), sys_end_char
+            _append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        return "".join(parts), sys_end_char, hist_end_char
+
+    @staticmethod
+    def format_chat_messages(
+        messages: List[Dict[str, Any]],
+        enable_thinking: bool = False,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice_mode: str = "auto",
+        xml_style: str = "qwen35",
+    ) -> Tuple[str, int]:
+        """Format OpenAI messages + tools into official Qwen3.5/3.8 or MiniCPM5 ChatML.
+        Returns (full_prompt, system_prefix_char_end)."""
+        full_prompt, sys_end_char, _ = RDNAInferenceEngine.format_chat_messages_with_cuts(
+            messages,
+            enable_thinking=enable_thinking,
+            tools=tools,
+            tool_choice_mode=tool_choice_mode,
+            xml_style=xml_style,
+        )
+        return full_prompt, sys_end_char
+
+    def _encode_prompt_with_cuts(
+        self, prompt_text: str, sys_end_char: int = 0, hist_end_char: int = 0
+    ) -> Tuple[List[int], int, int]:
+        """Single-pass exact tokenization returning (prompt_ids, sys_prefix_len, hist_prefix_len).
+        When char cuts sit directly before a <|im_start|> special-token boundary (Qwen3.5/MiniCPM5 ChatML),
+        encoding disjoint segments avoids redundant re-tokenization, caches the immutable system prefix
+        in a 16-slot LRU, and guarantees identical IDs."""
+        n_txt = len(prompt_text)
+        s_cut = sys_end_char if 0 < sys_end_char < n_txt else 0
+        h_cut = hist_end_char if (0 < hist_end_char < n_txt and hist_end_char > s_cut) else 0
+        boundary_safe = getattr(self, "_im_start_boundary_safe", True)
+
+        def _is_special_boundary(pos: int) -> bool:
+            if pos == 0:
+                return True
+            return (
+                boundary_safe
+                and prompt_text[pos - 1] == "\n"
+                and prompt_text.startswith("<|im_start|>", pos)
+            )
+
+        if (s_cut or h_cut) and _is_special_boundary(s_cut) and _is_special_boundary(h_cut):
+            p_ids: List[int] = []
+            s_len = 0
+            h_len = 0
+            prev = 0
+            if s_cut:
+                sys_text = prompt_text[prev:s_cut]
+                sys_cache = getattr(self, "_sys_tok_cache", None)
+                sys_lock = getattr(self, "_sys_tok_cache_lock", None)
+                sys_ids: Optional[Tuple[int, ...]] = None
+                if sys_cache is not None and sys_lock is not None:
+                    with sys_lock:
+                        sys_ids = sys_cache.get(sys_text)
+                        if sys_ids is not None:
+                            sys_cache.move_to_end(sys_text)
+                if sys_ids is None:
+                    enc_sys = self._tok_encode(sys_text, add_bos=True)
+                    if sys_cache is not None and sys_lock is not None:
+                        sys_ids = tuple(enc_sys)
+                        with sys_lock:
+                            sys_cache[sys_text] = sys_ids
+                            sys_cache.move_to_end(sys_text)
+                            while len(sys_cache) > 16:
+                                sys_cache.popitem(last=False)
+                        p_ids.extend(sys_ids)
+                    else:
+                        p_ids.extend(enc_sys)
+                else:
+                    p_ids.extend(sys_ids)
+                s_len = len(p_ids)
+                prev = s_cut
+            if h_cut:
+                p_ids.extend(self._tok_encode(prompt_text[prev:h_cut], add_bos=(prev == 0)))
+                h_len = len(p_ids)
+                prev = h_cut
+            if prev < n_txt:
+                p_ids.extend(self._tok_encode(prompt_text[prev:], add_bos=(prev == 0)))
+            return p_ids, s_len, h_len
+
+        p_ids = self._tok_encode(prompt_text, add_bos=True)
+        s_len = 0
+        h_len = 0
+        if s_cut:
+            s_ids = self._tok_encode(prompt_text[:s_cut], add_bos=True)
+            if p_ids[: len(s_ids)] == s_ids:
+                s_len = len(s_ids)
+        if h_cut:
+            h_ids = self._tok_encode(prompt_text[:h_cut], add_bos=True)
+            if len(h_ids) > s_len and p_ids[: len(h_ids)] == h_ids:
+                h_len = len(h_ids)
+        return p_ids, s_len, h_len
+
+    def encode_prompt_with_sys_prefix(self, prompt_text: str, sys_end: int) -> Tuple[List[int], int]:
+        p_ids, s_len, _ = self._encode_prompt_with_cuts(prompt_text, sys_end, 0)
+        return p_ids, s_len
 
     def _prepare_prefix_and_prefill(
-        self, prompt_ids: List[int], sys_prefix_len: int = 0
+        self,
+        prompt_ids: List[int],
+        sys_prefix_len: int = 0,
+        hist_prefix_len: int = 0,
+        *,
+        auxiliary: bool = False,
     ) -> Tuple[int, float]:
         """Reuse longest valid Host-RAM checkpoint (8-slot LRU with full FA+MTP KV!), prefill ONLY delta tokens!"""
         d = self.daemon
@@ -3122,41 +3840,58 @@ class RDNAInferenceEngine:
             if not d.has_full_kv_ckpt:
                 for s_id in [k for k, v in d.checkpoints.items() if len(v) > best_pos]:
                     del d.checkpoints[s_id]
-            # If this request has a longer uncached system prompt (>=64 toks), save it into a system slot too!
-            if d.has_full_kv_ckpt and 64 <= sys_prefix_len < len(prompt_ids) and sys_prefix_len > best_pos:
-                sys_tup = tuple(prompt_ids[:sys_prefix_len])
-                if sys_tup not in d.checkpoints.values():
-                    total_pp_ms += d.cmd_prefill(
-                        best_pos, prompt_ids[best_pos:sys_prefix_len],
-                        compute_last_logits=False, warm_mtp=d.has_mtp, has_prev_h=True,
-                    )
-                    sys_slot = d._pick_lru_slot(d._sys_slots)
-                    d.cmd_ckpt_save(sys_slot, prompt_ids[:sys_prefix_len])
-                    total_pp_ms += d.cmd_prefill(
-                        sys_prefix_len, prompt_ids[sys_prefix_len:],
-                        compute_last_logits=True, warm_mtp=d.has_mtp, has_prev_h=True,
-                    )
-                else:
-                    total_pp_ms += d.cmd_prefill(
-                        best_pos, prompt_ids[best_pos:],
-                        compute_last_logits=True, warm_mtp=d.has_mtp, has_prev_h=True,
-                    )
-            else:
-                delta = prompt_ids[best_pos:]
-                total_pp_ms += d.cmd_prefill(best_pos, delta, compute_last_logits=True, warm_mtp=d.has_mtp, has_prev_h=True)
-            d.active_tokens = list(prompt_ids)
         else:
             d.cmd_reset(clear_ckpts=not d.has_full_kv_ckpt)
-            # Automatically pin system prompt checkpoint (LRU slots 0..3 when full KV ckpt, else slot 0)
-            if 64 <= sys_prefix_len < len(prompt_ids):
-                total_pp_ms += d.cmd_prefill(0, prompt_ids[:sys_prefix_len], compute_last_logits=False, warm_mtp=d.has_mtp, has_prev_h=False)
-                sys_slot = d._pick_lru_slot(d._sys_slots) if d.has_full_kv_ckpt else 0
-                d.cmd_ckpt_save(sys_slot, prompt_ids[:sys_prefix_len])
-                total_pp_ms += d.cmd_prefill(sys_prefix_len, prompt_ids[sys_prefix_len:], compute_last_logits=True, warm_mtp=d.has_mtp, has_prev_h=True)
-            else:
-                total_pp_ms += d.cmd_prefill(0, prompt_ids, compute_last_logits=True, warm_mtp=d.has_mtp, has_prev_h=False)
-            d.active_tokens = list(prompt_ids)
 
+        cur_pos = best_pos if restored else 0
+        has_prev_h = restored
+        cuts: List[Tuple[int, Tuple[int, ...], Optional[Tuple[int, ...]]]] = []
+        existing_ckpts = set(d.checkpoints.values()) if d.has_full_kv_ckpt else set()
+
+        if d.has_full_kv_ckpt:
+            if 64 <= sys_prefix_len < len(prompt_ids) and sys_prefix_len > cur_pos:
+                if tuple(prompt_ids[:sys_prefix_len]) not in existing_ckpts:
+                    # Strictly disjoint pools: main chat owns _main_sys_slots() (0, 1) and
+                    # _turn_slots (4..7); explicit auxiliary jobs own _aux_sys_slots() (2, 3)
+                    # with budget eviction confined strictly to that pool.
+                    if auxiliary:
+                        aux_pool = d._aux_sys_slots()
+                        if aux_pool:
+                            cuts.append((sys_prefix_len, aux_pool, aux_pool))
+                    else:
+                        cuts.append((sys_prefix_len, d._main_sys_slots(), None))
+            if (
+                not auxiliary
+                and hist_prefix_len >= max(sys_prefix_len + 32, 64)
+                and hist_prefix_len < len(prompt_ids)
+                and hist_prefix_len > cur_pos
+            ):
+                if tuple(prompt_ids[:hist_prefix_len]) not in existing_ckpts:
+                    cuts.append((hist_prefix_len, d._turn_slots, None))
+        elif not restored and not auxiliary and 64 <= sys_prefix_len < len(prompt_ids):
+            cuts.append((sys_prefix_len, (0,), None))
+
+        for cut_pos, pool, allowed_victims in cuts:
+            total_pp_ms += d.cmd_prefill(
+                cur_pos,
+                prompt_ids[cur_pos:cut_pos],
+                compute_last_logits=False,
+                warm_mtp=d.has_mtp,
+                has_prev_h=has_prev_h,
+            )
+            slot = d._pick_lru_slot(pool) if d.has_full_kv_ckpt else 0
+            d.cmd_ckpt_save(slot, prompt_ids[:cut_pos], allowed_victims=allowed_victims)
+            cur_pos = cut_pos
+            has_prev_h = True
+
+        total_pp_ms += d.cmd_prefill(
+            cur_pos,
+            prompt_ids[cur_pos:],
+            compute_last_logits=True,
+            warm_mtp=d.has_mtp,
+            has_prev_h=has_prev_h,
+        )
+        d.active_tokens = list(prompt_ids)
         return cached_toks, total_pp_ms
 
     def _save_turn_checkpoint(self, tokens: List[int]) -> None:
@@ -3201,22 +3936,44 @@ class RDNAInferenceEngine:
         enable_thinking: bool = False,
         prompt_ids: Optional[List[int]] = None,
         sys_prefix_len: Optional[int] = None,
+        hist_end_char: int = 0,
+        hist_prefix_len: Optional[int] = None,
         precompiled_matcher: Optional[llguidance.LLMatcher] = None,
         tool_param_modes: Optional[Dict[Tuple[Optional[str], str], str]] = None,
         allow_plain_outside_tool_call: bool = False,
         root_json_mode: bool = False,
+        auxiliary_cache: bool = False,
     ) -> Iterator[Dict[str, Any]]:
         """Yields incremental dicts: {'type':'delta','text':...} and final {'type':'done', ...}."""
         if cancel_ev is not None and cancel_ev.is_set():
             return
         if prompt_ids is None:
-            prompt_ids = self.tok.encode(prompt_text)
+            enc_ids, enc_sys_len, enc_hist_len = self._encode_prompt_with_cuts(
+                prompt_text, sys_end_char, hist_end_char
+            )
+            prompt_ids = enc_ids
+            if sys_prefix_len is None:
+                sys_prefix_len = enc_sys_len
+            if hist_prefix_len is None:
+                hist_prefix_len = enc_hist_len
         else:
             prompt_ids = list(prompt_ids)
+            if sys_prefix_len is None:
+                if 0 < sys_end_char < len(prompt_text):
+                    s_ids = self.tok.encode(prompt_text[:sys_end_char])
+                    sys_prefix_len = len(s_ids) if prompt_ids[: len(s_ids)] == s_ids else 0
+                else:
+                    sys_prefix_len = 0
+            if hist_prefix_len is None:
+                if 0 < hist_end_char < len(prompt_text) and hist_end_char > sys_end_char:
+                    h_ids = self.tok.encode(prompt_text[:hist_end_char])
+                    hist_prefix_len = (
+                        len(h_ids) if (len(h_ids) > sys_prefix_len and prompt_ids[: len(h_ids)] == h_ids) else 0
+                    )
+                else:
+                    hist_prefix_len = 0
         if not prompt_ids:
             prompt_ids = [1]
-        if sys_prefix_len is None:
-            sys_prefix_len = len(self.tok.encode(prompt_text[:sys_end_char])) if sys_end_char > 0 else 0
 
         if len(prompt_ids) + 16 > self.daemon.max_ctx_toks:
             raise ValueError(
@@ -3272,6 +4029,7 @@ class RDNAInferenceEngine:
                 param_modes=tool_param_modes,
                 allow_plain_outside_tool_call=allow_plain_outside_tool_call,
                 root_json_mode=root_json_mode,
+                xml_style=self.xml_style,
             )
 
         def decode_token_text(tid: int) -> str:
@@ -3348,7 +4106,9 @@ class RDNAInferenceEngine:
             d = self.daemon
             if d.has_mtp and use_mtp and self._fr_profiles:
                 self._sync_draft_tiles_for_request(prompt_text, prompt_ids, grammar_spec)
-            cached_toks, pp_ms = self._prepare_prefix_and_prefill(prompt_ids, sys_prefix_len)
+            cached_toks, pp_ms = self._prepare_prefix_and_prefill(
+                prompt_ids, sys_prefix_len, hist_prefix_len, auxiliary=auxiliary_cache
+            )
             trunk_pos = len(prompt_ids)
             committed_tokens = list(prompt_ids)
             active_mtp = d.has_mtp and use_mtp and (redir is None)
@@ -4788,7 +5548,7 @@ class RDNAInferenceEngine:
 
             gen_ms = (time.perf_counter() - t_gen0) * 1000.0
             if not cancelled:
-                if ((not d.has_mtp) or active_mtp) and (not dflash_truncated_stop):
+                if ((not d.has_mtp) or active_mtp) and (not auxiliary_cache) and (not dflash_truncated_stop):
                     self._save_turn_checkpoint(committed_tokens)
             else:
                 return
@@ -4847,6 +5607,19 @@ def _extract_grammar(body: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]
         if rtype == "text":
             return None, None
         if rtype == "json_object":
+            if "schema" in rf and rf["schema"] is not None:
+                schema = rf["schema"]
+                if isinstance(schema, str):
+                    try:
+                        parsed = json.loads(schema)
+                    except Exception as exc:
+                        raise ValueError(f"Invalid JSON in response_format.schema: {type(exc).__name__}") from exc
+                    if not isinstance(parsed, dict):
+                        raise ValueError("Invalid parameter 'response_format.schema': expected JSON object")
+                    return "json_schema", schema
+                if not isinstance(schema, dict):
+                    raise ValueError("Invalid parameter 'response_format.schema': expected JSON object")
+                return "json_schema", json.dumps(schema, ensure_ascii=False)
             return "json_schema", json.dumps({"type": "object"})
         if rtype == "json_schema":
             if "json_schema" in rf:
@@ -4998,7 +5771,7 @@ def _parse_opt_bool(body: Dict[str, Any], key: str, default: bool) -> bool:
     return val
 
 
-SERVER_VERSION = "2.17.0"
+SERVER_VERSION = "2.18.2"
 
 
 def create_app(
@@ -5006,10 +5779,47 @@ def create_app(
     embed_engine: Optional[Any] = None,
     embed_model_id: str = "",
 ) -> FastAPI:
+    import hashlib
+    import hmac
+
     app = FastAPI(title="RDNA-QuantKit OpenAI Server", version=SERVER_VERSION)
-    app.add_middleware(
-        CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
-    )
+    api_key = os.environ.get("RDNA_API_KEY", "").strip()
+    instance_id = os.environ.get("RDNA_INSTANCE_ID", "").strip()
+    if not api_key:
+        app.add_middleware(
+            CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+        )
+    if api_key or instance_id:
+        expected_auth = f"Bearer {api_key}" if api_key else ""
+
+        @app.middleware("http")
+        async def _rdna_mutual_auth(request: Request, call_next):
+            if api_key and instance_id and request.method == "GET" and request.url.path == "/v1/rdna-proof":
+                nonce = request.headers.get("x-rdna-nonce", "").strip()
+                if not (16 <= len(nonce) <= 128) or not nonce.isascii():
+                    return JSONResponse(status_code=400, content={"error": {"type": "invalid_request_error", "message": "Invalid nonce"}})
+                proof = hmac.new(
+                    api_key.encode("utf-8"),
+                    f"{instance_id}:{nonce}".encode("utf-8"),
+                    hashlib.sha256,
+                ).hexdigest()
+                return JSONResponse(
+                    status_code=200,
+                    content={"ok": True},
+                    headers={"X-RDNA-Instance": instance_id, "X-RDNA-Proof": proof},
+                )
+            if expected_auth:
+                provided = request.headers.get("authorization", "")
+                if not hmac.compare_digest(provided, expected_auth):
+                    return JSONResponse(
+                        status_code=401,
+                        content={"error": {"type": "authentication_error", "message": "Unauthorized"}},
+                    )
+            response = await call_next(request)
+            if instance_id:
+                response.headers["X-RDNA-Instance"] = instance_id
+            return response
+
     resolved_embed_id = embed_model_id or (
         Path(getattr(embed_engine, "remb_path", "cpu-embedding")).stem if embed_engine is not None else ""
     )
@@ -5039,7 +5849,7 @@ def create_app(
         embed_info: Dict[str, Any] = {"enabled": False}
         if embed_engine is not None:
             try:
-                ei = embed_engine.info()
+                ei = await asyncio.to_thread(embed_engine.info)
                 embed_info = {
                     "enabled": True,
                     "model": resolved_embed_id,
@@ -5056,6 +5866,14 @@ def create_app(
             "version": SERVER_VERSION,
             "model": engine.model_id,
             "cpu_embd": bool(getattr(engine.daemon, "has_cpu_embd", False)),
+            "moe_cpu": {
+                "enabled": bool(getattr(engine.daemon, "has_cpu_moe", False)),
+                "dynamic_cache": bool(getattr(engine.daemon, "moe_dynamic_cache", False)),
+                "gpu_experts": int(getattr(engine.daemon, "moe_gpu_experts", 0)),
+                "cpu_experts": int(getattr(engine.daemon, "moe_cpu_experts", 0)),
+                "threads": int(getattr(engine.daemon, "moe_cpu_threads", 0)),
+                "isa": str(getattr(engine.daemon, "moe_cpu_isa", "")),
+            },
             "mtp": engine.daemon.has_mtp,
             "mtp_k": engine.daemon.mtp_k if engine.daemon.has_mtp else 1,
             "fr_spec": bool(engine.daemon.use_fr_spec and engine.daemon.has_mtp),
@@ -5151,11 +5969,13 @@ def create_app(
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
             tools_active = bool(tools) and (tc_mode != "none")
-            prompt_text, sys_end = engine.format_chat_messages(
+            engine_xml_style = getattr(engine, "xml_style", "qwen35")
+            prompt_text, sys_end, hist_end = engine.format_chat_messages_with_cuts(
                 messages,
                 enable_thinking=enable_thinking,
                 tools=tools if tools_active else None,
                 tool_choice_mode=tc_mode,
+                xml_style=engine_xml_style,
             )
         else:
             prompt_raw = body.get("prompt")
@@ -5163,9 +5983,12 @@ def create_app(
                 raise HTTPException(status_code=400, detail="Invalid parameter 'prompt': expected string")
             prompt_text = prompt_raw
             sys_end = 0
+            hist_end = 0
+            engine_xml_style = getattr(engine, "xml_style", "qwen35")
 
         # Resolve customizable phrase ban / tag-replacement rules (per-request overrides server rules)
-        if "phrase_rules" in body:
+        explicit_phrase_rules = "phrase_rules" in body
+        if explicit_phrase_rules:
             try:
                 eff_phrase_rules = normalize_phrase_rules(body.get("phrase_rules"))
             except ValueError as e:
@@ -5196,6 +6019,12 @@ def create_app(
                     think_end_id=engine.think_end_id,
                     ban_phrases=eff_ban,
                     ban_fields=eff_fields,
+                    strict_ban_bounds=explicit_phrase_rules,
+                    xml_style=engine_xml_style,
+                    fn_open_id=getattr(engine, "mcpm_fn_open_id", None),
+                    fn_close_id=getattr(engine, "mcpm_fn_close_id", None),
+                    param_open_id=getattr(engine, "mcpm_param_open_id", None),
+                    param_close_id=getattr(engine, "mcpm_param_close_id", None),
                 )
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
@@ -5213,13 +6042,21 @@ def create_app(
                     ban_phrases=eff_ban,
                     ban_fields=eff_fields,
                     apply_to_plain_text=eff_phrase_rules["apply_to_plain_text"],
+                    strict_ban_bounds=explicit_phrase_rules,
+                    xml_style=engine_xml_style,
+                    fn_open_id=getattr(engine, "mcpm_fn_open_id", None),
+                    fn_close_id=getattr(engine, "mcpm_fn_close_id", None),
+                    param_open_id=getattr(engine, "mcpm_param_open_id", None),
+                    param_close_id=getattr(engine, "mcpm_param_close_id", None),
                 )
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
         elif g_kind == "json_schema" and g_spec and eff_ban:
             try:
                 schema_obj = json.loads(g_spec)
-                js_ban_lark = build_json_schema_ban_lark(schema_obj, eff_ban, eff_fields)
+                js_ban_lark = build_json_schema_ban_lark(
+                    schema_obj, eff_ban, eff_fields, strict_ban_bounds=explicit_phrase_rules
+                )
                 if js_ban_lark is not None:
                     g_kind = "lark"
                     g_spec = js_ban_lark
@@ -5235,10 +6072,20 @@ def create_app(
 
         vis_specials: Set[int] = set()
         if tools_active:
-            if engine.tool_call_start_id is not None:
-                vis_specials.add(engine.tool_call_start_id)
-            if engine.tool_call_end_id is not None:
-                vis_specials.add(engine.tool_call_end_id)
+            if getattr(engine, "is_minicpm5", False):
+                for sid in (
+                    getattr(engine, "mcpm_fn_open_id", None),
+                    getattr(engine, "mcpm_fn_close_id", None),
+                    getattr(engine, "mcpm_param_open_id", None),
+                    getattr(engine, "mcpm_param_close_id", None),
+                ):
+                    if sid is not None:
+                        vis_specials.add(sid)
+            else:
+                if engine.tool_call_start_id is not None:
+                    vis_specials.add(engine.tool_call_start_id)
+                if engine.tool_call_end_id is not None:
+                    vis_specials.add(engine.tool_call_end_id)
         if enable_thinking:
             if engine.think_start_id is not None:
                 vis_specials.add(engine.think_start_id)
@@ -5256,14 +6103,13 @@ def create_app(
             raise HTTPException(status_code=400, detail="Invalid parameter 'stop': expected string, array of strings, or null")
 
         # Tokenize prompt ONCE off the event loop and validate token budget (matches 16-token KV/MTP headroom)
-        def _prep_prompt_and_grammar() -> Tuple[List[int], int, Optional[llguidance.LLMatcher]]:
-            p_ids = engine.tok.encode(prompt_text)
-            s_len = len(engine.tok.encode(prompt_text[:sys_end])) if sys_end > 0 else 0
+        def _prep_prompt_and_grammar() -> Tuple[List[int], int, int, Optional[llguidance.LLMatcher]]:
+            p_ids, s_len, h_len = engine._encode_prompt_with_cuts(prompt_text, sys_end, hist_end)
             m_obj = engine.compile_grammar(g_kind, g_spec) if (g_kind and g_spec) else None
-            return p_ids, s_len, m_obj
+            return p_ids, s_len, h_len, m_obj
 
         try:
-            prompt_ids, sys_prefix_len, precompiled_matcher = await asyncio.to_thread(_prep_prompt_and_grammar)
+            prompt_ids, sys_prefix_len, hist_prefix_len, precompiled_matcher = await asyncio.to_thread(_prep_prompt_and_grammar)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -5313,6 +6159,17 @@ def create_app(
                 content={"error": {"type": "daemon_error", "message": "Inference daemon exited"}},
             )
 
+        cache_class_raw = body.get("cache_class")
+        if cache_class_raw is None:
+            auxiliary_cache = False
+        elif isinstance(cache_class_raw, str) and cache_class_raw in ("chat", "auxiliary"):
+            auxiliary_cache = (cache_class_raw == "auxiliary")
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid parameter 'cache_class': expected 'chat', 'auxiliary', or null",
+            )
+
         tool_param_modes = _build_tool_param_modes(tools) if tools_active else None
         allow_plain_outside_tc = bool(
             tools_active and tc_mode == "auto" and eff_phrase_rules["apply_to_plain_text"]
@@ -5341,10 +6198,13 @@ def create_app(
             enable_thinking=enable_thinking,
             prompt_ids=prompt_ids,
             sys_prefix_len=sys_prefix_len,
+            hist_end_char=hist_end,
+            hist_prefix_len=hist_prefix_len,
             precompiled_matcher=precompiled_matcher,
             tool_param_modes=tool_param_modes,
             allow_plain_outside_tool_call=allow_plain_outside_tc,
             root_json_mode=(not tools_active and is_json_rf),
+            auxiliary_cache=auxiliary_cache,
         )
 
         req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}" if is_chat else f"cmpl-{uuid.uuid4().hex[:16]}"
@@ -5371,7 +6231,7 @@ def create_app(
                         msg_obj["reasoning_content"] = reasoning_text
                         msg_obj["content"] = answer_text
                     if tools_active:
-                        clean_content, parsed_calls = parse_qwen35_tool_calls(answer_text, tools)
+                        clean_content, parsed_calls = parse_tool_calls(answer_text, tools, xml_style=engine_xml_style)
                         if parsed_calls:
                             msg_obj["content"] = clean_content if clean_content else None
                             msg_obj["tool_calls"] = parsed_calls
@@ -5398,7 +6258,7 @@ def create_app(
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
             except GrammarMatcherError as e:
-                print(f"[RDNA-SERVER] ERROR: {e}", file=sys.stderr, flush=True)
+                print(f"[RDNA-SERVER] ERROR: Grammar matcher failed ({type(e).__name__})", file=sys.stderr, flush=True)
                 return JSONResponse(
                     status_code=500,
                     content={"error": {"type": "grammar_error", "message": str(e)}},
@@ -5434,7 +6294,7 @@ def create_app(
             except ValueError as exc:
                 _safe_put({"type": "error", "error": str(exc)})
             except GrammarMatcherError as exc:
-                print(f"[RDNA-SERVER] ERROR: {exc}", file=sys.stderr, flush=True)
+                print(f"[RDNA-SERVER] ERROR: Stream grammar matcher failed ({type(exc).__name__})", file=sys.stderr, flush=True)
                 _safe_put({"type": "error", "error": str(exc)})
             except Exception as exc:
                 print(f"[RDNA-SERVER] ERROR: Stream producer failed ({type(exc).__name__})", file=sys.stderr, flush=True)
@@ -5446,7 +6306,7 @@ def create_app(
 
         async def event_stream():
             think_splitter = ThinkStreamSplitter() if (is_chat and enable_thinking) else None
-            router = ToolCallStreamRouter(tools) if (is_chat and tools_active) else None
+            router = ToolCallStreamRouter(tools, xml_style=engine_xml_style) if (is_chat and tools_active) else None
 
             def _make_chat_chunk(delta_obj: Dict[str, Any]) -> str:
                 obj = {
@@ -5556,6 +6416,15 @@ def create_app(
                 detail="CPU embedding engine is not enabled (start server with --embed-model <model.remb>)",
             )
         body = await _parse_json_body(req)
+        req_model = body.get("model")
+        if req_model is not None:
+            if not isinstance(req_model, str) or not req_model.strip():
+                raise HTTPException(status_code=400, detail="Invalid parameter 'model': expected non-empty string or null")
+            if resolved_embed_id and req_model != resolved_embed_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unknown embedding model '{req_model}' (loaded: '{resolved_embed_id}')",
+                )
         enc_fmt = body.get("encoding_format", "float")
         if enc_fmt not in (None, "float"):
             raise HTTPException(status_code=400, detail="Unsupported encoding_format: only 'float' is supported")
@@ -5570,27 +6439,32 @@ def create_app(
             raise HTTPException(status_code=400, detail="Invalid parameter 'input': empty strings are not allowed")
         if len(texts) > 1024:
             raise HTTPException(status_code=400, detail="Invalid parameter 'input': maximum batch size is 1024")
+
+        def _run_embed() -> Tuple[Optional[List[List[float]]], int]:
+            out_vecs = embed_engine.embed_batch(texts)
+            toks = 0
+            try:
+                toks = sum(len(embed_engine._encode_one(t)) for t in texts)
+            except Exception:
+                toks = 0
+            return out_vecs, toks
+
         try:
             # Independent pure-CPU daemon: runs completely concurrently with GPU LLM generation!
-            vecs = await asyncio.to_thread(embed_engine.embed_batch, texts)
+            vecs, tok_count = await asyncio.to_thread(_run_embed)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
             raise HTTPException(status_code=503, detail=f"CPU embedding engine error ({type(e).__name__})")
         if vecs is None or len(vecs) != len(texts):
             raise HTTPException(status_code=503, detail="CPU embedding engine returned incomplete result")
-        tok_count = 0
-        try:
-            tok_count = sum(len(embed_engine._encode_one(t)) for t in texts)
-        except Exception:
-            tok_count = 0
         return {
             "object": "list",
             "data": [
                 {"object": "embedding", "index": i, "embedding": vec}
                 for i, vec in enumerate(vecs)
             ],
-            "model": body.get("model") or resolved_embed_id,
+            "model": resolved_embed_id,
             "usage": {"prompt_tokens": tok_count, "total_tokens": tok_count},
         }
 
@@ -5614,6 +6488,10 @@ def create_app(
 
 
 def main() -> int:
+    default_embed_exe = KIT_DIR.parents[1] / "Runtimes" / "rdna_hip" / "rdna_embed_cpu.exe"
+    if not default_embed_exe.is_file():
+        default_embed_exe = KIT_DIR / "cpu_embed_engine" / "rdna_embed_cpu.exe"
+
     ap = argparse.ArgumentParser(description="RDNA-QuantKit Resident OpenAI-Compatible Server")
     ap.add_argument("--model", required=True, help="Path to RDNA-quantized GGUF")
     ap.add_argument("--mtp", default="", help="Optional MTP sidecar GGUF (e.g., MTP-Q4I.gguf)")
@@ -5635,8 +6513,12 @@ def main() -> int:
     ap.add_argument("--mtp-k", type=int, default=3, choices=[2, 3], help="MTP speculative batch K (default: 3)")
     ap.add_argument("--fr-spec", type=int, default=1, choices=[0, 1], help="Enable 65K FR-Spec subset draft lm_head (default: 1)")
     ap.add_argument("--max-ctx", type=int, default=16384)
-    ap.add_argument("--device", type=int, default=0)
+    ap.add_argument("--device", default="auto", help="GPU device index (0..N) or 'auto' (prefers discrete RDNA GPU over iGPU)")
+    ap.add_argument("--strict-device", action="store_true", help="Disable automatic promotion from --device 0 iGPU to discrete GPU")
     ap.add_argument("--cpu-embd", action="store_true", help="Keep LLM input token_embd.weight in zero-copy pinned Host RAM (saves 546-985 MiB GPU VRAM, 0 bit diff)")
+    ap.add_argument("--moe-cpu-experts", default="0", help="MoE routed experts offloaded to Host RAM & computed concurrently on CPU (0..N, 0%%..100%%, or auto)")
+    ap.add_argument("--moe-cpu-threads", type=int, default=0, help="CPU worker threads for hybrid concurrent MoE execution (default: 0 = auto physical cores)")
+    ap.add_argument("--moe-cache", type=int, default=1, choices=[0, 1], help="Enable dynamic GPU hot-expert 2-Hit LFU-LRU cache + Prefill warmup when splitting MoE experts (default: 1)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--model-id", default="", help="Model ID exposed in /v1/models (default: filename stem)")
@@ -5644,7 +6526,7 @@ def main() -> int:
     ap.add_argument("--phrase-rules", default="", help="Optional hot-reloaded JSON file for custom decoding-time phrase ban & TTS tag replacement rules")
     ap.add_argument("--rocm-bin", action="append", default=[], help="Optional ROCm DLL directory (repeatable or PATH-separated; also reads RDNA_ROCM_BIN)")
     ap.add_argument("--embed-model", default="", help="Optional pure-CPU .remb embedding model for independent /v1/embeddings (0 MiB GPU VRAM)")
-    ap.add_argument("--embed-exe", default=str(KIT_DIR / "cpu_embed_engine" / "rdna_embed_cpu.exe"), help="Path to rdna_embed_cpu.exe")
+    ap.add_argument("--embed-exe", default=str(default_embed_exe), help="Path to rdna_embed_cpu.exe")
     ap.add_argument("--embed-tokenizer", default="", help="Optional tokenizer.data / tokenizer.json path for --embed-model")
     ap.add_argument("--embed-threads", type=int, default=6, help="CPU threads for independent embedding daemon (default: 6; reserves 2 cores for GPU HIP polling)")
     ap.add_argument("--embed-model-id", default="", help="Embedding model ID exposed in /v1/models (default: .remb stem)")
@@ -5662,16 +6544,23 @@ def main() -> int:
     phrase_rules_path = Path(args.phrase_rules) if args.phrase_rules else None
 
     print(
-        f"[RDNA-SERVER] Starting daemon: {exe_path.name} | model={model_path.name} | cpu_embd={args.cpu_embd} | "
-        f"mtp={mtp_path.name if mtp_path else 'OFF'} (K={args.mtp_k}, fr_spec={args.fr_spec}) | "
+        f"[RDNA-SERVER] Starting daemon: {exe_path.name} | model={model_path.name} | device={args.device} | cpu_embd={args.cpu_embd} | "
+        f"moe_cpu={args.moe_cpu_experts}(th={args.moe_cpu_threads}, cache={args.moe_cache}) | "
+        f"mtp={mtp_path.name if mtp_path else 'auto/OFF'} (K={args.mtp_k}, fr_spec={args.fr_spec}) | "
         f"dflash={dflash_path.name if dflash_path else 'OFF'} (adp={args.dflash_adaptive}, auto_k1={args.dflash_auto_k1}) | "
         f"kv={args.kv} | pp={args.pp_mode} | phrase_rules={phrase_rules_path.name if phrase_rules_path else 'OFF'} | "
         f"cpu_embed={Path(args.embed_model).name if args.embed_model else 'OFF'}",
         file=sys.stderr, flush=True,
     )
+    try:
+        device_spec = _normalize_device_arg(args.device)
+    except ValueError as exc:
+        print(f"[RDNA-SERVER] ERROR: {exc}", file=sys.stderr, flush=True)
+        return 2
     daemon = RDNADaemonClient(
         exe_path=exe_path, model_path=model_path, mtp_path=mtp_path,
-        kv_mode=args.kv, pp_mode=args.pp_mode, max_ctx=args.max_ctx, device=args.device, mtp_k=args.mtp_k,
+        kv_mode=args.kv, pp_mode=args.pp_mode, max_ctx=args.max_ctx, device=device_spec,
+        strict_device=bool(args.strict_device), mtp_k=args.mtp_k,
         use_fr_spec=bool(args.fr_spec), rocm_bin_dirs=args.rocm_bin, cpu_embd=bool(args.cpu_embd),
         dflash_path=dflash_path,
         dflash_adaptive=bool(args.dflash_adaptive),
@@ -5681,20 +6570,30 @@ def main() -> int:
         dflash_max_k=int(args.dflash_max_k),
         dflash_k1_thresh=float(args.dflash_k1_thresh),
         dflash_k1_burst=int(args.dflash_k1_burst),
+        moe_cpu_experts=str(args.moe_cpu_experts),
+        moe_cpu_threads=int(args.moe_cpu_threads),
+        moe_dynamic_cache=bool(args.moe_cache),
     )
     embed_engine = None
     try:
         if args.embed_model:
-            embed_dir = KIT_DIR / "cpu_embed_engine"
-            if str(embed_dir) not in sys.path:
-                sys.path.insert(0, str(embed_dir))
-            from cpu_embed_engine import CpuEmbeddingEngine
-            embed_engine = CpuEmbeddingEngine(
-                remb_path=Path(args.embed_model),
-                tokenizer_path=args.embed_tokenizer,
-                exe_path=Path(args.embed_exe),
-                threads=args.embed_threads,
-            )
+            for cand_dir in (KIT_DIR, KIT_DIR / "cpu_embed_engine"):
+                if (cand_dir / "cpu_embed_engine.py").is_file() and str(cand_dir) not in sys.path:
+                    sys.path.insert(0, str(cand_dir))
+                    break
+            import cpu_embed_engine as _ce_mod
+            CpuEmbeddingEngine = _ce_mod.CpuEmbeddingEngine
+            embed_remb = Path(args.embed_model)
+            _read_manifest = getattr(_ce_mod, "read_manifest", None)
+            _ce_kwargs: Dict[str, Any] = {
+                "remb_path": embed_remb,
+                "tokenizer_path": args.embed_tokenizer,
+                "exe_path": Path(args.embed_exe),
+                "threads": args.embed_threads,
+            }
+            if callable(_read_manifest):
+                _ce_kwargs["manifest"] = _read_manifest(embed_remb)
+            embed_engine = CpuEmbeddingEngine(**_ce_kwargs)
             einfo = embed_engine.info()
             print(
                 f"[RDNA-SERVER] Independent CPU Embedding ready: {Path(args.embed_model).name} | "

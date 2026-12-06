@@ -14,13 +14,20 @@ from typing import Dict, List, Tuple
 
 
 def _read_gguf_tokenizer_kvs(gguf_path: Path) -> Dict[str, object]:
-    """Read tokenizer.* metadata directly from any GGUF v3 (including custom types 150..154)."""
+    """Read tokenizer.* and architecture metadata directly from any GGUF v3 (including custom types 150..159)."""
     sz = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
     wanted = {
+        "general.architecture",
+        "tokenizer.ggml.pre",
         "tokenizer.ggml.tokens",
+        "tokenizer.ggml.token_type",
         "tokenizer.ggml.merges",
+        "tokenizer.ggml.bos_token_id",
         "tokenizer.ggml.eos_token_id",
         "tokenizer.ggml.eot_token_id",
+        "tokenizer.ggml.add_bos_token",
+        "minicpm5_moe.attention.head_count_kv",
+        "qwen35.attention.head_count_kv",
     }
     out: Dict[str, object] = {}
     with gguf_path.open("rb") as f:
@@ -50,11 +57,15 @@ def _read_gguf_tokenizer_kvs(gguf_path: Path) -> Dict[str, object]:
                         for _ in range(al):
                             sl = struct.unpack("<Q", f.read(8))[0]
                             f.seek(sl, 1)
+                elif at == 5 and k in wanted:
+                    out[k] = list(struct.unpack(f"<{al}i", f.read(4 * al)))
                 else:
                     f.seek(sz[at] * al, 1)
             else:
                 if k in wanted and vt == 4:
                     out[k] = struct.unpack("<I", f.read(4))[0]
+                elif k in wanted and vt == 7:
+                    out[k] = bool(struct.unpack("<?", f.read(1))[0])
                 else:
                     f.seek(sz[vt], 1)
     return out
@@ -159,16 +170,49 @@ def qwen35_pretokenize(text: str) -> List[str]:
     return out
 
 
+def minicpm5_pretokenize(text: str) -> List[str]:
+    r"""Exact pure-Python two-stage MiniCPM5 pre-tokenizer:
+    Stage 1 isolates \p{N}{1,3} runs; Stage 2 applies Qwen/GPT-4 regex to each non-number span.
+    100% ID parity with llama.cpp LLAMA_VOCAB_PRE_TYPE_MINICPM5.
+    """
+    out: List[str] = []
+    n = len(text)
+    i = 0
+    start = 0
+    while i < n:
+        if _is_number(text[i]):
+            if i > start:
+                out.extend(qwen35_pretokenize(text[start:i]))
+            j = i + 1
+            while j < n and (j - i) < 3 and _is_number(text[j]):
+                j += 1
+            out.append(text[i:j])
+            i = j
+            start = j
+        else:
+            i += 1
+    if start < n:
+        out.extend(qwen35_pretokenize(text[start:n]))
+    return out
+
+
 class Qwen35GGUFTokenizer:
     def __init__(self, gguf_path: Path, fallback_gguf: Path | None = None):
         kvs = _read_gguf_tokenizer_kvs(gguf_path)
+        self.arch: str = str(kvs.get("general.architecture", ""))
+        kv_hk = kvs.get("minicpm5_moe.attention.head_count_kv", kvs.get("qwen35.attention.head_count_kv"))
+        self.n_head_kv: int = int(kv_hk) if kv_hk is not None else 0  # type: ignore[arg-type]
         if "tokenizer.ggml.tokens" not in kvs or "tokenizer.ggml.merges" not in kvs:
             if fallback_gguf is None or not fallback_gguf.exists():
                 raise ValueError(f"GGUF {gguf_path} missing tokenizer metadata and no fallback provided")
             kvs = _read_gguf_tokenizer_kvs(fallback_gguf)
             self.source_path = fallback_gguf
+            if not self.arch:
+                self.arch = str(kvs.get("general.architecture", ""))
         else:
             self.source_path = gguf_path
+        self.pre_type: str = str(kvs.get("tokenizer.ggml.pre", ""))
+        self.is_minicpm5: bool = (self.arch == "minicpm5_moe") or (self.pre_type == "minicpm5")
         self.id2tok: List[str] = list(kvs["tokenizer.ggml.tokens"])  # type: ignore[arg-type]
         self.tok2id: Dict[str, int] = {t: i for i, t in enumerate(self.id2tok)}
         merges: List[str] = list(kvs["tokenizer.ggml.merges"])  # type: ignore[arg-type]
@@ -179,13 +223,27 @@ class Qwen35GGUFTokenizer:
                 self.bpe_ranks[(parts[0], parts[1])] = i
         self.b2u = _bytes_to_unicode()
         self.u2b = {v: k for k, v in self.b2u.items()}
-        self.special = {
-            t: i for t, i in self.tok2id.items()
-            if (t.startswith("<|") and t.endswith("|>"))
-            or t in ("<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>")
-        }
+        ttypes = kvs.get("tokenizer.ggml.token_type")
+        if self.is_minicpm5 and isinstance(ttypes, list) and len(ttypes) == len(self.id2tok):
+            self.special = {self.id2tok[i]: i for i, tt in enumerate(ttypes) if tt != 1}
+        else:
+            self.special = {
+                t: i for t, i in self.tok2id.items()
+                if (t.startswith("<|") and t.endswith("|>"))
+                or t in ("<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>")
+            }
+        self.bos_id: int | None = (
+            int(kvs["tokenizer.ggml.bos_token_id"]) if "tokenizer.ggml.bos_token_id" in kvs else None  # type: ignore[arg-type]
+        )
+        self.add_bos_token: bool = bool(kvs.get("tokenizer.ggml.add_bos_token", False))
         self.eos_id = int(kvs["tokenizer.ggml.eos_token_id"]) if "tokenizer.ggml.eos_token_id" in kvs else self.tok2id.get("<|im_end|>", 248046)  # type: ignore[arg-type]
-        self.eot_id = int(kvs["tokenizer.ggml.eot_token_id"]) if "tokenizer.ggml.eot_token_id" in kvs else self.tok2id.get("<|endoftext|>", 248044)  # type: ignore[arg-type]
+        if "tokenizer.ggml.eot_token_id" in kvs:
+            self.eot_id = int(kvs["tokenizer.ggml.eot_token_id"])  # type: ignore[arg-type]
+        elif self.is_minicpm5:
+            self.eot_id = self.tok2id.get("<|im_end|>", self.eos_id)
+        else:
+            self.eot_id = self.tok2id.get("<|endoftext|>", 248044)
+        self.chat_eos_id: int = self.tok2id.get("<|im_end|>", self.eos_id)
         self._sp_re = (
             re.compile("(" + "|".join(re.escape(k) for k in sorted(self.special.keys(), key=len, reverse=True)) + ")")
             if self.special
@@ -230,7 +288,14 @@ class Qwen35GGUFTokenizer:
     def _bpe(self, token: str) -> Tuple[str, ...]:
         return self._bpe_cached(token)
 
-    def encode(self, text: str) -> List[int]:
+    def pretokenize(self, text: str) -> List[str]:
+        if self.is_minicpm5:
+            return minicpm5_pretokenize(text)
+        return qwen35_pretokenize(text)
+
+    def encode(self, text: str, add_bos: bool = True) -> List[int]:
+        if not text:
+            return []
         ids: List[int] = []
         segs = self._sp_re.split(text) if self._sp_re is not None else [text]
         for seg in segs:
@@ -239,12 +304,15 @@ class Qwen35GGUFTokenizer:
             if seg in self.special:
                 ids.append(self.special[seg])
                 continue
-            for ch in qwen35_pretokenize(seg):
+            for ch in self.pretokenize(seg):
                 u = "".join(self.b2u[b] for b in ch.encode("utf-8"))
                 for piece in self._bpe(u):
                     tid = self.tok2id.get(piece)
                     if tid is not None:
                         ids.append(tid)
+        if add_bos and self.add_bos_token and self.bos_id is not None:
+            if not ids or ids[0] != self.bos_id:
+                ids.insert(0, self.bos_id)
         return ids
 
     def decode(self, ids: List[int]) -> str:

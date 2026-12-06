@@ -1027,6 +1027,80 @@ struct DFlashWorkspace {
         }
     }
 
+    // Coalesced Pinned-Staging Batch CoW Draft KV Save/Restore (2 pinned DMAs per layer instead of N_pages syncs!)
+    void snapshot_kv_runs_to_host(
+            int p0, int run, const std::vector<std::vector<uint8_t> *> & dsts,
+            uint8_t * h_pin, size_t pin_cap, hipStream_t s) const {
+        size_t one_elems = (size_t)KV_PAGE_SIZE * (size_t)n_kv * (size_t)head_dim;
+        size_t one_bytes = one_elems * sizeof(__half);
+        size_t page_all_b = (size_t)n_layer * 2ULL * one_bytes;
+        if (run <= 0 || p0 < 0 || (size_t)(p0 + run) * (size_t)KV_PAGE_SIZE > (size_t)kv_cap ||
+                page_all_b == 0 || (int)dsts.size() < run || !h_pin || pin_cap < page_all_b) {
+            for (auto * v : dsts) if (v) v->clear();
+            return;
+        }
+        int chunk_p = std::max(1, std::min(run, (int)(pin_cap / page_all_b)));
+        for (int off_p = 0; off_p < run; off_p += chunk_p) {
+            int take = std::min(chunk_p, run - off_p);
+            size_t run_b = (size_t)take * one_bytes;
+            size_t gpu_off = (size_t)(p0 + off_p) * one_elems;
+            for (int il = 0; il < n_layer; ++il) {
+                uint8_t * pk = h_pin + ((size_t)il * 2ULL + 0ULL) * run_b;
+                uint8_t * pv = h_pin + ((size_t)il * 2ULL + 1ULL) * run_b;
+                HIP_CHECK(hipMemcpyAsync(pk, d_k_cache[il] + gpu_off, run_b, hipMemcpyDeviceToHost, s));
+                HIP_CHECK(hipMemcpyAsync(pv, d_v_cache[il] + gpu_off, run_b, hipMemcpyDeviceToHost, s));
+            }
+            HIP_CHECK(hipStreamSynchronize(s));
+            for (int k = 0; k < take; ++k) {
+                auto & v = *dsts[(size_t)(off_p + k)];
+                v.resize(page_all_b);
+                uint8_t * dst_p = v.data();
+                for (int il = 0; il < n_layer; ++il) {
+                    std::memcpy(dst_p + ((size_t)il * 2ULL + 0ULL) * one_bytes,
+                                h_pin + ((size_t)il * 2ULL + 0ULL) * run_b + (size_t)k * one_bytes, one_bytes);
+                    std::memcpy(dst_p + ((size_t)il * 2ULL + 1ULL) * one_bytes,
+                                h_pin + ((size_t)il * 2ULL + 1ULL) * run_b + (size_t)k * one_bytes, one_bytes);
+                }
+            }
+        }
+    }
+
+    void restore_kv_runs_from_host(
+            int p0, int run, const std::vector<const std::vector<uint8_t> *> & srcs,
+            uint8_t * h_pin, size_t pin_cap, hipStream_t s) const {
+        size_t one_elems = (size_t)KV_PAGE_SIZE * (size_t)n_kv * (size_t)head_dim;
+        size_t one_bytes = one_elems * sizeof(__half);
+        size_t page_all_b = (size_t)n_layer * 2ULL * one_bytes;
+        if (run <= 0 || p0 < 0 || (size_t)(p0 + run) * (size_t)KV_PAGE_SIZE > (size_t)kv_cap ||
+                page_all_b == 0 || (int)srcs.size() < run || !h_pin || pin_cap < page_all_b) {
+            return;
+        }
+        int chunk_p = std::max(1, std::min(run, (int)(pin_cap / page_all_b)));
+        for (int off_p = 0; off_p < run; off_p += chunk_p) {
+            int take = std::min(chunk_p, run - off_p);
+            size_t run_b = (size_t)take * one_bytes;
+            size_t gpu_off = (size_t)(p0 + off_p) * one_elems;
+            for (int k = 0; k < take; ++k) {
+                const auto * vp = srcs[(size_t)(off_p + k)];
+                if (!vp || vp->size() < page_all_b) return;
+                const uint8_t * src_p = vp->data();
+                for (int il = 0; il < n_layer; ++il) {
+                    std::memcpy(h_pin + ((size_t)il * 2ULL + 0ULL) * run_b + (size_t)k * one_bytes,
+                                src_p + ((size_t)il * 2ULL + 0ULL) * one_bytes, one_bytes);
+                    std::memcpy(h_pin + ((size_t)il * 2ULL + 1ULL) * run_b + (size_t)k * one_bytes,
+                                src_p + ((size_t)il * 2ULL + 1ULL) * one_bytes, one_bytes);
+                }
+            }
+            for (int il = 0; il < n_layer; ++il) {
+                const uint8_t * pk = h_pin + ((size_t)il * 2ULL + 0ULL) * run_b;
+                const uint8_t * pv = h_pin + ((size_t)il * 2ULL + 1ULL) * run_b;
+                HIP_CHECK(hipMemcpyAsync(d_k_cache[il] + gpu_off, pk, run_b, hipMemcpyHostToDevice, s));
+                HIP_CHECK(hipMemcpyAsync(d_v_cache[il] + gpu_off, pv, run_b, hipMemcpyHostToDevice, s));
+            }
+            HIP_CHECK(hipStreamSynchronize(s));
+        }
+    }
+
     ~DFlashWorkspace() {
         if (k1_graph_exec) (void)hipGraphExecDestroy(k1_graph_exec);
         if (k1_graph)      (void)hipGraphDestroy(k1_graph);

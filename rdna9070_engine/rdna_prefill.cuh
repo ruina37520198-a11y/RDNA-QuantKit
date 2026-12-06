@@ -16,6 +16,7 @@
 #include "rdna_wmma_fp8.cuh"
 #include "rdna_wmma_i8.cuh"
 #include "rdna_ptq1.cuh"
+#include "rdna_minicpm5.cuh"
 
 enum PrefillBackend {
     PP_BACKEND_NATIVE    = 0, // Pure-HIP Wave32 tiled FP16 GEMM (0 external Tensile/rocBLAS/hipBLASLt needed; works on ALL RDNA 1/2/3/3.5/4!)
@@ -2176,7 +2177,8 @@ struct PrefillWorkspace {
     __half  * d_x_rot_f16 = nullptr;   // [N, max_k] (rotated FP16 activation staging)
     uint8_t * d_x_rot_fp8 = nullptr;   // [N, max_k] (FP8 mode)
     int8_t  * d_x_rot_i8 = nullptr;    // [N, max_k] (i8-fused mode)
-    float   * d_x_rot_i8_sc = nullptr; // [max_k/64, N] (i8-fused per-group-64 scales)
+    float   * d_x_rot_i8_sc = nullptr; // [max_k/64, N] (or [max_k/32, N] for MiniCPM5)
+    float   * d_x_rot_i8_sum = nullptr;// [max_k/32, N] (MiniCPM5 Q4_K per-group-32 fsum)
     uint32_t * d_x_amax_u32 = nullptr; // [chunk] (or [1] fp8) dynamic amax tracker
     uint32_t * d_x_amax_u32_alt = nullptr; // ping-pong [chunk] amax buffer (eliminates per-layer hipMemsetAsync!)
     int       amax_pp_slot = 0;
@@ -2201,7 +2203,8 @@ struct PrefillWorkspace {
     __half * d_gdn_wy_T  = nullptr;   // [n_v_heads, n_wy_ch, 64, 64]
     __half * d_gdn_wy_KK = nullptr;   // [n_k_heads, n_wy_ch, 64, 64] (aliases dead d_gdn_qkv!)
     __half * d_gdn_wy_QK = nullptr;   // [n_k_heads, n_wy_ch, 64, 64] (aliases dead d_gdn_qkv!)
-    float  * d_fa_q = nullptr;        // [N, n_head * 2 * head_dim]
+    float  * d_fa_q = nullptr;        // [N, n_head * 2 * head_dim] (or [N, n_head * head_dim] for MiniCPM5)
+    float  * d_fa_gate = nullptr;     // [N, n_head * head_dim] (MiniCPM5 separate attn_gate)
     float  * d_fa_k = nullptr;        // [N, n_kv * head_dim]
     float  * d_fa_v = nullptr;        // [N, n_kv * head_dim]
     float  * d_fa_q_rot = nullptr;    // [N, n_head * head_dim]
@@ -2209,6 +2212,30 @@ struct PrefillWorkspace {
     float  * d_ffn_gate = nullptr;    // [N, n_ff]
     float  * d_ffn_up = nullptr;      // [N, n_ff]
     float  * d_ffn_mid = nullptr;     // [N, n_ff]
+    // MiniCPM5 MoE prefill buffers (union-aliased inside d_stage_slab; 0 VRAM overhead for non-MoE!)
+    float    * d_pp_router_logits = nullptr; // [N, n_expert]
+    int32_t  * d_pp_moe_idx       = nullptr; // [N, n_expert_used]
+    float    * d_pp_moe_w         = nullptr; // [N, n_expert_used]
+    int32_t  * d_pp_exp_counts    = nullptr; // [n_expert]
+    int32_t  * d_pp_exp_offsets   = nullptr; // [n_expert + 1]
+    int32_t  * d_pp_exp_cursors   = nullptr; // [n_expert]
+    int32_t  * d_pp_total_tiles   = nullptr; // [1]
+    int32_t  * d_pp_sorted_tok    = nullptr; // [N * n_expert_used]
+    float    * d_pp_sorted_w      = nullptr; // [N * n_expert_used]
+    int32_t  * d_pp_tok_to_sorted = nullptr; // [N * n_expert_used]
+    int32_t  * d_pp_tile_exp      = nullptr; // [pp_max_tiles]
+    int32_t  * d_pp_tile_soff     = nullptr; // [pp_max_tiles]
+    int32_t  * d_pp_tile_ncnt     = nullptr; // [pp_max_tiles]
+    float    * d_pp_moe_mid       = nullptr; // [N * n_expert_used, n_ff_exp]
+    int8_t   * d_pp_moe_mid_i8    = nullptr; // [N * n_expert_used, n_ff_exp]
+    float    * d_pp_moe_mid_sc    = nullptr; // [n_ff_exp / 32, N * n_expert_used]
+    float    * d_pp_moe_mid_sum   = nullptr; // [n_ff_exp / 32, N * n_expert_used]
+    float    * d_pp_shexp_mid     = nullptr; // [N, n_ff_exp]
+    float    * d_pp_moe_down_out  = nullptr; // [N * n_expert_used, n_embd] (zero-atomic flat down output!)
+    Q8Blk128 * d_pp_q8_embd       = nullptr; // [N, n_embd / 128] (portable / small-N MoE)
+    Q8Blk128 * d_pp_q8_moe        = nullptr; // [N * (n_expert_used + 1), n_ff_exp / 128]
+    float    * d_pp_splitk_tmp    = nullptr; // [N * 4, n_embd]
+    int        pp_max_tiles       = 0;
 
     template <typename T>
     T * alloc(size_t count) {
@@ -2342,22 +2369,28 @@ struct PrefillWorkspace {
         // On RDNA 4 auto mode: pure Q2U ({-3,-1,+1,+3} exact in FP8 E4M3) uses fp8-fused for peak speed;
         // LUT/high-precision formats (V4-64 / S4-8b / Q3G-PERM / Q4I / mixed DP) use i8-fused (0% LUT error,
         // 1.8x-7.5x lower logit drift than fp8-fused, 0 d_w_slab / 0 hipBLASLt workspace!).
-        bool pure_q2u_body = !m.layers.empty();
-        for (const auto & lw : m.layers) {
-            if (lw.ffn_gate.type != RDNA_TYPE_Q2U || lw.ffn_up.type != RDNA_TYPE_Q2U || lw.ffn_down.type != RDNA_TYPE_Q2U ||
-                (lw.is_fa ? (lw.attn_q.type != RDNA_TYPE_Q2U || lw.attn_output.type != RDNA_TYPE_Q2U)
-                          : (lw.attn_qkv.type != RDNA_TYPE_Q2U || lw.ssm_out.type != RDNA_TYPE_Q2U))) {
-                pure_q2u_body = false;
-                break;
+        bool pure_q2u_body = (!m.layers.empty() && !m.is_minicpm5_moe);
+        if (pure_q2u_body) {
+            for (const auto & lw : m.layers) {
+                if (lw.ffn_gate.type != RDNA_TYPE_Q2U || lw.ffn_up.type != RDNA_TYPE_Q2U || lw.ffn_down.type != RDNA_TYPE_Q2U ||
+                    (lw.is_fa ? (lw.attn_q.type != RDNA_TYPE_Q2U || lw.attn_output.type != RDNA_TYPE_Q2U)
+                              : (lw.attn_qkv.type != RDNA_TYPE_Q2U || lw.ssm_out.type != RDNA_TYPE_Q2U))) {
+                    pure_q2u_body = false;
+                    break;
+                }
             }
         }
-        bool has_ptq1 = (!m.layers.empty() && m.layers[0].ffn_gate.type == RDNA_TYPE_PTQ1_0);
+        bool has_ptq1 = (!m.layers.empty() && !m.is_minicpm5_moe && m.layers[0].ffn_gate.type == RDNA_TYPE_PTQ1_0);
         bool want_i8     = (mode_str == "i8" || mode_str == "i8-fused" || (mode_str == "auto" && arch.has_hw_fp8 && !pure_q2u_body));
         bool want_fused  = (mode_str == "fused" || mode_str == "fp8-fused" || mode_str == "fp8" || (mode_str == "auto" && arch.has_hw_fp8 && pure_q2u_body));
         bool want_fp8_lt = (mode_str == "fp8-lt" || mode_str == "hipblaslt");
         bool want_native = (mode_str == "native");
         if (has_ptq1 && (want_fused || want_fp8_lt)) {
             fprintf(stderr, "[RDNA-PREFILL] Note: PTQ1_0 uses exact signed INT8 {-1,0,+1} WMMA -> promoting %s to i8-fused.\n", mode_str.c_str());
+            want_fused = false; want_fp8_lt = false; want_i8 = true;
+        }
+        if (m.is_minicpm5_moe && (want_fused || want_fp8_lt)) {
+            fprintf(stderr, "[RDNA-PREFILL] Note: MiniCPM5 Q4_K/Q6_K uses exact INT8 WMMA -> promoting %s to i8-fused.\n", mode_str.c_str());
             want_fused = false; want_fp8_lt = false; want_i8 = true;
         }
 
@@ -2401,11 +2434,17 @@ struct PrefillWorkspace {
         size_t max_mat = extra_max_mat;
         for (const auto & lw : m.layers) {
             auto chk = [&](const RDNAMatrix & mt) { max_mat = std::max(max_mat, (size_t)mt.M * mt.K); };
-            if (!lw.is_fa) { chk(lw.attn_qkv); chk(lw.attn_gate); chk(lw.ssm_out); }
-            else { chk(lw.attn_q); chk(lw.attn_k); chk(lw.attn_v); chk(lw.attn_output); }
-            chk(lw.ffn_gate); chk(lw.ffn_up); chk(lw.ffn_down);
+            if (m.is_minicpm5_moe) {
+                chk(lw.attn_q); chk(lw.attn_gate); chk(lw.attn_k); chk(lw.attn_v); chk(lw.attn_output);
+                if (!lw.is_moe) { chk(lw.ffn_gate); chk(lw.ffn_up); chk(lw.ffn_down); }
+                else { chk(lw.ffn_gate_shexp); chk(lw.ffn_up_shexp); chk(lw.ffn_down_shexp); }
+            } else {
+                if (!lw.is_fa) { chk(lw.attn_qkv); chk(lw.attn_gate); chk(lw.ssm_out); }
+                else { chk(lw.attn_q); chk(lw.attn_k); chk(lw.attn_v); chk(lw.attn_output); }
+                chk(lw.ffn_gate); chk(lw.ffn_up); chk(lw.ffn_down);
+            }
         }
-        int max_k = std::max({2 * m.n_embd, m.gdn_d_inner, m.n_ff, m.n_head * m.head_dim, extra_max_k});
+        int max_k = std::max({2 * m.n_embd, m.gdn_d_inner, m.n_ff, m.n_ff_exp, m.n_head * m.head_dim, extra_max_k});
 
         // Split PrefillWorkspace into WDDM-friendly sub-slabs.
         // In PP_BACKEND_FP8_FUSED / PP_BACKEND_I8_FUSED, d_w_slab & d_lt_ws are COMPLETELY ELIMINATED!
@@ -2419,10 +2458,15 @@ struct PrefillWorkspace {
         size_t c_off = 0;
         auto resv_c = [&](size_t bytes) -> size_t { size_t o = c_off; c_off += a256(bytes); return o; };
         size_t off_x_rot_fp8 = 0, off_amax = 0, off_s1 = 0, off_sb = 0, off_lt = 0;
-        size_t off_x_rot_i8 = 0, off_x_rot_i8_sc = 0, off_x_rot_f16 = 0;
+        size_t off_x_rot_i8 = 0, off_x_rot_i8_sc = 0, off_x_rot_i8_sum = 0, off_x_rot_f16 = 0;
         if (use_i8) {
             off_x_rot_i8    = resv_c((size_t)chunk * max_k * sizeof(int8_t));
-            off_x_rot_i8_sc = resv_c((size_t)chunk * (max_k / 64) * sizeof(float));
+            if (m.is_minicpm5_moe) {
+                off_x_rot_i8_sc  = resv_c((size_t)chunk * (max_k / 32) * sizeof(float));
+                off_x_rot_i8_sum = resv_c((size_t)chunk * (max_k / 32) * sizeof(float));
+            } else {
+                off_x_rot_i8_sc  = resv_c((size_t)chunk * (max_k / 64) * sizeof(float));
+            }
             off_amax        = resv_c(2ULL * (size_t)chunk * sizeof(uint32_t));
         } else if (use_fp8) {
             off_x_rot_fp8 = resv_c((size_t)chunk * max_k * sizeof(uint8_t));
@@ -2437,7 +2481,7 @@ struct PrefillWorkspace {
         size_t off_rms        = resv_c((size_t)chunk * sizeof(float));
         size_t core_slab_bytes = c_off;
 
-        // Non-overlapping stage union: GDN (+ RDNA 4 WY tail!) | FA | FFN (0 extra VRAM on 27B!)
+        // Non-overlapping stage union: GDN (+ RDNA 4 WY tail!) | FA | FFN | MoE (0 extra VRAM on non-MoE!)
         size_t g_qkv  = 0;
         size_t g_conv = a256((size_t)chunk * m.gdn_conv_channels * sizeof(float));
         size_t g_gate = g_conv + a256((size_t)chunk * m.gdn_conv_channels * sizeof(float));
@@ -2458,7 +2502,9 @@ struct PrefillWorkspace {
         }
 
         size_t f_q    = 0;
-        size_t f_k    = a256((size_t)chunk * m.n_head * 2 * m.head_dim * sizeof(float));
+        size_t f_gate = m.is_minicpm5_moe ? a256((size_t)chunk * m.n_head * m.head_dim * sizeof(float)) : 0;
+        size_t f_k    = m.is_minicpm5_moe ? (f_gate + a256((size_t)chunk * m.n_head * m.head_dim * sizeof(float)))
+                                          : a256((size_t)chunk * m.n_head * 2 * m.head_dim * sizeof(float));
         size_t f_v    = f_k + a256((size_t)chunk * m.n_head_kv * m.head_dim * sizeof(float));
         size_t f_qrot = f_v + a256((size_t)chunk * m.n_head_kv * m.head_dim * sizeof(float));
         size_t f_out  = f_qrot + a256((size_t)chunk * m.n_head * m.head_dim * sizeof(float));
@@ -2467,7 +2513,47 @@ struct PrefillWorkspace {
         size_t ff_gate = 0;
         size_t ff_up   = a256((size_t)chunk * m.n_ff * sizeof(float));
         size_t ffn_sz  = ff_up + a256((size_t)chunk * m.n_ff * sizeof(float));
-        stage_slab_bytes = std::max({gdn_wy_sz, fa_sz, ffn_sz});
+
+        size_t moe_sz = 0;
+        size_t m_rlog = 0, m_idx = 0, m_w = 0, m_cnt = 0, m_off = 0, m_cur = 0, m_tot = 0;
+        size_t m_stok = 0, m_sw = 0, m_t2s = 0, m_texp = 0, m_tsoff = 0, m_tncnt = 0;
+        size_t m_mid = 0, m_midi8 = 0, m_midsc = 0, m_midsum = 0, m_shmid = 0, m_dnout = 0;
+        size_t m_q8e = 0, m_q8m = 0, m_sk = 0;
+        if (m.is_minicpm5_moe) {
+            size_t tot_a = (size_t)chunk * (size_t)m.n_expert_used;
+            pp_max_tiles = (int)(tot_a / 32ULL) + m.n_expert + 4;
+            size_t mo = 0;
+            auto rm = [&](size_t nb) -> size_t { size_t o = mo; mo += a256(nb); return o; };
+            m_rlog = rm((size_t)chunk * m.n_expert * sizeof(float));
+            m_idx  = rm(tot_a * sizeof(int32_t));
+            m_w    = rm(tot_a * sizeof(float));
+            size_t after_route = mo;
+            // Sub-union A: RDNA 4 Grouped INT8 WMMA MoE
+            m_cnt    = rm((size_t)m.n_expert * sizeof(int32_t));
+            m_off    = rm((size_t)(m.n_expert + 1) * sizeof(int32_t));
+            m_cur    = rm((size_t)m.n_expert * sizeof(int32_t));
+            m_tot    = rm(sizeof(int32_t));
+            m_stok   = rm(tot_a * sizeof(int32_t));
+            m_sw     = rm(tot_a * sizeof(float));
+            m_t2s    = rm(tot_a * sizeof(int32_t));
+            m_texp   = rm((size_t)pp_max_tiles * sizeof(int32_t));
+            m_tsoff  = rm((size_t)pp_max_tiles * sizeof(int32_t));
+            m_tncnt  = rm((size_t)pp_max_tiles * sizeof(int32_t));
+            m_mid    = rm(tot_a * (size_t)m.n_ff_exp * sizeof(float));
+            m_midi8  = rm(tot_a * (size_t)m.n_ff_exp * sizeof(int8_t));
+            m_midsc  = rm(tot_a * (size_t)(m.n_ff_exp / 32) * sizeof(float));
+            m_midsum = rm(tot_a * (size_t)(m.n_ff_exp / 32) * sizeof(float));
+            m_shmid  = rm((size_t)chunk * (size_t)m.n_ff_exp * sizeof(float));
+            m_dnout  = rm(tot_a * (size_t)m.n_embd * sizeof(float));
+            size_t moe_wmma_sz = mo;
+            // Sub-union B: Portable / small-N Q8 MoE (shares router_logits, moe_idx, moe_w!)
+            mo = after_route;
+            m_q8e = rm((size_t)chunk * (size_t)(m.n_embd / 128) * sizeof(Q8Blk128));
+            m_q8m = rm((size_t)chunk * (size_t)(m.n_expert_used + 1) * (size_t)(m.n_ff_exp / 128) * sizeof(Q8Blk128));
+            m_sk  = rm((size_t)chunk * 9ULL * (size_t)m.n_embd * sizeof(float));
+            moe_sz = std::max(moe_wmma_sz, mo);
+        }
+        stage_slab_bytes = std::max({gdn_wy_sz, fa_sz, ffn_sz, moe_sz});
 
         total_bytes = w_slab_bytes + core_slab_bytes + stage_slab_bytes;
         if (w_slab_bytes > 0) HIP_CHECK(hipMalloc(&d_w_slab, w_slab_bytes));
@@ -2479,6 +2565,7 @@ struct PrefillWorkspace {
         if (use_i8) {
             d_x_rot_i8       = (int8_t   *)ptr_c(off_x_rot_i8);
             d_x_rot_i8_sc    = (float    *)ptr_c(off_x_rot_i8_sc);
+            d_x_rot_i8_sum   = m.is_minicpm5_moe ? (float *)ptr_c(off_x_rot_i8_sum) : nullptr;
             d_x_amax_u32     = (uint32_t *)ptr_c(off_amax);
             d_x_amax_u32_alt = d_x_amax_u32 + chunk;
             amax_pp_slot     = 0;
@@ -2521,17 +2608,43 @@ struct PrefillWorkspace {
             d_gdn_wy_QK = (__half *)ptr_s(g_qkv + gram_bytes);
         }
 
-        // FA view (shares d_stage_slab with GDN & FFN)
+        // FA view (shares d_stage_slab with GDN, FFN & MoE)
         d_fa_q         = (float *)ptr_s(f_q);
+        d_fa_gate      = m.is_minicpm5_moe ? (float *)ptr_s(f_gate) : nullptr;
         d_fa_k         = (float *)ptr_s(f_k);
         d_fa_v         = (float *)ptr_s(f_v);
         d_fa_q_rot     = (float *)ptr_s(f_qrot);
         d_fa_out       = (float *)ptr_s(f_out);
 
-        // FFN view (shares d_stage_slab with GDN & FA; d_ffn_mid writes in-place into d_ffn_gate!)
+        // FFN view (shares d_stage_slab with GDN, FA & MoE; d_ffn_mid writes in-place into d_ffn_gate!)
         d_ffn_gate     = (float *)ptr_s(ff_gate);
         d_ffn_up       = (float *)ptr_s(ff_up);
         d_ffn_mid      = d_ffn_gate;
+
+        if (m.is_minicpm5_moe) {
+            d_pp_router_logits = (float    *)ptr_s(m_rlog);
+            d_pp_moe_idx       = (int32_t  *)ptr_s(m_idx);
+            d_pp_moe_w         = (float    *)ptr_s(m_w);
+            d_pp_exp_counts    = (int32_t  *)ptr_s(m_cnt);
+            d_pp_exp_offsets   = (int32_t  *)ptr_s(m_off);
+            d_pp_exp_cursors   = (int32_t  *)ptr_s(m_cur);
+            d_pp_total_tiles   = (int32_t  *)ptr_s(m_tot);
+            d_pp_sorted_tok    = (int32_t  *)ptr_s(m_stok);
+            d_pp_sorted_w      = (float    *)ptr_s(m_sw);
+            d_pp_tok_to_sorted = (int32_t  *)ptr_s(m_t2s);
+            d_pp_tile_exp      = (int32_t  *)ptr_s(m_texp);
+            d_pp_tile_soff     = (int32_t  *)ptr_s(m_tsoff);
+            d_pp_tile_ncnt     = (int32_t  *)ptr_s(m_tncnt);
+            d_pp_moe_mid       = (float    *)ptr_s(m_mid);
+            d_pp_moe_mid_i8    = (int8_t   *)ptr_s(m_midi8);
+            d_pp_moe_mid_sc    = (float    *)ptr_s(m_midsc);
+            d_pp_moe_mid_sum   = (float    *)ptr_s(m_midsum);
+            d_pp_shexp_mid     = (float    *)ptr_s(m_shmid);
+            d_pp_moe_down_out  = (float    *)ptr_s(m_dnout);
+            d_pp_q8_embd       = (Q8Blk128 *)ptr_s(m_q8e);
+            d_pp_q8_moe        = (Q8Blk128 *)ptr_s(m_q8m);
+            d_pp_splitk_tmp    = (float    *)ptr_s(m_sk);
+        }
     }
 
     ~PrefillWorkspace() {
@@ -2641,6 +2754,13 @@ static inline bool dispatch_rdna_ffn_swiglu_fused(
         PrefillWorkspace & pw, float * d_mid_f32, int N, hipStream_t s) {
     if (gate.type != up.type || gate.M != up.M || gate.K != up.K) return false;
     if (pw.backend == PP_BACKEND_I8_FUSED) {
+        if (gate.type == RDNA_TYPE_Q4_K) {
+            dim3 gr((gate.M + 63) / 64, (N + 63) / 64);
+            fused_q4k_wmma_i8_swiglu_kernel<<<gr, 128, 0, s>>>(
+                gate.soa, up.soa, pw.d_x_rot_i8, pw.d_x_rot_i8_sc, pw.d_x_rot_i8_sum,
+                d_mid_f32, gate.M, N, gate.K);
+            return true;
+        }
         if (N <= 16) {
             dim3 gr(gate.M / 32, 1);
             switch (gate.type) {
@@ -2696,6 +2816,17 @@ static inline void dispatch_rdna_gemm(
         const RDNAMatrix & mat, const RDNAModel & m,
         PrefillWorkspace & pw, float * d_y_f32, int N, bool add_residual, hipStream_t s) {
     if (pw.backend == PP_BACKEND_I8_FUSED) {
+        if (mat.type == RDNA_TYPE_Q4_K || mat.type == RDNA_TYPE_Q6_K) {
+            dim3 gr((mat.M + 63) / 64, (N + 63) / 64);
+            if (mat.type == RDNA_TYPE_Q4_K) {
+                fused_kquant_wmma_i8_gemm_kernel<RDNA_TYPE_Q4_K><<<gr, 128, 0, s>>>(
+                    mat.soa, pw.d_x_rot_i8, pw.d_x_rot_i8_sc, pw.d_x_rot_i8_sum, d_y_f32, mat.M, N, mat.K, add_residual);
+            } else {
+                fused_kquant_wmma_i8_gemm_kernel<RDNA_TYPE_Q6_K><<<gr, 128, 0, s>>>(
+                    mat.soa, pw.d_x_rot_i8, pw.d_x_rot_i8_sc, pw.d_x_rot_i8_sum, d_y_f32, mat.M, N, mat.K, add_residual);
+            }
+            return;
+        }
         if (N <= 16) {
             dim3 gr(mat.M / 32, 1);
             switch (mat.type) {
@@ -2809,6 +2940,8 @@ static inline void dispatch_rdna_gemm(
                 case RDNA_TYPE_Q5A:      dequant_rdna_soa_to_f16_kernel<RDNA_TYPE_Q5A>     <<<gr_s, bl, 0, s>>>(mat.soa, nullptr,           pw.d_w_f16, mc, mat.K, mat.t_scale, tile0); break;
                 case RDNA_TYPE_Q3A:      dequant_rdna_soa_to_f16_kernel<RDNA_TYPE_Q3A>     <<<gr_s, bl, 0, s>>>(mat.soa, nullptr,           pw.d_w_f16, mc, mat.K, mat.t_scale, tile0); break;
                 case RDNA_TYPE_PTQ1_0:   dequant_ptq1_0_soa_to_f16_kernel                  <<<dim3(mc / 32, mat.K / 128), 32, 0, s>>>(mat.soa, pw.d_w_f16, mc, mat.K, tile0); break;
+                case RDNA_TYPE_Q4_K:     dequant_kquant_soa_to_f16_kernel<RDNA_TYPE_Q4_K>  <<<dim3(mc / 32, mat.K / 256), dim3(32, 8), 0, s>>>(mat.soa, pw.d_w_f16, mc, mat.K, tile0); break;
+                case RDNA_TYPE_Q6_K:     dequant_kquant_soa_to_f16_kernel<RDNA_TYPE_Q6_K>  <<<dim3(mc / 32, mat.K / 256), dim3(32, 8), 0, s>>>(mat.soa, pw.d_w_f16, mc, mat.K, tile0); break;
                 default: fprintf(stderr, "Unsupported matrix type %u in prefill\n", mat.type); exit(1);
             }
             pw.gemm_f16_tn(pw.d_w_f16, pw.d_x_rot_f16, d_y_f32 + m0, mc, N, mat.K, add_residual, s, mat.M);

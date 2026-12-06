@@ -101,4 +101,79 @@ struct CowKvTracker {
         live_pages = snap;
         return copied;
     }
+
+    // Coalesced dirty-run CoW snapshot: groups adjacent dirty pages [p0 .. p0 + run) into one
+    // read_run_fn(int p0, int run, const std::vector<std::vector<uint8_t> *> & dsts) callback
+    // so GPU->Host transfers execute as 1 pinned slab-coalesced DMA per layer instead of N_pages * N_layers tiny calls!
+    template <typename ReadRunFn>
+    int save_snapshot_runs(int n_pages, CowKvSnapshot & out_snap, ReadRunFn && read_run_fn) {
+        int np = std::max(0, n_pages);
+        if ((int)live_pages.size() < np) {
+            live_pages.resize((size_t)np);
+        }
+        CowKvSnapshot next_snap((size_t)np);
+        int copied = 0;
+        int p = 0;
+        while (p < np) {
+            if (live_pages[(size_t)p] != nullptr) {
+                next_snap[(size_t)p] = live_pages[(size_t)p];
+                stats.pages_shared_on_save++;
+                stats.bytes_saved_on_save += next_snap[(size_t)p]->size();
+                ++p;
+            } else {
+                int p0 = p;
+                while (p < np && live_pages[(size_t)p] == nullptr) ++p;
+                int run = p - p0;
+                std::vector<std::shared_ptr<std::vector<uint8_t>>> bufs((size_t)run);
+                std::vector<std::vector<uint8_t> *> ptrs((size_t)run);
+                for (int k = 0; k < run; ++k) {
+                    bufs[(size_t)k] = std::make_shared<std::vector<uint8_t>>();
+                    ptrs[(size_t)k] = bufs[(size_t)k].get();
+                }
+                read_run_fn(p0, run, ptrs);
+                for (int k = 0; k < run; ++k) {
+                    CowKvPage imm = bufs[(size_t)k];
+                    live_pages[(size_t)(p0 + k)] = imm;
+                    next_snap[(size_t)(p0 + k)]  = imm;
+                    stats.pages_copied_on_save++;
+                    stats.bytes_copied_on_save += imm->size();
+                }
+                copied += run;
+            }
+        }
+        out_snap = std::move(next_snap);
+        return copied;
+    }
+
+    // Coalesced dirty-run CoW restore: groups adjacent mismatched pages [p0 .. p0 + run) into one
+    // write_run_fn(int p0, int run, const std::vector<const std::vector<uint8_t> *> & srcs) callback.
+    template <typename WriteRunFn>
+    int restore_snapshot_runs(const CowKvSnapshot & snap, WriteRunFn && write_run_fn) {
+        int np = (int)snap.size();
+        int copied = 0;
+        int p = 0;
+        while (p < np) {
+            if (p < (int)live_pages.size() && live_pages[(size_t)p] != nullptr && live_pages[(size_t)p] == snap[(size_t)p]) {
+                stats.pages_skipped_on_restore++;
+                stats.bytes_skipped_on_restore += snap[(size_t)p]->size();
+                ++p;
+            } else {
+                int p0 = p;
+                while (p < np && !(p < (int)live_pages.size() && live_pages[(size_t)p] != nullptr && live_pages[(size_t)p] == snap[(size_t)p])) {
+                    ++p;
+                }
+                int run = p - p0;
+                std::vector<const std::vector<uint8_t> *> ptrs((size_t)run);
+                for (int k = 0; k < run; ++k) {
+                    ptrs[(size_t)k] = snap[(size_t)(p0 + k)].get();
+                    stats.pages_copied_on_restore++;
+                    stats.bytes_copied_on_restore += ptrs[(size_t)k]->size();
+                }
+                write_run_fn(p0, run, ptrs);
+                copied += run;
+            }
+        }
+        live_pages = snap;
+        return copied;
+    }
 };

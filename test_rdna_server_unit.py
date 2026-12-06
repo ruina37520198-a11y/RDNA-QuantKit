@@ -96,9 +96,12 @@ class TestFieldPathMatchingAndSchemaBan(unittest.TestCase):
         fields: List[str],
         ok_samples: List[str],
         bad_samples: List[str],
+        strict_ban_bounds: bool = True,
     ) -> None:
         tools = [{"type": "function", "function": {"name": name, "parameters": params}}]
-        lark = rs.build_tool_call_lark(tools, "required", ban_phrases=ban, ban_fields=fields)
+        lark = rs.build_tool_call_lark(
+            tools, "required", ban_phrases=ban, ban_fields=fields, strict_ban_bounds=strict_ban_bounds
+        )
         ir = llguidance.LLMatcher.grammar_from_lark(lark)
         m_chk = llguidance.LLMatcher(self.btok, ir)
         self.assertFalse(m_chk.is_error(), f"Grammar compile failed for {name}: {m_chk.get_error()}\n{lark}")
@@ -308,29 +311,40 @@ class TestFieldPathMatchingAndSchemaBan(unittest.TestCase):
             ],
         )
 
-        # Large maxLength (>= 200) under ban complement must NOT trigger llguidance LexerTooComplex
-        # when the model begins a partial ban prefix like "[c" (regression test for v2.15.0 Q13/Q21/Q22)
+        # Large maxLength (>= 200) under ban complement:
+        # - strict_ban_bounds=True (explicit per-request phrase_rules) fails closed with _UnsupportedBanSchemaBoundError
+        # - strict_ban_bounds=False (server default phrase_rules) relaxes >32 regex bound while KEEPING ban active
+        #   without triggering llguidance LexerTooComplex (regression test for v2.15.0 Q13/Q21/Q22)
         for max_l in (200, 500):
+            params_large = {
+                "type": "object",
+                "properties": {
+                    "segments": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "reply": {"type": "string", "minLength": 1, "maxLength": max_l},
+                            },
+                            "required": ["reply"],
+                        },
+                    }
+                },
+                "required": ["segments"],
+            }
+            with self.assertRaises(rs._UnsupportedBanSchemaBoundError):
+                rs.build_tool_call_lark(
+                    [{"type": "function", "function": {"name": "perform_reply", "parameters": params_large}}],
+                    "required",
+                    ban_phrases=["[cues"],
+                    ban_fields=["reply"],
+                    strict_ban_bounds=True,
+                )
             self._compile_and_check(
                 "perform_reply",
-                {
-                    "type": "object",
-                    "properties": {
-                        "segments": {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 4,
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "reply": {"type": "string", "minLength": 1, "maxLength": max_l},
-                                },
-                                "required": ["reply"],
-                            },
-                        }
-                    },
-                    "required": ["segments"],
-                },
+                params_large,
                 ban=["[cues"],
                 fields=["reply"],
                 ok_samples=[
@@ -341,6 +355,7 @@ class TestFieldPathMatchingAndSchemaBan(unittest.TestCase):
                     '<tool_call>\n<function=perform_reply>\n<parameter=segments>\n[{"reply": "[cues:happy]"}]\n</parameter>\n</function>\n</tool_call>',
                     '<tool_call>\n<function=perform_reply>\n<parameter=segments>\n[{"reply": ""}]\n</parameter>\n</function>\n</tool_call>',
                 ],
+                strict_ban_bounds=False,
             )
 
         # Invalid minLength > maxLength or negative/bool bounds must raise ValueError
@@ -1213,6 +1228,496 @@ class TestIncrementalNgramAndMatcherCache(unittest.TestCase):
         self.assertEqual(cached.rollback(99), raw.rollback(99))
         self.assertTrue(cached.is_error())
         self.assertEqual(cached.is_error(), raw.is_error())
+
+
+class TestMiniCPM5Integration(unittest.TestCase):
+    def test_minicpm5_pretokenize_numbers_and_spaces(self) -> None:
+        from smoke_chat_27b import minicpm5_pretokenize
+
+        self.assertEqual(
+            minicpm5_pretokenize("   123   4567   !@#   abc"),
+            ["   ", "123", "   ", "456", "7", "  ", " !@#", "  ", " abc"],
+        )
+        self.assertEqual(
+            minicpm5_pretokenize("2026年12月6日 RX 9070"),
+            ["202", "6", "年", "12", "月", "6", "日", " RX", " ", "907", "0"],
+        )
+
+    def test_minicpm5_parse_and_stream_router_with_cdata_and_json(self) -> None:
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "perform_reply",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "segments": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {"reply": {"type": "string"}, "emotion": {"type": "string"}},
+                                "required": ["reply"],
+                            },
+                        },
+                        "count": {"type": "integer"},
+                        "note": {"type": "string"},
+                    },
+                    "required": ["segments"],
+                },
+            },
+        }]
+        raw = (
+            'Before text <function name="perform_reply">'
+            '<param name="segments"><![CDATA[[{"reply":"早安 <3 & 嗨","emotion":"happy"}]]]></param>'
+            '<param name="count">3</param>'
+            '<param name="note"><![CDATA[line1\n]]>]]><![CDATA[end]]></param>'
+            "</function>"
+        )
+        # Note: standard escaped CDATA roundtrip via _format_minicpm5_param_value
+        escaped = rs._format_minicpm5_param_value("a<b&c]]>d\ne")
+        self.assertEqual(rs._strip_cdata(escaped), "a<b&c]]>d\ne")
+
+        raw2 = (
+            'Before text <function name="perform_reply">'
+            '<param name="segments"><![CDATA[[{"reply":"早安 <3 & 嗨","emotion":"happy"}]]]></param>'
+            '<param name="count">3</param>'
+            f'<param name="note">{escaped}</param>'
+            "</function>"
+        )
+        clean, calls = rs.parse_tool_calls(raw2, tools, xml_style="minicpm5")
+        self.assertEqual(clean, "Before text")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "perform_reply")
+        args = json.loads(calls[0]["function"]["arguments"])
+        self.assertEqual(args["segments"], [{"reply": "早安 <3 & 嗨", "emotion": "happy"}])
+        self.assertEqual(args["count"], 3)
+        self.assertEqual(args["note"], "a<b&c]]>d\ne")
+
+        # Streaming router: feed 1 char at a time -> ZERO raw XML leak in content!
+        router = rs.ToolCallStreamRouter(tools, xml_style="minicpm5")
+        content_chunks: List[str] = []
+        tc_events: List[Dict[str, Any]] = []
+        for ch in raw2:
+            for kind, payload in router.feed(ch):
+                if kind == "content":
+                    content_chunks.append(payload)
+                else:
+                    tc_events.append(payload)
+        for kind, payload in router.finish():
+            if kind == "content":
+                content_chunks.append(payload)
+            else:
+                tc_events.append(payload)
+        self.assertTrue(router.has_tool_calls)
+        self.assertEqual("".join(content_chunks), "Before text ")
+        self.assertNotIn("<function", "".join(content_chunks))
+        self.assertNotIn("<param", "".join(content_chunks))
+        self.assertEqual(len(tc_events), 2)
+        self.assertEqual(tc_events[0]["function"]["name"], "perform_reply")
+        self.assertEqual(json.loads(tc_events[1]["function"]["arguments"]), args)
+
+    def test_minicpm5_lark_grammar_and_phrase_redirector_cdata_json(self) -> None:
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "perform_reply",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "segments": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {"reply": {"type": "string"}, "emotion": {"type": "string"}},
+                                "required": ["reply"],
+                            },
+                            "minItems": 1,
+                        },
+                        "note": {"type": "string"},
+                    },
+                    "required": ["segments"],
+                },
+            },
+        }]
+        # Byte-level tokenizer check (no special IDs -> literal "<function", "</function>", "<param", "</param>")
+        lark = rs.build_tool_call_lark(
+            tools=tools,
+            tool_choice_mode="required",
+            parallel_tool_calls=False,
+            ban_phrases=["[cues"],
+            ban_fields=["reply", "note"],
+            xml_style="minicpm5",
+        )
+        btok = llguidance.LLTokenizer("byte")
+        ir = llguidance.grammar_from("lark", lark)
+
+        def _accepts(s: str) -> bool:
+            m = llguidance.LLMatcher(btok, ir)
+            if m.is_error():
+                raise AssertionError(m.get_error())
+            for b in s.encode("utf-8"):
+                if not rs._mask_allows(m.compute_bitmask(), b):
+                    return False
+                if not m.consume_token(b):
+                    return False
+            return m.is_accepting()
+
+        self.assertTrue(_accepts('<function name="perform_reply"><param name="segments">[{"reply":"你好"}]</param></function>'))
+        self.assertTrue(_accepts('<function name="perform_reply"><param name="segments"><![CDATA[[{"reply":"你好"}]]]></param><param name="note"><![CDATA[a<b&c]]></param></function>'))
+        # Banned phrase in nested JSON reply -> rejected
+        self.assertFalse(_accepts('<function name="perform_reply"><param name="segments">[{"reply":"oops [cues"}]</param></function>'))
+        # Banned phrase in sibling field emotion -> ALLOWED (field scoping!)
+        self.assertTrue(_accepts('<function name="perform_reply"><param name="segments">[{"reply":"ok","emotion":"[cues"}]</param></function>'))
+        # Duplicate second call when parallel_tool_calls=False -> rejected
+        self.assertFalse(_accepts('<function name="perform_reply"><param name="segments">[{"reply":"a"}]</param></function><function name="perform_reply"><param name="segments">[{"reply":"b"}]</param></function>'))
+        # Leading text before <function when required -> rejected
+        self.assertFalse(_accepts('Hi <function name="perform_reply"><param name="segments">[{"reply":"a"}]</param></function>'))
+
+        # _PhraseRedirector with CDATA-wrapped JSON array must NOT push bogus '[' frames!
+        param_modes = rs._build_tool_param_modes(tools)
+        redir = rs._PhraseRedirector(
+            replace_map={"嗚嗚": "[sighs]"},
+            fields=["segments[].reply", "note"],
+            tools_active=True,
+            param_modes=param_modes,
+            xml_style="minicpm5",
+        )
+        sample_xml = '<function name="perform_reply"><param name="segments"><![CDATA[[{"emotion":"嗚嗚","reply":"嗚嗚"}]]]></param></function>'
+        elig_chars: List[str] = []
+        for ch in sample_xml:
+            spans = redir.advance_text(ch)
+            if spans:
+                elig_chars.append(ch)
+        self.assertEqual("".join(elig_chars), "嗚嗚")
+
+    def test_minicpm5_chat_template_and_all_fa_ckpt_bytes(self) -> None:
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "get_time",
+                "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}, "required": ["tz"]},
+            },
+        }]
+        msgs = [
+            {"role": "system", "content": "You are Mira."},
+            {"role": "user", "content": "What time is it?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_time", "arguments": '{"tz":"Asia/Taipei"}'}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "12:00"},
+            {"role": "user", "content": "Thanks!"},
+        ]
+        prompt, sys_end = rs.RDNAInferenceEngine.format_chat_messages(
+            msgs, enable_thinking=False, tools=tools, tool_choice_mode="auto", xml_style="minicpm5"
+        )
+        self.assertTrue(prompt.startswith("<s><|im_start|>system\nYou are Mira.\n\n# Tools"))
+        self.assertIn('<function name="get_time"><param name="tz">Asia/Taipei</param></function><|im_end|>\n', prompt)
+        self.assertTrue(prompt.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
+        self.assertTrue(prompt[:sys_end].endswith("<|im_end|>\n"))
+
+        # All-FA checkpoint byte estimate (MiniCPM5: 28 FA layers, n_head_kv=2, gdn_snap_bytes=0)
+        cli = object.__new__(rs.RDNADaemonClient)
+        cli.n_layer = 28
+        cli.n_embd = 2048
+        cli.has_mtp = False
+        cli.kv_mode_id = 0
+        cli.gdn_snap_bytes = 0
+        cli.n_head_kv = 2
+        est = cli._est_ckpt_bytes(2048)
+        # 28 layers * 128 pages * 16 toks * 2 kv_heads * 272 B + 8192 B = 31,203,328 B
+        self.assertEqual(est, 28 * 128 * 16 * 2 * 272 + 2048 * 4)
+
+    def test_minicpm5_cdata_embedded_closing_tags_and_auto_plain_angle_bracket(self) -> None:
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "write_xml",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"code": {"type": "string"}, "note": {"type": "string"}},
+                    "required": ["code"],
+                },
+            },
+        }]
+        tricky = (
+            'Use <function> syntax here: '
+            '<function name="write_xml">'
+            '<param name="code"><![CDATA[<a></param></function><b>]]></param>'
+            '<param name="note">ok</param>'
+            '</function>'
+        )
+        content, calls = rs.parse_minicpm5_tool_calls(tricky, tools)
+        self.assertEqual(content, "Use <function> syntax here:")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "write_xml")
+        self.assertEqual(
+            json.loads(calls[0]["function"]["arguments"]),
+            {"code": "<a></param></function><b>", "note": "ok"},
+        )
+
+        # Char-by-char SSE router: plain "<function> syntax" must stream live BEFORE finish(),
+        # and embedded </function> inside CDATA must NOT prematurely close the tool call!
+        router = rs.ToolCallStreamRouter(tools, xml_style="minicpm5")
+        seen_live_plain = False
+        stream_content: List[str] = []
+        stream_args: List[str] = []
+        stream_name = ""
+        for ch in tricky:
+            for ev_type, payload in router.feed(ch):
+                if ev_type == "content":
+                    stream_content.append(payload)
+                    if "<function> syntax" in "".join(stream_content):
+                        seen_live_plain = True
+                elif ev_type == "tool_call_delta":
+                    fn = payload.get("function") or {}
+                    if fn.get("name"):
+                        stream_name += fn["name"]
+                    if fn.get("arguments"):
+                        stream_args.append(fn["arguments"])
+        for ev_type, payload in router.finish():
+            if ev_type == "content":
+                stream_content.append(payload)
+        self.assertTrue(seen_live_plain, "Plain '<function>' text should stream live without stalling SSE")
+        self.assertEqual("".join(stream_content).strip(), "Use <function> syntax here:")
+        self.assertEqual(stream_name, "write_xml")
+        self.assertEqual(
+            json.loads("".join(stream_args)),
+            {"code": "<a></param></function><b>", "note": "ok"},
+        )
+
+    def test_cmd_info_60byte_moe_cpu_and_legacy_44byte_compat(self) -> None:
+        import struct
+        cli = object.__new__(rs.RDNADaemonClient)
+        # Legacy 44-byte frame (pre-v2.18.0)
+        legacy = struct.pack("<8iQI", 130560, 2048, 28, 1, 130073, 0, 0, 8192, 0, 1 | 2 | 4)
+        cli._rpc = lambda op, payload=b"": legacy
+        info_old = cli.cmd_info()
+        self.assertFalse(info_old["has_cpu_moe"])
+        self.assertFalse(info_old["moe_dynamic_cache"])
+        self.assertEqual(info_old["moe_cpu_experts"], 0)
+        self.assertEqual(info_old["moe_cpu_isa"], "")
+
+        # Extended 60-byte frame (v2.18.0 with Hybrid CPU+GPU MoE + Dynamic Hot-Expert Cache bit6)
+        ext = struct.pack("<8iQI4i", 130560, 2048, 28, 1, 130073, 0, 0, 8192, 0, 1 | 2 | 4 | 32 | 64, 80, 80, 8, 2)
+        cli._rpc = lambda op, payload=b"": ext
+        info_new = cli.cmd_info()
+        self.assertTrue(info_new["has_cpu_moe"])
+        self.assertTrue(info_new["moe_dynamic_cache"])
+        self.assertEqual(info_new["moe_gpu_experts"], 80)
+        self.assertEqual(info_new["moe_cpu_experts"], 80)
+        self.assertEqual(info_new["moe_cpu_threads"], 8)
+        self.assertEqual(info_new["moe_cpu_isa"], "AVX-512-VNNI")
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 Job Object test is Windows-only")
+    def test_win32_job_object_kills_orphan_child_on_parent_terminate(self) -> None:
+        import ctypes
+        import subprocess
+        from ctypes import wintypes
+
+        # Spawn a parent Python process that spawns a 60s sleeping child and binds it to a kill-on-close Job Object.
+        # When we forcefully terminate the parent, the OS kernel MUST kill the child automatically (zero orphan!).
+        parent_code = (
+            "import subprocess, sys, time\n"
+            f"sys.path.insert(0, {str(rs.KIT_DIR)!r})\n"
+            "import rdna_server as rs\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "job = rs._attach_win32_kill_on_close_job(child.pid)\n"
+            "assert job is not None, 'Job attach failed'\n"
+            "print(child.pid, flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        parent = subprocess.Popen(
+            [sys.executable, "-c", parent_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        child_pid = None
+        try:
+            assert parent.stdout is not None
+            line = parent.stdout.readline().strip()
+            self.assertTrue(line.isdigit(), f"Unexpected parent stdout={line!r}")
+            child_pid = int(line)
+
+            # Force-terminate parent (Win32 TerminateProcess -> bypasses Python finally/atexit!)
+            parent.terminate()
+            parent.wait(timeout=5)
+
+            # Verify child process is terminated automatically by the Windows kernel via Job Object!
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            # SYNCHRONIZE (0x00100000)
+            hchild = kernel32.OpenProcess(0x00100000, False, child_pid)
+            if hchild:
+                try:
+                    # WAIT_OBJECT_0 = 0
+                    res = kernel32.WaitForSingleObject(hchild, 3000)
+                    self.assertEqual(res, 0, f"Child PID {child_pid} survived parent termination (wait={res})")
+                finally:
+                    kernel32.CloseHandle(hchild)
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait(timeout=5)
+            for strm in (parent.stdout, parent.stderr):
+                if strm is not None:
+                    strm.close()
+
+    def test_compile_grammar_deep_copy_cache_isolates_requests(self) -> None:
+        # Cached LLMatcher template must be cloned via deep_copy() so consuming tokens in
+        # request A never mutates the cached template or request B!
+        eng = object.__new__(rs.RDNAInferenceEngine)
+        eng.ltok = llguidance.LLTokenizer("byte")
+        eng._grammar_cache_lock = threading.Lock()
+        eng._grammar_cache = rs.collections.OrderedDict()
+
+        schema = json.dumps({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": False,
+        })
+        m1 = eng.compile_grammar("json_schema", schema)
+        m2 = eng.compile_grammar("json_schema", schema)
+        self.assertEqual(len(eng._grammar_cache), 1)
+        bm_init_1 = m1.compute_bitmask()
+        bm_init_2 = m2.compute_bitmask()
+        self.assertEqual(bm_init_1, bm_init_2)
+
+        # Advance m1 all the way through '{"ok":true}' and stop
+        for b in b'{"ok":true}':
+            self.assertTrue(m1.consume_token(b))
+        self.assertTrue(m1.is_stopped())
+
+        # m2 and a newly fetched m3 must still start cleanly from the initial state!
+        self.assertFalse(m2.is_stopped())
+        self.assertEqual(m2.compute_bitmask(), bm_init_1)
+        m3 = eng.compile_grammar("json_schema", schema)
+        self.assertFalse(m3.is_stopped())
+        self.assertEqual(m3.compute_bitmask(), bm_init_1)
+        for b in b'{"ok":false}':
+            self.assertTrue(m3.consume_token(b))
+        self.assertTrue(m3.is_stopped())
+
+    def test_encode_prompt_with_sys_prefix_matches_full_encode_with_and_without_bos(self) -> None:
+        # Verify single-pass + LRU system-prefix tokenization produces bit-exact token IDs
+        # compared to naive tok.encode(full) + len(tok.encode(sys)), including add_bos_token=True (MiniCPM5)
+        # and fallback when boundary is unsafe!
+        import re as _re
+
+        class _MiniBpeTok:
+            def __init__(self, add_bos: bool, extra_specials: Optional[Dict[str, int]] = None) -> None:
+                self.special: Dict[str, int] = {"<s>": 1, "<|im_start|>": 2, "<|im_end|>": 3}
+                if extra_specials:
+                    self.special.update(extra_specials)
+                self.add_bos_token = add_bos
+                self.bos_id = 1
+                self._sp_re = _re.compile(
+                    "(" + "|".join(_re.escape(k) for k in sorted(self.special, key=len, reverse=True)) + ")"
+                )
+                self.encode_calls = 0
+
+            def encode(self, text: str, add_bos: bool = True) -> List[int]:
+                self.encode_calls += 1
+                if not text:
+                    return []
+                out: List[int] = []
+                for seg in self._sp_re.split(text):
+                    if not seg:
+                        continue
+                    if seg in self.special:
+                        out.append(self.special[seg])
+                    else:
+                        out.extend(100 + b for b in seg.encode("utf-8"))
+                if add_bos and self.add_bos_token and (not out or out[0] != self.bos_id):
+                    out.insert(0, self.bos_id)
+                return out
+
+        for add_bos, xml_style in ((False, "qwen35"), (True, "minicpm5")):
+            tok = _MiniBpeTok(add_bos=add_bos)
+            eng = object.__new__(rs.RDNAInferenceEngine)
+            eng.tok = tok
+            eng._sys_tok_cache_lock = threading.Lock()
+            eng._sys_tok_cache = rs.collections.OrderedDict()
+            eng._im_start_boundary_safe = (
+                ("<|im_start|>" in tok.special)
+                and (tok._sp_re is not None)
+                and not any(("<|im_start|>" in sp and len(sp) > len("<|im_start|>")) for sp in tok.special)
+            )
+            self.assertTrue(eng._im_start_boundary_safe)
+
+            msgs_1 = [
+                {"role": "system", "content": "You are Mira, a helpful assistant."},
+                {"role": "user", "content": "Hello turn 1!"},
+            ]
+            msgs_2 = [
+                {"role": "system", "content": "You are Mira, a helpful assistant."},
+                {"role": "user", "content": "Different turn 2!"},
+            ]
+            p1, sys_end_1 = rs.RDNAInferenceEngine.format_chat_messages(msgs_1, xml_style=xml_style)
+            p2, sys_end_2 = rs.RDNAInferenceEngine.format_chat_messages(msgs_2, xml_style=xml_style)
+            ref1 = tok.encode(p1)
+            ref1_sys = len(tok.encode(p1[:sys_end_1]))
+            ref2 = tok.encode(p2)
+            ref2_sys = len(tok.encode(p2[:sys_end_2]))
+
+            tok.encode_calls = 0
+            got1, got1_sys = eng.encode_prompt_with_sys_prefix(p1, sys_end_1)
+            self.assertEqual(got1, ref1)
+            self.assertEqual(got1_sys, ref1_sys)
+            self.assertEqual(tok.encode_calls, 2)  # cold miss: sys + tail (single pass each)
+
+            tok.encode_calls = 0
+            got2, got2_sys = eng.encode_prompt_with_sys_prefix(p2, sys_end_2)
+            self.assertEqual(got2, ref2)
+            self.assertEqual(got2_sys, ref2_sys)
+            self.assertEqual(tok.encode_calls, 1)  # warm hit: ONLY tail encoded!
+
+        # Unsafe boundary cases: a special token spanning '\n<' or extending '<|im_start|>' -> must safely fall back!
+        for bad_sp in ({"\n<|im_start|>": 9}, {"\n<": 9}):
+            tok_unsafe = _MiniBpeTok(add_bos=False, extra_specials=bad_sp)
+            eng_u = object.__new__(rs.RDNAInferenceEngine)
+            eng_u.tok = tok_unsafe
+            eng_u._sys_tok_cache_lock = threading.Lock()
+            eng_u._sys_tok_cache = rs.collections.OrderedDict()
+            eng_u._im_start_boundary_safe = (
+                ("<|im_start|>" in tok_unsafe.special)
+                and (tok_unsafe._sp_re is not None)
+                and not any(
+                    ("\n<" in sp) or (sp != "<|im_start|>" and ("<|im_start|>" in sp))
+                    for sp in tok_unsafe.special
+                )
+            )
+            self.assertFalse(eng_u._im_start_boundary_safe)
+            p_u, s_u = rs.RDNAInferenceEngine.format_chat_messages(
+                [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}], xml_style="qwen35"
+            )
+            got_u, got_su = eng_u.encode_prompt_with_sys_prefix(p_u, s_u)
+            self.assertEqual(got_u, tok_unsafe.encode(p_u))
+            # Because the special token merges across '\n<', s_ids is NOT a prefix of full p_ids -> s_len safely falls back to 0!
+            self.assertEqual(got_su, 0)
+
+    def test_device_arg_normalization_accepts_auto_and_nonneg_int_and_rejects_bad(self) -> None:
+        self.assertEqual(rs._normalize_device_arg("auto"), "auto")
+        self.assertEqual(rs._normalize_device_arg("AUTO"), "auto")
+        self.assertEqual(rs._normalize_device_arg(-1), "auto")
+        self.assertEqual(rs._normalize_device_arg("-1"), "auto")
+        self.assertEqual(rs._normalize_device_arg(0), "0")
+        self.assertEqual(rs._normalize_device_arg("0"), "0")
+        self.assertEqual(rs._normalize_device_arg(1), "1")
+        self.assertEqual(rs._normalize_device_arg(" 2 "), "2")
+        for bad in (True, False, -2, "-2", 65, "65", "", "gfx1201", "auto0", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    rs._normalize_device_arg(bad)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

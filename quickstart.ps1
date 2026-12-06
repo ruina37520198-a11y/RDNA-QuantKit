@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    One-click Quickstart for RDNA-QuantKit v2.17.0 (Windows x64 + AMD RDNA / ROCm HIP + Bonsai PTQ1_0 + Native DFlash + CPU Embeddings).
+    One-click Quickstart for RDNA-QuantKit v2.18.2 (Windows x64 + AMD RDNA / ROCm HIP + Auto-dGPU + MiniCPM5 MoE + Bonsai PTQ1_0 + Native DFlash + CPU Embeddings).
 .DESCRIPTION
     1. Creates local Python virtualenv (`server_venv`) and installs `requirements.txt`.
     2. Downloads prebuilt `rdna9070.exe` + `rdna_embed_cpu.exe` + matched ROCm 7 DLLs from GitHub Releases if missing.
@@ -14,8 +14,9 @@ param(
     [string]$HfRepo         = "Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M",
     [string]$HfFile         = "",
     [string]$DFlash         = "",
-    [string]$ReleaseTag     = "v2.17.0",
+    [string]$ReleaseTag     = "v2.18.2",
     [string]$GhRepo         = "ruina37520198-a11y/RDNA-QuantKit",
+    [string]$Device         = "auto",
     [int]$Port              = 8090,
     [int]$MaxCtx            = 16384,
     [string]$Kv             = "q8_0",
@@ -192,6 +193,7 @@ if ($NoStart) {
 Write-Host "[QUICKSTART] Starting RDNA-QuantKit OpenAI Server on http://127.0.0.1:$Port (CpuEmbd=$useCpuEmbd) ..."
 $startArgs = @{
     Model  = $Model
+    Device = $Device
     Port   = $Port
     MaxCtx = $MaxCtx
     Kv     = $Kv

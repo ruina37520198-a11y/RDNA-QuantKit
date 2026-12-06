@@ -1235,17 +1235,23 @@ struct MTPWorkspace {
     float    * d_gdn_g2        = nullptr; // [3, n_v_heads]
     float    * d_gdn_s_out2    = nullptr; // [3, gdn_d_inner]
     float    * d_gdn_norm_out2 = nullptr; // [3, gdn_d_inner]
-    float    * d_fa_q2         = nullptr; // [3, n_head * 512]
-    float    * d_fa_k2         = nullptr; // [3, n_kv * 256]
-    float    * d_fa_v2         = nullptr; // [3, n_kv * 256]
-    float    * d_fa_q_rot2     = nullptr; // [3, n_head * 256]
-    float    * d_fa_out2       = nullptr; // [3, n_head * 256]
+    float    * d_fa_q2         = nullptr; // [3, n_head * 512] (or [3, n_head * head_dim] for MiniCPM5)
+    float    * d_fa_gate2      = nullptr; // [3, n_head * head_dim] (MiniCPM5 separate attn_gate)
+    float    * d_fa_k2         = nullptr; // [3, n_kv * head_dim]
+    float    * d_fa_v2         = nullptr; // [3, n_kv * head_dim]
+    float    * d_fa_q_rot2     = nullptr; // [3, n_head * head_dim]
+    float    * d_fa_out2       = nullptr; // [3, n_head * head_dim]
     float    * d_fa_part_m3    = nullptr; // [3, n_head, FA_SPLIT_KV] (Single-KV-Read K=2/K=3 FA!)
     float    * d_fa_part_l3    = nullptr; // [3, n_head, FA_SPLIT_KV]
-    float    * d_fa_part_o3    = nullptr; // [3, n_head, FA_SPLIT_KV, 256] (~1.12 MiB on 27B)
+    float    * d_fa_part_o3    = nullptr; // [3, n_head, FA_SPLIT_KV, head_dim]
     float    * d_ffn_gate2     = nullptr; // [3, n_ff]
     float    * d_ffn_up2       = nullptr; // [3, n_ff]
     float    * d_ffn_mid2      = nullptr; // [3, n_ff]
+    // MiniCPM5 K=3 MoE scratch (0 bytes for non-MoE!)
+    float    * d_router_logits3 = nullptr; // [3, n_expert]
+    int32_t  * d_moe_idx3       = nullptr; // [3, n_expert_used]
+    float    * d_moe_w3         = nullptr; // [3, n_expert_used]
+    Q8Blk128 * d_q8_moe3        = nullptr; // [3 * (n_expert_used + 1), n_ff_exp / 128]
     float    * d_logits2       = nullptr; // [3, n_vocab]
     float    * d_pv0 = nullptr, * d_pv1 = nullptr, * d_pv2 = nullptr;
     int32_t  * d_pi0 = nullptr, * d_pi1 = nullptr, * d_pi2 = nullptr;
@@ -1477,7 +1483,7 @@ struct MTPWorkspace {
         size_t o_xn2     = resv(3ULL * m.n_embd * 4);
         size_t o_rms2    = resv(16);
         size_t o_q8e2    = resv(3ULL * (m.n_embd / 128) * sizeof(Q8Blk128));
-        size_t o_q8g2    = resv(3ULL * (m.gdn_d_inner / 128) * sizeof(Q8Blk128));
+        size_t o_q8g2    = resv(3ULL * (std::max(m.gdn_d_inner, m.n_head * m.head_dim) / 128) * sizeof(Q8Blk128));
         size_t o_q8f2    = resv(3ULL * (m.n_ff / 128) * sizeof(Q8Blk128));
         size_t o_gqkv2   = resv(3ULL * m.gdn_conv_channels * 4);
         size_t o_ggate2  = resv(3ULL * m.gdn_d_inner * 4);
@@ -1486,17 +1492,22 @@ struct MTPWorkspace {
         size_t o_gg2     = resv(3ULL * m.gdn_num_v_heads * 4);
         size_t o_gsout2  = resv(3ULL * m.gdn_d_inner * 4);
         size_t o_gnout2  = resv(3ULL * m.gdn_d_inner * 4);
-        size_t o_fq2     = resv(3ULL * m.n_head * 512 * 4);
-        size_t o_fk2     = resv(3ULL * m.n_head_kv * 256 * 4);
-        size_t o_fv2     = resv(3ULL * m.n_head_kv * 256 * 4);
-        size_t o_fqrot2  = resv(3ULL * m.n_head * 256 * 4);
-        size_t o_fout2   = resv(3ULL * m.n_head * 256 * 4);
+        size_t o_fq2     = resv(3ULL * m.n_head * (m.is_minicpm5_moe ? m.head_dim : (2 * m.head_dim)) * 4);
+        size_t o_fgate2  = m.is_minicpm5_moe ? resv(3ULL * m.n_head * m.head_dim * 4) : 0;
+        size_t o_fk2     = resv(3ULL * m.n_head_kv * m.head_dim * 4);
+        size_t o_fv2     = resv(3ULL * m.n_head_kv * m.head_dim * 4);
+        size_t o_fqrot2  = resv(3ULL * m.n_head * m.head_dim * 4);
+        size_t o_fout2   = resv(3ULL * m.n_head * m.head_dim * 4);
         size_t o_fpm3    = resv(3ULL * m.n_head * FA_SPLIT_KV * 4);
         size_t o_fpl3    = resv(3ULL * m.n_head * FA_SPLIT_KV * 4);
-        size_t o_fpo3    = resv(3ULL * m.n_head * FA_SPLIT_KV * 256 * 4);
+        size_t o_fpo3    = resv(3ULL * m.n_head * FA_SPLIT_KV * m.head_dim * 4);
         size_t o_ffg2    = resv(3ULL * m.n_ff * 4);
         size_t o_ffu2    = resv(3ULL * m.n_ff * 4);
         size_t o_ffm2    = resv(3ULL * m.n_ff * 4);
+        size_t o_rlog3   = m.is_minicpm5_moe ? resv(3ULL * m.n_expert * 4) : 0;
+        size_t o_midx3   = m.is_minicpm5_moe ? resv(3ULL * m.n_expert_used * 4) : 0;
+        size_t o_mw3     = m.is_minicpm5_moe ? resv(3ULL * m.n_expert_used * 4) : 0;
+        size_t o_q8m3    = m.is_minicpm5_moe ? resv(3ULL * (m.n_expert_used + 1) * (m.n_ff_exp / 128) * sizeof(Q8Blk128)) : 0;
         size_t o_log2    = resv(3ULL * m.n_vocab * 4);
         size_t o_pv0     = resv(256 * 4), o_pv1 = resv(256 * 4), o_pv2 = resv(256 * 4);
         size_t o_pi0     = resv(256 * 4), o_pi1 = resv(256 * 4), o_pi2 = resv(256 * 4);
@@ -1511,10 +1522,11 @@ struct MTPWorkspace {
         size_t o_v2all   = resv((size_t)n_gdn_layers * m.gdn_d_inner * 4);
         size_t o_ge2all  = resv((size_t)n_gdn_layers * m.gdn_num_v_heads * 4);
         size_t o_b2all   = resv((size_t)n_gdn_layers * m.gdn_num_v_heads * 4);
-        int max_sk_m = std::max({m.n_embd, m.n_ff, m.gdn_conv_channels, m.n_head * 512});
-        size_t o_sk0     = resv(4ULL * max_sk_m * 4);
-        size_t o_sk1     = resv(4ULL * max_sk_m * 4);
-        size_t o_sk2     = resv(4ULL * max_sk_m * 4);
+        int max_sk_m = std::max({m.n_embd, m.n_ff, m.gdn_conv_channels, m.n_head * 2 * m.head_dim});
+        size_t sk_elems  = std::max((size_t)4ULL * max_sk_m, (size_t)3ULL * 9ULL * m.n_embd);
+        size_t o_sk0     = resv(sk_elems * 4);
+        size_t o_sk1     = resv(sk_elems * 4);
+        size_t o_sk2     = resv(sk_elems * 4);
 
         slab_bytes = off;
         HIP_CHECK(hipMalloc(&d_slab, slab_bytes));
@@ -1525,10 +1537,17 @@ struct MTPWorkspace {
         d_gdn_qkv2 = (float *)p(o_gqkv2); d_gdn_gate2 = (float *)p(o_ggate2); d_gdn_qkv_conv2 = (float *)p(o_gconv2);
         d_gdn_beta2 = (float *)p(o_gbeta2); d_gdn_g2 = (float *)p(o_gg2);
         d_gdn_s_out2 = (float *)p(o_gsout2); d_gdn_norm_out2 = (float *)p(o_gnout2);
-        d_fa_q2 = (float *)p(o_fq2); d_fa_k2 = (float *)p(o_fk2); d_fa_v2 = (float *)p(o_fv2);
+        d_fa_q2 = (float *)p(o_fq2); d_fa_gate2 = m.is_minicpm5_moe ? (float *)p(o_fgate2) : nullptr;
+        d_fa_k2 = (float *)p(o_fk2); d_fa_v2 = (float *)p(o_fv2);
         d_fa_q_rot2 = (float *)p(o_fqrot2); d_fa_out2 = (float *)p(o_fout2);
         d_fa_part_m3 = (float *)p(o_fpm3); d_fa_part_l3 = (float *)p(o_fpl3); d_fa_part_o3 = (float *)p(o_fpo3);
         d_ffn_gate2 = (float *)p(o_ffg2); d_ffn_up2 = (float *)p(o_ffu2); d_ffn_mid2 = (float *)p(o_ffm2);
+        if (m.is_minicpm5_moe) {
+            d_router_logits3 = (float    *)p(o_rlog3);
+            d_moe_idx3       = (int32_t  *)p(o_midx3);
+            d_moe_w3         = (float    *)p(o_mw3);
+            d_q8_moe3        = (Q8Blk128 *)p(o_q8m3);
+        }
         d_logits2 = (float *)p(o_log2);
         d_pv0 = (float *)p(o_pv0); d_pv1 = (float *)p(o_pv1); d_pv2 = (float *)p(o_pv2);
         d_pi0 = (int32_t *)p(o_pi0); d_pi1 = (int32_t *)p(o_pi1); d_pi2 = (int32_t *)p(o_pi2);
@@ -1608,6 +1627,64 @@ struct MTPWorkspace {
         if (h_buf.size() < kv_pg_bytes) return;
         ensure_pages(page_idx + 1);
         HIP_CHECK(hipMemcpyAsync(h_pages[page_idx], h_buf.data(), kv_pg_bytes, hipMemcpyHostToDevice, s));
+    }
+
+    // Coalesced Pinned-Staging Batch CoW MTP KV Save/Restore (1 pinned DMA per contiguous slab!)
+    void snapshot_kv_runs_to_host(
+            int p0, int run, const std::vector<std::vector<uint8_t> *> & dsts,
+            uint8_t * h_pin, size_t pin_cap, hipStream_t s) const {
+        if (run <= 0 || p0 < 0 || p0 + run > allocated_pages || kv_pg_bytes == 0 || (int)dsts.size() < run || !h_pin || pin_cap < kv_pg_bytes) {
+            for (auto * v : dsts) if (v) v->clear();
+            return;
+        }
+        int chunk_p = std::max(1, std::min(run, (int)(pin_cap / kv_pg_bytes)));
+        for (int off_p = 0; off_p < run; off_p += chunk_p) {
+            int take = std::min(chunk_p, run - off_p);
+            int k = 0;
+            while (k < take) {
+                uint8_t * gpu_base = h_pages[p0 + off_p + k];
+                int sub = 1;
+                while (k + sub < take && h_pages[p0 + off_p + k + sub] == gpu_base + (size_t)sub * kv_pg_bytes) sub++;
+                HIP_CHECK(hipMemcpyAsync(h_pin + (size_t)k * kv_pg_bytes, gpu_base, (size_t)sub * kv_pg_bytes,
+                                         hipMemcpyDeviceToHost, s));
+                k += sub;
+            }
+            HIP_CHECK(hipStreamSynchronize(s));
+            for (int j = 0; j < take; ++j) {
+                auto & v = *dsts[(size_t)(off_p + j)];
+                v.resize(kv_pg_bytes);
+                std::memcpy(v.data(), h_pin + (size_t)j * kv_pg_bytes, kv_pg_bytes);
+            }
+        }
+    }
+
+    void restore_kv_runs_from_host(
+            int p0, int run, const std::vector<const std::vector<uint8_t> *> & srcs,
+            uint8_t * h_pin, size_t pin_cap, hipStream_t s) {
+        if (run <= 0 || p0 < 0 || p0 + run > max_pages || !d_page_table || kv_pg_bytes == 0 || (int)srcs.size() < run || !h_pin || pin_cap < kv_pg_bytes) {
+            return;
+        }
+        ensure_pages(p0 + run);
+        if (p0 + run > allocated_pages) return;
+        int chunk_p = std::max(1, std::min(run, (int)(pin_cap / kv_pg_bytes)));
+        for (int off_p = 0; off_p < run; off_p += chunk_p) {
+            int take = std::min(chunk_p, run - off_p);
+            for (int j = 0; j < take; ++j) {
+                const auto * vp = srcs[(size_t)(off_p + j)];
+                if (!vp || vp->size() < kv_pg_bytes) return;
+                std::memcpy(h_pin + (size_t)j * kv_pg_bytes, vp->data(), kv_pg_bytes);
+            }
+            int k = 0;
+            while (k < take) {
+                uint8_t * gpu_base = h_pages[p0 + off_p + k];
+                int sub = 1;
+                while (k + sub < take && h_pages[p0 + off_p + k + sub] == gpu_base + (size_t)sub * kv_pg_bytes) sub++;
+                HIP_CHECK(hipMemcpyAsync(gpu_base, h_pin + (size_t)k * kv_pg_bytes, (size_t)sub * kv_pg_bytes,
+                                         hipMemcpyHostToDevice, s));
+                k += sub;
+            }
+            HIP_CHECK(hipStreamSynchronize(s));
+        }
     }
 
     ~MTPWorkspace() {

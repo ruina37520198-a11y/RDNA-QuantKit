@@ -7,12 +7,16 @@ param(
     [int]$MaxCtx         = 16384,
     [string]$HostAddr    = "127.0.0.1",
     [int]$Port           = 8090,
+    [string]$Device      = "auto",
     [string]$PhraseRules    = "",
     [string]$RocmBin        = "",
     [string]$Python         = "",
     [string]$EmbedModel     = "",
     [string]$EmbedTokenizer = "",
     [int]$EmbedThreads      = 6,
+    [string]$MoeCpuExperts  = "0",
+    [int]$MoeCpuThreads     = 0,
+    [switch]$NoMoeCache,
     [switch]$CpuEmbd,
     [switch]$NoMtp,
     [switch]$NoDFlashAutoK1
@@ -57,6 +61,7 @@ $argsList = @(
     "--kv", $Kv,
     "--pp-mode", $PpMode,
     "--max-ctx", "$MaxCtx",
+    "--device", $Device,
     "--host", $HostAddr,
     "--port", "$Port"
 )
@@ -69,6 +74,15 @@ if ($RocmBin -ne "") {
 if ($CpuEmbd) {
     $argsList += "--cpu-embd"
 }
+if ($MoeCpuExperts -ne "" -and $MoeCpuExperts -ne "0") {
+    $argsList += @("--moe-cpu-experts", $MoeCpuExperts)
+    if ($NoMoeCache) {
+        $argsList += @("--moe-cache", "0")
+    }
+}
+if ($MoeCpuThreads -gt 0) {
+    $argsList += @("--moe-cpu-threads", "$MoeCpuThreads")
+}
 if ($EmbedModel -ne "") {
     $argsList += @("--embed-model", $EmbedModel, "--embed-threads", "$EmbedThreads")
     if ($EmbedTokenizer -ne "") {
@@ -80,7 +94,7 @@ if ($DFlash -ne "" -and (-not (Test-Path $DFlash))) {
     exit 1
 }
 $useMtp = (-not $NoMtp) -and ($DFlash -eq "") -and ($Mtp -ne "") -and (Test-Path $Mtp)
-if ($useMtp -and -not $mtpExplicit -and (($Model -notmatch "27B") -or ($Model -match "PTQ1_0|Bonsai|-mtp\.gguf"))) {
+if ($useMtp -and -not $mtpExplicit -and (($Model -notmatch "27B") -or ($Model -match "PTQ1_0|Bonsai|MiniCPM|-mtp\.gguf"))) {
     # Guard against accidentally attaching the default Huihui 27B MTP sidecar to non-27B or embedded-MTP (e.g. Bonsai PTQ1_0) models
     $useMtp = $false
 }

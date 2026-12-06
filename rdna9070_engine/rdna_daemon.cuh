@@ -318,20 +318,29 @@ static int run_daemon_loop(
         const uint8_t * p = req_buf.data();
 
         if (hdr.op == D_CMD_INFO) {
-            uint8_t resp[44];
+            uint8_t resp[60];
             int32_t vals[8] = {
                 model.n_vocab, model.n_embd, model.n_layer,
                 model.eos_token_id, model.eot_token_id,
                 mtp.loaded ? 1 : 0, (int32_t)st.kv_mode, effective_max_ctx
             };
             uint64_t gdn_b = (uint64_t)st.gdn_state_slab_bytes;
-            // Capability bits (v2.16.0): bit0=full_kv_ckpt, bit1=trunk_k3, bit2=ckpt_drop, bit3=cpu_embd, bit4=dflash
+            // Capability bits (v2.18.0): bit0=full_kv_ckpt, bit1=trunk_k3, bit2=ckpt_drop, bit3=cpu_embd, bit4=dflash, bit5=cpu_moe, bit6=moe_dyn_cache
             uint32_t caps = 1u | (mw.trunk_k3_ready ? 2u : 0u) | 4u |
-                            (model.token_embd_on_host ? 8u : 0u) | (df.loaded ? 16u : 0u);
+                            (model.token_embd_on_host ? 8u : 0u) | (df.loaded ? 16u : 0u) |
+                            (model.has_cpu_moe_experts() ? 32u : 0u) |
+                            (st.has_dynamic_moe_cache() ? 64u : 0u);
+            int32_t moe_vals[4] = {
+                model.moe_gpu_experts,
+                model.moe_cpu_experts,
+                st.cpu_moe ? st.cpu_moe->n_threads : 0,
+                st.cpu_moe ? (int32_t)st.cpu_moe->isa : 0
+            };
             memcpy(resp, vals, 32);
             memcpy(resp + 32, &gdn_b, 8);
             memcpy(resp + 40, &caps, 4);
-            if (!daemon_write_frame(rpc_out, D_CMD_INFO, resp, 44)) break;
+            memcpy(resp + 44, moe_vals, 16);
+            if (!daemon_write_frame(rpc_out, D_CMD_INFO, resp, 60)) break;
 
         } else if (hdr.op == D_CMD_RESET) {
             st.reset(model);
@@ -361,19 +370,27 @@ static int run_daemon_loop(
                     int n_pages = (pos > 0) ? ((pos + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE) : 0;
                     st.snapshot_gdn_to_host(ck.gdn_snap);
                     ck.fa_kv_pages = std::min(n_pages, st.allocated_pages);
-                    fa_cow.save_snapshot(ck.fa_kv_pages, ck.fa_kv_snap_pages,
-                        [&](int pg, std::vector<uint8_t> & dst) { st.snapshot_fa_kv_page_to_host(pg, dst); });
+                    fa_cow.save_snapshot_runs(ck.fa_kv_pages, ck.fa_kv_snap_pages,
+                        [&](int p0, int run, const std::vector<std::vector<uint8_t> *> & dsts) {
+                            st.snapshot_fa_kv_runs_to_host(p0, run, dsts);
+                        });
                     ck.mtp_kv_pages = mtp.loaded ? std::min(n_pages, mw.allocated_pages) : 0;
                     if (mtp.loaded) {
-                        mtp_cow.save_snapshot(ck.mtp_kv_pages, ck.mtp_kv_snap_pages,
-                            [&](int pg, std::vector<uint8_t> & dst) { mw.snapshot_kv_page_to_host(pg, dst, s); });
+                        uint8_t * pin = st.ensure_cow_pin(16ULL * 1024 * 1024);
+                        mtp_cow.save_snapshot_runs(ck.mtp_kv_pages, ck.mtp_kv_snap_pages,
+                            [&](int p0, int run, const std::vector<std::vector<uint8_t> *> & dsts) {
+                                mw.snapshot_kv_runs_to_host(p0, run, dsts, pin, st.h_cow_pin_cap, s);
+                            });
                     } else {
                         ck.mtp_kv_snap_pages.clear();
                     }
                     ck.df_kv_pages = df.loaded ? n_pages : 0;
                     if (df.loaded) {
-                        df_cow.save_snapshot(ck.df_kv_pages, ck.df_kv_snap_pages,
-                            [&](int pg, std::vector<uint8_t> & dst) { dw.snapshot_kv_page_to_host(pg, dst, s); });
+                        uint8_t * pin = st.ensure_cow_pin(16ULL * 1024 * 1024);
+                        df_cow.save_snapshot_runs(ck.df_kv_pages, ck.df_kv_snap_pages,
+                            [&](int p0, int run, const std::vector<std::vector<uint8_t> *> & dsts) {
+                                dw.snapshot_kv_runs_to_host(p0, run, dsts, pin, st.h_cow_pin_cap, s);
+                            });
                     } else {
                         ck.df_kv_snap_pages.clear();
                     }
@@ -395,16 +412,21 @@ static int run_daemon_loop(
                     st.restore_gdn_from_host(it->second.gdn_snap);
                     if (it->second.fa_kv_pages > 0) {
                         st.ensure_pages(it->second.fa_kv_pages);
-                        fa_cow.restore_snapshot(it->second.fa_kv_snap_pages,
-                            [&](int pg, const std::vector<uint8_t> & src) { st.restore_fa_kv_page_from_host(pg, src); });
+                        fa_cow.restore_snapshot_runs(it->second.fa_kv_snap_pages,
+                            [&](int p0, int run, const std::vector<const std::vector<uint8_t> *> & srcs) {
+                                st.restore_fa_kv_runs_from_host(p0, run, srcs);
+                            });
                     } else {
                         fa_cow.reset();
                     }
                     if (mtp.loaded) {
                         if (it->second.mtp_kv_pages > 0) {
                             mw.ensure_pages(it->second.mtp_kv_pages);
-                            mtp_cow.restore_snapshot(it->second.mtp_kv_snap_pages,
-                                [&](int pg, const std::vector<uint8_t> & src) { mw.restore_kv_page_from_host(pg, src, s); });
+                            uint8_t * pin = st.ensure_cow_pin(16ULL * 1024 * 1024);
+                            mtp_cow.restore_snapshot_runs(it->second.mtp_kv_snap_pages,
+                                [&](int p0, int run, const std::vector<const std::vector<uint8_t> *> & srcs) {
+                                    mw.restore_kv_runs_from_host(p0, run, srcs, pin, st.h_cow_pin_cap, s);
+                                });
                         } else {
                             mtp_cow.reset();
                         }
@@ -413,8 +435,11 @@ static int run_daemon_loop(
                         df_k1_pending = 0;
                         df_k1_buf_start = -1;
                         if (it->second.df_kv_pages > 0) {
-                            df_cow.restore_snapshot(it->second.df_kv_snap_pages,
-                                [&](int pg, const std::vector<uint8_t> & src) { dw.restore_kv_page_from_host(pg, src, s); });
+                            uint8_t * pin = st.ensure_cow_pin(16ULL * 1024 * 1024);
+                            df_cow.restore_snapshot_runs(it->second.df_kv_snap_pages,
+                                [&](int p0, int run, const std::vector<const std::vector<uint8_t> *> & srcs) {
+                                    dw.restore_kv_runs_from_host(p0, run, srcs, pin, st.h_cow_pin_cap, s);
+                                });
                         } else {
                             df_cow.reset();
                         }
@@ -531,6 +556,7 @@ static int run_daemon_loop(
                         }
                     } else {
                         // Fast graphed token-by-token prefill for short deltas (1..31 toks) & ff_tokens!
+                        st.wake_cpu_moe();
                         for (int idx = 0; idx < n_toks; ++idx) {
                             int32_t cur_pos = pos0 + idx;
                             int32_t cur_tok = toks[idx];
@@ -553,6 +579,8 @@ static int run_daemon_loop(
                 }
             }
             HIP_CHECK(hipStreamSynchronize(s));
+            st.flush_prefill_moe_promotions(model);
+            st.flush_decode_moe_promotions(model, 16);
             float ms = (float)(std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count() * 1000.0);
             uint8_t resp[8]; int32_t ok = 0;
             memcpy(resp, &ok, 4); memcpy(resp + 4, &ms, 4);
@@ -622,12 +650,15 @@ static int run_daemon_loop(
                     else dispatch_forward_pass(model, st, arch, false, false, nullptr);
                 }
             } else {
+                st.wake_cpu_moe();
                 if (use_graph && st.graph_exec) HIP_CHECK(hipGraphLaunch(st.graph_exec, s));
                 else dispatch_forward_pass(model, st, arch, false, false, nullptr);
             }
             if (save_h) HIP_CHECK(hipMemcpyAsync(d_last_h, st.d_x, (size_t)model.n_embd * sizeof(float), hipMemcpyDeviceToDevice, s));
             int32_t tok = run_sample_single(st.d_logits, st.d_part_val, st.d_part_idx, cfg, mask, (int)nm, hids, hcnt, (int)nh, nullptr);
             if (!daemon_write_frame(rpc_out, D_CMD_STEP_K1, &tok, 4)) break;
+            // Overlap rate-limited hot-expert promotion with Python SSE streaming turnaround (completes before next RPC!)
+            st.flush_decode_moe_promotions(model);
 
         } else if (hdr.op == D_CMD_MTP_INIT_DRAFT) {
             if (hdr.len < 52) break;
@@ -974,6 +1005,7 @@ static int run_daemon_loop(
             int32_t in_pos[3]  = { trunk_pos, trunk_pos + 1, trunk_pos + 2 };
             HIP_CHECK(hipMemcpyAsync(mw.d_toks2, in_toks, 12, hipMemcpyHostToDevice, s));
             HIP_CHECK(hipMemcpyAsync(mw.d_pos2,  in_pos,  12, hipMemcpyHostToDevice, s));
+            st.wake_cpu_moe();
             if (use_graph && mw.graph_k3_exec) HIP_CHECK(hipGraphLaunch(mw.graph_k3_exec, s));
             else dispatch_trunk_k3_verify(model, st, arch, mw);
 
@@ -1266,6 +1298,7 @@ static int run_daemon_loop(
             int32_t in_pos[3]  = { trunk_pos, trunk_pos + 1, trunk_pos + 2 };
             HIP_CHECK(hipMemcpyAsync(mw.d_toks2, in_toks, 12, hipMemcpyHostToDevice, s));
             HIP_CHECK(hipMemcpyAsync(mw.d_pos2,  in_pos,  12, hipMemcpyHostToDevice, s));
+            st.wake_cpu_moe();
             if (use_graph && mw.graph_k3_exec) HIP_CHECK(hipGraphLaunch(mw.graph_k3_exec, s));
             else dispatch_trunk_k3_verify(model, st, arch, mw);
 
@@ -1343,6 +1376,7 @@ static int run_daemon_loop(
             HIP_CHECK(hipStreamSynchronize(s));
             int32_t resp[4] = { n_acc, t0, t1, t2 };
             if (!daemon_write_frame(rpc_out, D_CMD_TRUNK_VERIFY_K3, resp, 16)) break;
+            st.flush_decode_moe_promotions(model);
 
         } else if (hdr.op == D_CMD_DFLASH_DRAFT) {
             if (hdr.len < 16) break;

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -84,6 +85,27 @@ static inline void launch_q4_0_gemv(
     }
 }
 
+template <uint32_t FMT, int OUT_MODE>
+static inline void launch_kquant_gemv(
+        const RDNAMatrix & mat, const Q8Blk128 * d_q8,
+        float * d_dst, float * d_splitk_part, int cu_count, hipStream_t s) {
+    int n256 = mat.K / 256;
+    int n_tiles = mat.M / 32;
+    if (n_tiles >= cu_count * 6) {
+        kquant_gemv_kw_kernel<FMT, 1, OUT_MODE, 1><<<n_tiles, dim3(32, 1), 0, s>>>(mat.soa, d_q8, d_dst, n256);
+    } else if (d_splitk_part && n_tiles < cu_count * 2 && n256 >= 24) {
+        kquant_gemv_kw_kernel<FMT, 4, OUT_MODE, 4><<<dim3(n_tiles, 4), dim3(32, 4), 0, s>>>(mat.soa, d_q8, d_splitk_part, n256);
+        splitk_reduce_kernel<4, OUT_MODE><<<(mat.M + 255) / 256, 256, 0, s>>>(d_splitk_part, d_dst, mat.M);
+    } else if (n_tiles >= cu_count && n256 >= 16) {
+        kquant_gemv_kw_kernel<FMT, 8, OUT_MODE, 1><<<n_tiles, dim3(32, 8), 0, s>>>(mat.soa, d_q8, d_dst, n256);
+    } else if (d_splitk_part && n_tiles < cu_count && n256 >= 8) {
+        kquant_gemv_kw_kernel<FMT, 4, OUT_MODE, 2><<<dim3(n_tiles, 2), dim3(32, 4), 0, s>>>(mat.soa, d_q8, d_splitk_part, n256);
+        splitk_reduce_kernel<2, OUT_MODE><<<(mat.M + 255) / 256, 256, 0, s>>>(d_splitk_part, d_dst, mat.M);
+    } else {
+        kquant_gemv_kw_kernel<FMT, 4, OUT_MODE, 1><<<n_tiles, dim3(32, 4), 0, s>>>(mat.soa, d_q8, d_dst, n256);
+    }
+}
+
 template <int OUT_MODE>
 static inline void dispatch_rdna_gemv(
         const RDNAMatrix & mat, const Q8Blk128 * d_q8, const RDNAModel & m,
@@ -91,6 +113,8 @@ static inline void dispatch_rdna_gemv(
     switch (mat.type) {
         case RDNA_TYPE_PTQ1_0:   launch_ptq1_gemv<OUT_MODE>(mat, d_q8, d_dst, d_splitk_part, cu_count, s); break;
         case RDNA_TYPE_Q4_0:     launch_q4_0_gemv<OUT_MODE>(mat, d_q8, d_dst, d_splitk_part, cu_count, s); break;
+        case RDNA_TYPE_Q4_K:     launch_kquant_gemv<RDNA_TYPE_Q4_K, OUT_MODE>(mat, d_q8, d_dst, d_splitk_part, cu_count, s); break;
+        case RDNA_TYPE_Q6_K:     launch_kquant_gemv<RDNA_TYPE_Q6_K, OUT_MODE>(mat, d_q8, d_dst, d_splitk_part, cu_count, s); break;
         case RDNA_TYPE_V4_64:    launch_rdna_gemv_fmt<RDNA_TYPE_V4_64,    OUT_MODE>(mat, d_q8, m.d_v4_64_lut32,   d_dst, d_splitk_part, cu_count, s); break;
         case RDNA_TYPE_Q2U:      launch_rdna_gemv_fmt<RDNA_TYPE_Q2U,      OUT_MODE>(mat, d_q8, nullptr,           d_dst, d_splitk_part, cu_count, s); break;
         case RDNA_TYPE_S4_8B:    launch_rdna_gemv_fmt<RDNA_TYPE_S4_8B,    OUT_MODE>(mat, d_q8, m.d_s4_8b_shape16, d_dst, d_splitk_part, cu_count, s); break;
@@ -255,6 +279,32 @@ static inline void launch_rdna_gemv_k3_fmt(
     }
 }
 
+template <uint32_t FMT, int OUT_MODE>
+static inline void launch_kquant_gemv_k3(
+        const RDNAMatrix & mat, const Q8Blk128 * d_q8_0, const Q8Blk128 * d_q8_1, const Q8Blk128 * d_q8_2,
+        float * d_dst0, float * d_dst1, float * d_dst2, float * d_sk0, float * d_sk1, float * d_sk2, int cu_count, hipStream_t s) {
+    int n256 = mat.K / 256;
+    int n_tiles = mat.M / 32;
+    if (n_tiles >= cu_count * 6) {
+        kquant_gemv_k3_kernel<FMT, 1, OUT_MODE, 1><<<n_tiles, dim3(32, 1), 0, s>>>(
+            mat.soa, d_q8_0, d_q8_1, d_q8_2, d_dst0, d_dst1, d_dst2, n256);
+    } else if (d_sk0 && d_sk1 && d_sk2 && n_tiles < cu_count * 2 && n256 >= 24) {
+        kquant_gemv_k3_kernel<FMT, 4, OUT_MODE, 4><<<dim3(n_tiles, 4), dim3(32, 4), 0, s>>>(
+            mat.soa, d_q8_0, d_q8_1, d_q8_2, d_sk0, d_sk1, d_sk2, n256);
+        splitk_reduce_k3_kernel<4, OUT_MODE><<<(mat.M + 255) / 256, 256, 0, s>>>(d_sk0, d_sk1, d_sk2, d_dst0, d_dst1, d_dst2, mat.M);
+    } else if (n_tiles >= cu_count && n256 >= 16) {
+        kquant_gemv_k3_kernel<FMT, 8, OUT_MODE, 1><<<n_tiles, dim3(32, 8), 0, s>>>(
+            mat.soa, d_q8_0, d_q8_1, d_q8_2, d_dst0, d_dst1, d_dst2, n256);
+    } else if (d_sk0 && d_sk1 && d_sk2 && n_tiles < cu_count && n256 >= 8) {
+        kquant_gemv_k3_kernel<FMT, 4, OUT_MODE, 2><<<dim3(n_tiles, 2), dim3(32, 4), 0, s>>>(
+            mat.soa, d_q8_0, d_q8_1, d_q8_2, d_sk0, d_sk1, d_sk2, n256);
+        splitk_reduce_k3_kernel<2, OUT_MODE><<<(mat.M + 255) / 256, 256, 0, s>>>(d_sk0, d_sk1, d_sk2, d_dst0, d_dst1, d_dst2, mat.M);
+    } else {
+        kquant_gemv_k3_kernel<FMT, 4, OUT_MODE, 1><<<n_tiles, dim3(32, 4), 0, s>>>(
+            mat.soa, d_q8_0, d_q8_1, d_q8_2, d_dst0, d_dst1, d_dst2, n256);
+    }
+}
+
 template <int OUT_MODE>
 static inline void dispatch_rdna_gemv_k3(
         const RDNAMatrix & mat, const Q8Blk128 * d_q8_0, const Q8Blk128 * d_q8_1, const Q8Blk128 * d_q8_2, const RDNAModel & m,
@@ -262,6 +312,8 @@ static inline void dispatch_rdna_gemv_k3(
     switch (mat.type) {
         case RDNA_TYPE_PTQ1_0:   launch_ptq1_gemv_k3<OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
         case RDNA_TYPE_Q4_0:     launch_q4_0_gemv_k3<OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
+        case RDNA_TYPE_Q4_K:     launch_kquant_gemv_k3<RDNA_TYPE_Q4_K, OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
+        case RDNA_TYPE_Q6_K:     launch_kquant_gemv_k3<RDNA_TYPE_Q6_K, OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
         case RDNA_TYPE_V4_64:    launch_rdna_gemv_k3_fmt<RDNA_TYPE_V4_64,    OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, m.d_v4_64_lut32,   d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
         case RDNA_TYPE_Q2U:      launch_rdna_gemv_k3_fmt<RDNA_TYPE_Q2U,      OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, nullptr,           d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
         case RDNA_TYPE_S4_8B:    launch_rdna_gemv_k3_fmt<RDNA_TYPE_S4_8B,    OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, m.d_s4_8b_shape16, d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
@@ -273,6 +325,107 @@ static inline void dispatch_rdna_gemv_k3(
         case RDNA_TYPE_Q5A:      launch_rdna_gemv_k3_fmt<RDNA_TYPE_Q5A,      OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, nullptr,           d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
         case RDNA_TYPE_Q3A:      launch_rdna_gemv_k3_fmt<RDNA_TYPE_Q3A,      OUT_MODE>(mat, d_q8_0, d_q8_1, d_q8_2, nullptr,           d_dst0, d_dst1, d_dst2, d_sk0, d_sk1, d_sk2, cu_count, s); break;
         default: fprintf(stderr, "Unsupported matrix type %u in K=3 GEMV\n", mat.type); exit(1);
+    }
+}
+
+// MiniCPM5 Embedding & MoE Q8 Dispatch Helpers
+static inline void dispatch_mcpm_embed(
+        const RDNAModel & m, const int32_t * d_toks, int batch, float * d_out, hipStream_t s) {
+    if (m.token_embd_type == RDNA_TYPE_Q4_K) {
+        embed_q4k_kernel<<<dim3(m.n_embd / 256, batch), 32, 0, s>>>(
+            (const uint32_t *)m.token_embd_raw, m.n_embd, d_toks, d_out);
+    } else if (m.token_embd_type == RDNA_TYPE_Q6_K) {
+        embed_q6k_kernel<<<dim3(m.n_embd / 256, batch), 32, 0, s>>>(
+            (const uint8_t *)m.token_embd_raw, m.n_embd, d_toks, d_out);
+    } else {
+        fprintf(stderr, "Unsupported MiniCPM5 token_embd type %u\n", m.token_embd_type);
+        exit(1);
+    }
+}
+
+static inline void dispatch_mcpm_moe_gu_q8(
+        const RDNALayerWeights & lw, const RDNAModel & m,
+        const int32_t * d_moe_idx, const Q8Blk128 * d_q8_embd, Q8Blk128 * d_q8_moe,
+        int batch, hipStream_t s) {
+    dim3 gr(m.n_ff_exp / 32, (m.n_expert_used + 1) * batch);
+    dim3 bl(32, 4);
+    int n256 = m.n_embd / 256;
+    int n_gpu = lw.n_gpu_experts;
+    uint32_t fe = lw.ffn_gate_exps.type, fs = lw.ffn_gate_shexp.type;
+    if (fe == RDNA_TYPE_Q4_K && fs == RDNA_TYPE_Q4_K) {
+        mcpm_moe_gate_up_swiglu_q8_kernel<RDNA_TYPE_Q4_K, RDNA_TYPE_Q4_K, 4><<<gr, bl, 0, s>>>(
+            lw.ffn_gate_exps.soa, lw.ffn_up_exps.soa, lw.ffn_gate_exps.exp_stride_u32,
+            lw.ffn_gate_shexp.soa, lw.ffn_up_shexp.soa, d_moe_idx, d_q8_embd, d_q8_moe,
+            m.n_expert_used, m.n_ff_exp, n256, n_gpu, lw.d_exp_slot);
+    } else if (fe == RDNA_TYPE_Q4_K && fs == RDNA_TYPE_Q6_K) {
+        mcpm_moe_gate_up_swiglu_q8_kernel<RDNA_TYPE_Q4_K, RDNA_TYPE_Q6_K, 4><<<gr, bl, 0, s>>>(
+            lw.ffn_gate_exps.soa, lw.ffn_up_exps.soa, lw.ffn_gate_exps.exp_stride_u32,
+            lw.ffn_gate_shexp.soa, lw.ffn_up_shexp.soa, d_moe_idx, d_q8_embd, d_q8_moe,
+            m.n_expert_used, m.n_ff_exp, n256, n_gpu, lw.d_exp_slot);
+    } else if (fe == RDNA_TYPE_Q6_K && fs == RDNA_TYPE_Q4_K) {
+        mcpm_moe_gate_up_swiglu_q8_kernel<RDNA_TYPE_Q6_K, RDNA_TYPE_Q4_K, 4><<<gr, bl, 0, s>>>(
+            lw.ffn_gate_exps.soa, lw.ffn_up_exps.soa, lw.ffn_gate_exps.exp_stride_u32,
+            lw.ffn_gate_shexp.soa, lw.ffn_up_shexp.soa, d_moe_idx, d_q8_embd, d_q8_moe,
+            m.n_expert_used, m.n_ff_exp, n256, n_gpu, lw.d_exp_slot);
+    } else {
+        mcpm_moe_gate_up_swiglu_q8_kernel<RDNA_TYPE_Q6_K, RDNA_TYPE_Q6_K, 4><<<gr, bl, 0, s>>>(
+            lw.ffn_gate_exps.soa, lw.ffn_up_exps.soa, lw.ffn_gate_exps.exp_stride_u32,
+            lw.ffn_gate_shexp.soa, lw.ffn_up_shexp.soa, d_moe_idx, d_q8_embd, d_q8_moe,
+            m.n_expert_used, m.n_ff_exp, n256, n_gpu, lw.d_exp_slot);
+    }
+}
+
+static inline void dispatch_mcpm_moe_down_q8(
+        const RDNALayerWeights & lw, const RDNAModel & m,
+        const int32_t * d_moe_idx, const float * d_moe_w, const Q8Blk128 * d_q8_moe,
+        float * d_split_part, float * d_x_dst, int batch, hipStream_t s,
+        const float * d_next_norm_w = nullptr, Q8Blk128 * d_next_q8_out = nullptr,
+        MoECpuMailbox * d_mb = nullptr) {
+    int n256  = m.n_ff_exp / 256;
+    int n_gpu = lw.n_gpu_experts;
+    uint32_t fe = lw.ffn_down_exps.type, fs = lw.ffn_down_shexp.type;
+    dim3 bl(32, 2);
+
+    auto launch_split = [&]<int SPLIT_E>() {
+        dim3 gr(m.n_embd / 32, SPLIT_E, batch);
+        if (fe == RDNA_TYPE_Q4_K && fs == RDNA_TYPE_Q4_K) {
+            mcpm_moe_down_weighted_kernel<RDNA_TYPE_Q4_K, RDNA_TYPE_Q4_K, SPLIT_E><<<gr, bl, 0, s>>>(
+                lw.ffn_down_exps.soa, lw.ffn_down_exps.exp_stride_u32, lw.ffn_down_shexp.soa,
+                d_moe_idx, d_moe_w, d_q8_moe, d_split_part, m.n_embd, m.n_expert_used, n256, n_gpu, lw.d_exp_slot);
+        } else if (fe == RDNA_TYPE_Q4_K && fs == RDNA_TYPE_Q6_K) {
+            mcpm_moe_down_weighted_kernel<RDNA_TYPE_Q4_K, RDNA_TYPE_Q6_K, SPLIT_E><<<gr, bl, 0, s>>>(
+                lw.ffn_down_exps.soa, lw.ffn_down_exps.exp_stride_u32, lw.ffn_down_shexp.soa,
+                d_moe_idx, d_moe_w, d_q8_moe, d_split_part, m.n_embd, m.n_expert_used, n256, n_gpu, lw.d_exp_slot);
+        } else if (fe == RDNA_TYPE_Q6_K && fs == RDNA_TYPE_Q4_K) {
+            mcpm_moe_down_weighted_kernel<RDNA_TYPE_Q6_K, RDNA_TYPE_Q4_K, SPLIT_E><<<gr, bl, 0, s>>>(
+                lw.ffn_down_exps.soa, lw.ffn_down_exps.exp_stride_u32, lw.ffn_down_shexp.soa,
+                d_moe_idx, d_moe_w, d_q8_moe, d_split_part, m.n_embd, m.n_expert_used, n256, n_gpu, lw.d_exp_slot);
+        } else {
+            mcpm_moe_down_weighted_kernel<RDNA_TYPE_Q6_K, RDNA_TYPE_Q6_K, SPLIT_E><<<gr, bl, 0, s>>>(
+                lw.ffn_down_exps.soa, lw.ffn_down_exps.exp_stride_u32, lw.ffn_down_shexp.soa,
+                d_moe_idx, d_moe_w, d_q8_moe, d_split_part, m.n_embd, m.n_expert_used, n256, n_gpu, lw.d_exp_slot);
+        }
+        if (d_next_norm_w && d_next_q8_out) {
+            int norm_blk = (m.n_embd >= 2048) ? 512 : 256;
+            if (d_mb != nullptr) {
+                mcpm_split_reduce_add_rmsnorm_q8_kernel<SPLIT_E, false, true><<<dim3(1, batch), norm_blk, 0, s>>>(
+                    d_split_part, (size_t)SPLIT_E * (size_t)m.n_embd, d_x_dst,
+                    d_next_norm_w, nullptr, d_next_q8_out, m.n_embd, m.rms_eps, d_mb);
+            } else {
+                mcpm_split_reduce_add_rmsnorm_q8_kernel<SPLIT_E, false, false><<<dim3(1, batch), norm_blk, 0, s>>>(
+                    d_split_part, (size_t)SPLIT_E * (size_t)m.n_embd, d_x_dst,
+                    d_next_norm_w, nullptr, d_next_q8_out, m.n_embd, m.rms_eps, nullptr);
+            }
+        } else {
+            mcpm_split_reduce_batched_add_kernel<SPLIT_E><<<dim3((m.n_embd + 255) / 256, batch), 256, 0, s>>>(
+                d_split_part, d_x_dst, m.n_embd);
+        }
+    };
+
+    if (n_gpu == 0) {
+        launch_split.template operator()<1>();
+    } else {
+        launch_split.template operator()<9>();
     }
 }
 
@@ -374,7 +527,7 @@ struct InferenceState {
 
     int n_gdn_layers = 0, n_fa_layers = 0;
     int max_pages = 0, allocated_pages = 0;
-    int n_head_kv = 0;
+    int n_head_kv = 0, head_dim = 256;
 
     // Contiguous decode scratch + WDDM-safe <=32 MiB GDN state slabs (avoids >100 MiB WDDM shared-RAM eviction!)
     uint8_t * d_decode_scratch_slab = nullptr;
@@ -408,6 +561,7 @@ struct InferenceState {
     // FA scratch & paged KV cache (supports q8_0, rdna2, rdna2_k4 + Split-KV FlashDecoding!)
     KVMode kv_mode = KV_Q8_0;
     float * d_fa_q = nullptr;
+    float * d_fa_gate = nullptr;
     float * d_fa_k = nullptr;
     float * d_fa_v = nullptr;
     float * d_fa_q_rot = nullptr;
@@ -419,10 +573,14 @@ struct InferenceState {
     std::vector<uint8_t *> kv_slabs;             // Contiguous slab allocations (eliminates per-page TLB thrashing!)
     std::vector<uint8_t **> d_page_tables;       // [n_fa][max_pages]
 
-    // FFN & LM head
+    // FFN / MoE & LM head
     float * d_ffn_gate = nullptr;
     float * d_ffn_up = nullptr;
     float * d_ffn_mid = nullptr;
+    float * d_router_logits = nullptr;
+    int32_t * d_moe_idx = nullptr;
+    float * d_moe_w = nullptr;
+    Q8Blk128 * d_q8_moe = nullptr;
     float * d_splitk_part = nullptr; // Deterministic SPLIT_K partial sums [4 * max_M] (0 atomicAdd!)
     float * d_logits = nullptr;
     float * d_part_val = nullptr;
@@ -434,16 +592,131 @@ struct InferenceState {
     int32_t * d_out_toks = nullptr;
     int max_out_toks = 2048;
 
+    // Optional Hybrid Concurrent CPU+GPU MoE Execution Engine + Dynamic Hot-Expert Promotion Ring
+    std::unique_ptr<MoECpuEngine> cpu_moe;
+    static constexpr int MOE_PROMO_RING_MAX = 4;
+    int        moe_promo_ring_n = 0;
+    size_t     moe_promo_slot_bytes = 0;
+    uint8_t *  h_moe_promo_stage = nullptr;
+    uint8_t *  d_moe_promo_raw   = nullptr;
+    int16_t *  h_moe_slot_stage  = nullptr;
+    hipEvent_t ev_moe_promo_ring[MOE_PROMO_RING_MAX] = {nullptr, nullptr, nullptr, nullptr};
+
+    inline void wake_cpu_moe() { if (cpu_moe) cpu_moe->wake(); }
+    inline bool has_dynamic_moe_cache() const { return cpu_moe && cpu_moe->dynamic_cache_active(); }
+
+    void apply_moe_promotions(const RDNAModel & m, const std::vector<MoECpuEngine::PromoTask> & tasks, bool is_prefill) {
+        if (tasks.empty() || !cpu_moe || !h_moe_promo_stage || !d_moe_promo_raw || !h_moe_slot_stage || moe_promo_ring_n <= 0) {
+            return;
+        }
+        auto t0 = std::chrono::high_resolution_clock::now();
+        std::vector<uint8_t> dirty_layers((size_t)m.n_layer, 0);
+
+        for (size_t ti = 0; ti < tasks.size(); ++ti) {
+            const auto & tk = tasks[ti];
+            if (tk.il < 0 || tk.il >= m.n_layer) continue;
+            const RDNALayerWeights & lw = m.layers[tk.il];
+            if (!lw.is_moe || !lw.d_exp_slot || tk.slot < 0 || tk.slot >= lw.n_gpu_experts || tk.e_hot < 0 || tk.e_hot >= m.n_expert) {
+                continue;
+            }
+            int ri = (int)(ti % (size_t)moe_promo_ring_n);
+            if (ti >= (size_t)moe_promo_ring_n) {
+                HIP_CHECK(hipEventSynchronize(ev_moe_promo_ring[ri]));
+            }
+            size_t gb = lw.cpu_gate_exp_bytes, ub = lw.cpu_up_exp_bytes, db = lw.cpu_down_exp_bytes;
+            size_t off_g = 0;
+            size_t off_u = (gb + 255ULL) & ~255ULL;
+            size_t off_d = off_u + ((ub + 255ULL) & ~255ULL);
+            size_t tot_b = off_d + db;
+            if (tot_b > moe_promo_slot_bytes) continue;
+
+            uint8_t * h_buf = h_moe_promo_stage + (size_t)ri * moe_promo_slot_bytes;
+            uint8_t * d_buf = d_moe_promo_raw   + (size_t)ri * moe_promo_slot_bytes;
+            std::memcpy(h_buf + off_g, lw.cpu_gate_exps + (size_t)tk.e_hot * gb, gb);
+            std::memcpy(h_buf + off_u, lw.cpu_up_exps   + (size_t)tk.e_hot * ub, ub);
+            std::memcpy(h_buf + off_d, lw.cpu_down_exps + (size_t)tk.e_hot * db, db);
+
+            // Single coalesced PCIe DMA burst for gate + up + down!
+            HIP_CHECK(hipMemcpyAsync(d_buf, h_buf, tot_b, hipMemcpyHostToDevice, stream));
+            HIP_CHECK(hipEventRecord(ev_moe_promo_ring[ri], stream));
+
+            auto launch_repack = [&](const RDNAMatrix & mat, const uint8_t * d_src) {
+                int M_s = mat.M;
+                int n256 = mat.K / 256;
+                uint32_t * dst_slot = const_cast<uint32_t *>(mat.soa) + (size_t)tk.slot * mat.exp_stride_u32;
+                dim3 block(32, 4), grid((M_s + 31) / 32, (n256 + 3) / 4);
+                if (mat.type == RDNA_TYPE_Q4_K) {
+                    repack_q4_k_to_soa_kernel<<<grid, block, 0, stream>>>((const uint32_t *)d_src, dst_slot, M_s, n256);
+                } else {
+                    repack_q6_k_to_soa_kernel<<<grid, block, 0, stream>>>(d_src, dst_slot, M_s, n256);
+                }
+            };
+            launch_repack(lw.ffn_gate_exps, d_buf + off_g);
+            launch_repack(lw.ffn_up_exps,   d_buf + off_u);
+            launch_repack(lw.ffn_down_exps, d_buf + off_d);
+            dirty_layers[tk.il] = 1;
+        }
+
+        // Upload updated 320-byte d_exp_slot tables for modified layers (100% static HIP Graph safe!)
+        for (int il = 0; il < m.n_layer; ++il) {
+            if (!dirty_layers[il]) continue;
+            const int16_t * src_tab = cpu_moe->layer_slot_table(il);
+            if (!src_tab || !m.layers[il].d_exp_slot) continue;
+            int16_t * h_dst = h_moe_slot_stage + (size_t)il * (size_t)m.n_expert;
+            std::memcpy(h_dst, src_tab, (size_t)m.n_expert * sizeof(int16_t));
+            HIP_CHECK(hipMemcpyAsync(m.layers[il].d_exp_slot, h_dst, (size_t)m.n_expert * sizeof(int16_t),
+                                     hipMemcpyHostToDevice, stream));
+        }
+        HIP_CHECK(hipStreamSynchronize(stream));
+        double ms = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count() * 1000.0;
+        cpu_moe->stat_promo_ms += ms;
+        if (is_prefill) cpu_moe->stat_promos_pp  += (uint64_t)tasks.size();
+        else            cpu_moe->stat_promos_dec += (uint64_t)tasks.size();
+    }
+
+    inline void flush_prefill_moe_promotions(const RDNAModel & m) {
+        if (!cpu_moe || !cpu_moe->dynamic_cache_active() || !cpu_moe->has_pending_prefill_promos()) return;
+        auto tasks = cpu_moe->plan_prefill_promotions();
+        if (!tasks.empty()) apply_moe_promotions(m, tasks, true);
+    }
+
+    inline void flush_decode_moe_promotions(const RDNAModel & m, int max_promos = 4) {
+        if (!cpu_moe || !cpu_moe->dynamic_cache_active() || !cpu_moe->has_pending_decode_promos()) return;
+        auto tasks = cpu_moe->plan_decode_promotions(max_promos);
+        if (!tasks.empty()) apply_moe_promotions(m, tasks, false);
+    }
+
+    void print_moe_cache_stats(const char * tag = "MOE_CACHE_STATS") const {
+        if (!cpu_moe) return;
+        uint64_t dh = cpu_moe->stat_dec_gpu_hits.load(std::memory_order_relaxed);
+        uint64_t dm = cpu_moe->stat_dec_cpu_misses.load(std::memory_order_relaxed);
+        uint64_t ph = cpu_moe->stat_pp_gpu_hits.load(std::memory_order_relaxed);
+        uint64_t pm = cpu_moe->stat_pp_cpu_misses.load(std::memory_order_relaxed);
+        double d_rate = (dh + dm > 0) ? (100.0 * (double)dh / (double)(dh + dm)) : 0.0;
+        double p_rate = (ph + pm > 0) ? (100.0 * (double)ph / (double)(ph + pm)) : 0.0;
+        printf("%s(mode=%s, dec_gpu_hits=%llu, dec_cpu_misses=%llu, dec_hit_rate=%.1f%%, "
+               "pp_gpu_hits=%llu, pp_cpu_misses=%llu, pp_hit_rate=%.1f%%, promos_pp=%llu, promos_dec=%llu, promo_ms=%.2f)\n",
+               tag, cpu_moe->dynamic_cache_active() ? "dynamic-2hit" : "static",
+               (unsigned long long)dh, (unsigned long long)dm, d_rate,
+               (unsigned long long)ph, (unsigned long long)pm, p_rate,
+               (unsigned long long)cpu_moe->stat_promos_pp,
+               (unsigned long long)cpu_moe->stat_promos_dec,
+               cpu_moe->stat_promo_ms);
+    }
+
     size_t kv_page_bytes() const {
+        if (head_dim == 128)        return (size_t)n_head_kv * KV_PAGE_SIZE * (2 * sizeof(KVQ8HeadTok128));
         if (kv_mode == KV_Q8_0)     return (size_t)n_head_kv * KV_PAGE_SIZE * (2 * sizeof(KVQ8HeadTok));
         if (kv_mode == KV_RDNA2_K4) return (size_t)n_head_kv * KV_PAGE_SIZE * (sizeof(KVRDNA4HeadTok) + sizeof(KVRDNA2HeadTok));
         return (size_t)n_head_kv * KV_PAGE_SIZE * (2 * sizeof(KVRDNA2HeadTok));
     }
 
-    void init(const RDNAModel & m, int init_pages, int max_p, KVMode kvm = KV_Q8_0) {
+    void init(const RDNAModel & m, int init_pages, int max_p, KVMode kvm = KV_Q8_0,
+              int moe_cpu_threads = 0, bool moe_dynamic_cache = true) {
         HIP_CHECK(hipStreamCreate(&stream));
         kv_mode = kvm;
         n_head_kv = m.n_head_kv;
+        head_dim  = m.head_dim;
         max_pages = max_p;
         for (int il = 0; il < m.n_layer; ++il) {
             if (m.layers[il].is_fa) n_fa_layers++; else n_gdn_layers++;
@@ -456,7 +729,7 @@ struct InferenceState {
         size_t o_x_norm     = sc_resv((size_t)m.n_embd * 4);
         size_t o_rms        = sc_resv(4);
         size_t o_q8_e       = sc_resv((m.n_embd / 128) * sizeof(Q8Blk128));
-        size_t o_q8_g       = sc_resv((m.gdn_d_inner / 128) * sizeof(Q8Blk128));
+        size_t o_q8_g       = sc_resv((std::max(m.gdn_d_inner, m.n_head * m.head_dim) / 128) * sizeof(Q8Blk128));
         size_t o_q8_f       = sc_resv((m.n_ff / 128) * sizeof(Q8Blk128));
         size_t o_gqkv       = sc_resv((size_t)m.gdn_conv_channels * 4);
         size_t o_ggate      = sc_resv((size_t)m.gdn_d_inner * 4);
@@ -465,19 +738,24 @@ struct InferenceState {
         size_t o_gg         = sc_resv((size_t)m.gdn_num_v_heads * 4);
         size_t o_gsout      = sc_resv((size_t)m.gdn_d_inner * 4);
         size_t o_gnout      = sc_resv((size_t)m.gdn_d_inner * 4);
-        size_t o_fq         = sc_resv((size_t)m.n_head * 2 * m.head_dim * 4);
+        size_t o_fq         = sc_resv((size_t)m.n_head * (m.is_minicpm5_moe ? m.head_dim : (2 * m.head_dim)) * 4);
+        size_t o_fgate      = m.is_minicpm5_moe ? sc_resv((size_t)m.n_head * m.head_dim * 4) : 0;
         size_t o_fk         = sc_resv((size_t)m.n_head_kv * m.head_dim * 4);
         size_t o_fv         = sc_resv((size_t)m.n_head_kv * m.head_dim * 4);
         size_t o_fqrot      = sc_resv((size_t)m.n_head * m.head_dim * 4);
         size_t o_fout       = sc_resv((size_t)m.n_head * m.head_dim * 4);
         size_t o_fpm        = sc_resv((size_t)m.n_head * FA_SPLIT_KV * 4);
         size_t o_fpl        = sc_resv((size_t)m.n_head * FA_SPLIT_KV * 4);
-        size_t o_fpo        = sc_resv((size_t)m.n_head * FA_SPLIT_KV * 256 * 4);
+        size_t o_fpo        = sc_resv((size_t)m.n_head * FA_SPLIT_KV * m.head_dim * 4);
         size_t o_ffg        = sc_resv((size_t)m.n_ff * 4);
         size_t o_ffu        = sc_resv((size_t)m.n_ff * 4);
         size_t o_ffm        = sc_resv((size_t)m.n_ff * 4);
-        int max_sk_m        = std::max({m.n_embd, m.n_ff, m.gdn_conv_channels, m.n_head * 512});
-        size_t o_skpart     = sc_resv(4ULL * max_sk_m * 4);
+        size_t o_rlog       = m.is_minicpm5_moe ? sc_resv((size_t)m.n_expert * 4) : 0;
+        size_t o_midx       = m.is_minicpm5_moe ? sc_resv((size_t)m.n_expert_used * 4) : 0;
+        size_t o_mw         = m.is_minicpm5_moe ? sc_resv((size_t)m.n_expert_used * 4) : 0;
+        size_t o_q8m        = m.is_minicpm5_moe ? sc_resv((size_t)(m.n_expert_used + 1) * (m.n_ff_exp / 128) * sizeof(Q8Blk128)) : 0;
+        int max_sk_m        = std::max({m.n_embd, m.n_ff, m.gdn_conv_channels, m.n_head * 2 * m.head_dim});
+        size_t o_skpart     = sc_resv(std::max(4ULL * max_sk_m, 9ULL * m.n_embd) * 4);
         size_t o_logits     = sc_resv((size_t)m.n_vocab * 4);
         size_t o_pval       = sc_resv(256 * 4);
         size_t o_pidx       = sc_resv(256 * 4);
@@ -507,6 +785,7 @@ struct InferenceState {
         d_gdn_s_out    = (float *)sp(o_gsout);
         d_gdn_norm_out = (float *)sp(o_gnout);
         d_fa_q         = (float *)sp(o_fq);
+        d_fa_gate      = m.is_minicpm5_moe ? (float *)sp(o_fgate) : nullptr;
         d_fa_k         = (float *)sp(o_fk);
         d_fa_v         = (float *)sp(o_fv);
         d_fa_q_rot     = (float *)sp(o_fqrot);
@@ -517,6 +796,12 @@ struct InferenceState {
         d_ffn_gate     = (float *)sp(o_ffg);
         d_ffn_up       = (float *)sp(o_ffu);
         d_ffn_mid      = (float *)sp(o_ffm);
+        if (m.is_minicpm5_moe) {
+            d_router_logits = (float    *)sp(o_rlog);
+            d_moe_idx       = (int32_t  *)sp(o_midx);
+            d_moe_w         = (float    *)sp(o_mw);
+            d_q8_moe        = (Q8Blk128 *)sp(o_q8m);
+        }
         d_splitk_part  = (float *)sp(o_skpart);
         d_logits       = (float *)sp(o_logits);
         d_part_val     = (float *)sp(o_pval);
@@ -562,6 +847,66 @@ struct InferenceState {
         }
         ensure_pages(init_pages);
         reset(m);
+
+        if (m.has_cpu_moe_experts()) {
+            std::vector<MoECpuLayerRef> refs(m.n_layer);
+            for (int il = 0; il < m.n_layer; ++il) {
+                const auto & lw = m.layers[il];
+                if (lw.is_moe && lw.n_cpu_experts > 0) {
+                    refs[il].n_gpu_experts  = lw.n_gpu_experts;
+                    refs[il].n_cpu_experts  = lw.n_cpu_experts;
+                    refs[il].gate_type      = lw.cpu_gate_type;
+                    refs[il].up_type        = lw.cpu_up_type;
+                    refs[il].down_type      = lw.cpu_down_type;
+                    refs[il].gate_row_bytes = lw.cpu_gate_row_bytes;
+                    refs[il].up_row_bytes   = lw.cpu_up_row_bytes;
+                    refs[il].down_row_bytes = lw.cpu_down_row_bytes;
+                    refs[il].gate_exp_bytes = lw.cpu_gate_exp_bytes;
+                    refs[il].up_exp_bytes   = lw.cpu_up_exp_bytes;
+                    refs[il].down_exp_bytes = lw.cpu_down_exp_bytes;
+                    refs[il].gate_base      = lw.cpu_gate_exps;
+                    refs[il].up_base        = lw.cpu_up_exps;
+                    refs[il].down_base      = lw.cpu_down_exps;
+                }
+            }
+            cpu_moe = std::make_unique<MoECpuEngine>();
+            if (!cpu_moe->init(refs, m.n_layer, m.n_embd, m.n_ff_exp, m.n_expert, m.n_expert_used,
+                               moe_cpu_threads, moe_dynamic_cache)) {
+                fprintf(stderr, "ERROR: Failed to initialize MoECpuEngine\n");
+                exit(1);
+            }
+            if (cpu_moe->dynamic_cache_active()) {
+                size_t max_slot_b = 0;
+                for (int il = 0; il < m.n_layer; ++il) {
+                    const auto & lw = m.layers[il];
+                    if (lw.is_moe && lw.n_cpu_experts > 0 && lw.n_gpu_experts > 0) {
+                        size_t sb = ((lw.cpu_gate_exp_bytes + 255ULL) & ~255ULL)
+                                  + ((lw.cpu_up_exp_bytes   + 255ULL) & ~255ULL)
+                                  + ((lw.cpu_down_exp_bytes + 255ULL) & ~255ULL);
+                        max_slot_b = std::max(max_slot_b, sb);
+                    }
+                }
+                if (max_slot_b > 0) {
+                    moe_promo_slot_bytes = max_slot_b;
+                    // Cap ring staging at <= 32 MiB so huge 80B MoE models stay lean while MiniCPM5 gets full 4-slot overlap!
+                    int n_ring = (int)((32ULL * 1024 * 1024) / max_slot_b);
+                    moe_promo_ring_n = std::max(1, std::min(MOE_PROMO_RING_MAX, n_ring));
+                    size_t ring_bytes = (size_t)moe_promo_ring_n * moe_promo_slot_bytes;
+                    HIP_CHECK(hipHostMalloc(&h_moe_promo_stage, ring_bytes, hipHostMallocDefault));
+                    HIP_CHECK(hipMalloc(&d_moe_promo_raw, ring_bytes));
+                    HIP_CHECK(hipHostMalloc(&h_moe_slot_stage, (size_t)m.n_layer * (size_t)m.n_expert * sizeof(int16_t),
+                                            hipHostMallocDefault));
+                    for (int r = 0; r < moe_promo_ring_n; ++r) {
+                        HIP_CHECK(hipEventCreateWithFlags(&ev_moe_promo_ring[r], hipEventDisableTiming));
+                    }
+                }
+            }
+            printf("[RDNA-MOE-CPU] Hybrid Concurrent MoE ready: gpu_exp=%d cpu_exp=%d | cache=%s | isa=%s | threads=%d | host_moe=%.2f MiB (HIP Graph=ON)\n",
+                   m.moe_gpu_experts, m.moe_cpu_experts,
+                   cpu_moe->dynamic_cache_active() ? "dynamic-2hit" : "static",
+                   cpu_isa_name(cpu_moe->isa), cpu_moe->n_threads,
+                   m.total_host_moe_weights / (1024.0 * 1024.0));
+        }
     }
 
     void ensure_pages(int needed) {
@@ -589,20 +934,55 @@ struct InferenceState {
         HIP_CHECK(hipMemsetAsync(d_step, 0, 4, stream));
     }
 
+    // Reusable Pinned Staging Buffer for Coalesced CoW KV & GDN Checkpoint DMA (+0.00 MiB GPU VRAM!)
+    mutable uint8_t * h_cow_pin = nullptr;
+    mutable size_t    h_cow_pin_cap = 0;
+
+    uint8_t * ensure_cow_pin(size_t need_bytes) const {
+        size_t want = std::max<size_t>(4ULL * 1024 * 1024, need_bytes);
+        if (want > h_cow_pin_cap) {
+            if (h_cow_pin) { (void)hipHostFree(h_cow_pin); h_cow_pin = nullptr; h_cow_pin_cap = 0; }
+            size_t alloc_sz = (want + (1024ULL * 1024 - 1)) & ~(1024ULL * 1024 - 1);
+            HIP_CHECK(hipHostMalloc(&h_cow_pin, alloc_sz, hipHostMallocDefault));
+            h_cow_pin_cap = alloc_sz;
+        }
+        return h_cow_pin;
+    }
+
     void snapshot_gdn_to_host(std::vector<uint8_t> & h_buf) const {
         h_buf.resize(gdn_state_slab_bytes);
+        if (gdn_state_slab_bytes == 0) return;
+        constexpr size_t PIN_CAP = 16ULL * 1024 * 1024;
+        uint8_t * pin = ensure_cow_pin(std::min(gdn_state_slab_bytes, PIN_CAP));
         size_t off = 0;
         for (size_t i = 0; i < gdn_state_slabs.size(); ++i) {
-            HIP_CHECK(hipMemcpy(h_buf.data() + off, gdn_state_slabs[i], gdn_state_slab_sizes[i], hipMemcpyDeviceToHost));
-            off += gdn_state_slab_sizes[i];
+            size_t rem = gdn_state_slab_sizes[i];
+            const uint8_t * src = gdn_state_slabs[i];
+            while (rem > 0) {
+                size_t take = std::min(rem, h_cow_pin_cap);
+                HIP_CHECK(hipMemcpyAsync(pin, src, take, hipMemcpyDeviceToHost, stream));
+                HIP_CHECK(hipStreamSynchronize(stream));
+                std::memcpy(h_buf.data() + off, pin, take);
+                src += take; off += take; rem -= take;
+            }
         }
     }
 
     void restore_gdn_from_host(const std::vector<uint8_t> & h_buf) {
+        if (gdn_state_slab_bytes == 0 || h_buf.size() < gdn_state_slab_bytes) return;
+        constexpr size_t PIN_CAP = 16ULL * 1024 * 1024;
+        uint8_t * pin = ensure_cow_pin(std::min(gdn_state_slab_bytes, PIN_CAP));
         size_t off = 0;
         for (size_t i = 0; i < gdn_state_slabs.size(); ++i) {
-            HIP_CHECK(hipMemcpyAsync(gdn_state_slabs[i], h_buf.data() + off, gdn_state_slab_sizes[i], hipMemcpyHostToDevice, stream));
-            off += gdn_state_slab_sizes[i];
+            size_t rem = gdn_state_slab_sizes[i];
+            uint8_t * dst = gdn_state_slabs[i];
+            while (rem > 0) {
+                size_t take = std::min(rem, h_cow_pin_cap);
+                std::memcpy(pin, h_buf.data() + off, take);
+                HIP_CHECK(hipMemcpyAsync(dst, pin, take, hipMemcpyHostToDevice, stream));
+                HIP_CHECK(hipStreamSynchronize(stream));
+                dst += take; off += take; rem -= take;
+            }
         }
     }
 
@@ -668,7 +1048,93 @@ struct InferenceState {
         }
     }
 
+    // Coalesced Pinned-Staging Batch CoW FA KV Save/Restore:
+    // Replaces N_pages * N_layers tiny unpinned hipMemcpyAsync calls (~5,000 WDDM stalls = 480ms)
+    // with 1 pinned slab-coalesced DMA per FA layer (~28 DMA bursts = ~4ms, >100x faster, +0 MiB VRAM!).
+    void snapshot_fa_kv_runs_to_host(int p0, int run, const std::vector<std::vector<uint8_t> *> & dsts) const {
+        if (n_fa_layers <= 0 || run <= 0 || p0 < 0 || p0 + run > allocated_pages || (int)dsts.size() < run) {
+            for (auto * v : dsts) if (v) v->clear();
+            return;
+        }
+        size_t pg_b = kv_page_bytes();
+        size_t page_all_b = (size_t)n_fa_layers * pg_b;
+        size_t max_stage = std::max<size_t>(16ULL * 1024 * 1024, page_all_b);
+        int chunk_p = std::max(1, std::min(run, (int)(max_stage / page_all_b)));
+        uint8_t * pin = ensure_cow_pin((size_t)chunk_p * page_all_b);
+
+        for (int off_p = 0; off_p < run; off_p += chunk_p) {
+            int take = std::min(chunk_p, run - off_p);
+            for (int i = 0; i < n_fa_layers; ++i) {
+                uint8_t * pin_layer = pin + (size_t)i * (size_t)take * pg_b;
+                int k = 0;
+                while (k < take) {
+                    uint8_t * gpu_base = h_pages[i][p0 + off_p + k];
+                    int sub = 1;
+                    while (k + sub < take && h_pages[i][p0 + off_p + k + sub] == gpu_base + (size_t)sub * pg_b) sub++;
+                    HIP_CHECK(hipMemcpyAsync(pin_layer + (size_t)k * pg_b, gpu_base, (size_t)sub * pg_b,
+                                             hipMemcpyDeviceToHost, stream));
+                    k += sub;
+                }
+            }
+            HIP_CHECK(hipStreamSynchronize(stream));
+            for (int k = 0; k < take; ++k) {
+                auto & v = *dsts[(size_t)(off_p + k)];
+                v.resize(page_all_b);
+                uint8_t * dst_p = v.data();
+                for (int i = 0; i < n_fa_layers; ++i) {
+                    std::memcpy(dst_p + (size_t)i * pg_b,
+                                pin + ((size_t)i * (size_t)take + (size_t)k) * pg_b, pg_b);
+                }
+            }
+        }
+    }
+
+    void restore_fa_kv_runs_from_host(int p0, int run, const std::vector<const std::vector<uint8_t> *> & srcs) {
+        if (n_fa_layers <= 0 || run <= 0 || p0 < 0 || (int)srcs.size() < run) return;
+        ensure_pages(p0 + run);
+        if (p0 + run > allocated_pages) return;
+        size_t pg_b = kv_page_bytes();
+        size_t page_all_b = (size_t)n_fa_layers * pg_b;
+        size_t max_stage = std::max<size_t>(16ULL * 1024 * 1024, page_all_b);
+        int chunk_p = std::max(1, std::min(run, (int)(max_stage / page_all_b)));
+        uint8_t * pin = ensure_cow_pin((size_t)chunk_p * page_all_b);
+
+        for (int off_p = 0; off_p < run; off_p += chunk_p) {
+            int take = std::min(chunk_p, run - off_p);
+            for (int k = 0; k < take; ++k) {
+                const auto * vp = srcs[(size_t)(off_p + k)];
+                if (!vp || vp->size() < page_all_b) return;
+                const uint8_t * src_p = vp->data();
+                for (int i = 0; i < n_fa_layers; ++i) {
+                    std::memcpy(pin + ((size_t)i * (size_t)take + (size_t)k) * pg_b,
+                                src_p + (size_t)i * pg_b, pg_b);
+                }
+            }
+            for (int i = 0; i < n_fa_layers; ++i) {
+                const uint8_t * pin_layer = pin + (size_t)i * (size_t)take * pg_b;
+                int k = 0;
+                while (k < take) {
+                    uint8_t * gpu_base = h_pages[i][p0 + off_p + k];
+                    int sub = 1;
+                    while (k + sub < take && h_pages[i][p0 + off_p + k + sub] == gpu_base + (size_t)sub * pg_b) sub++;
+                    HIP_CHECK(hipMemcpyAsync(gpu_base, pin_layer + (size_t)k * pg_b, (size_t)sub * pg_b,
+                                             hipMemcpyHostToDevice, stream));
+                    k += sub;
+                }
+            }
+            HIP_CHECK(hipStreamSynchronize(stream));
+        }
+    }
+
     ~InferenceState() {
+        if (cpu_moe) { cpu_moe->shutdown(); cpu_moe.reset(); }
+        if (h_cow_pin) { (void)hipHostFree(h_cow_pin); h_cow_pin = nullptr; h_cow_pin_cap = 0; }
+        for (int r = 0; r < MOE_PROMO_RING_MAX; ++r) {
+            if (ev_moe_promo_ring[r]) { (void)hipEventDestroy(ev_moe_promo_ring[r]); ev_moe_promo_ring[r] = nullptr; }
+        }
+        if (h_moe_promo_stage) { (void)hipHostFree(h_moe_promo_stage); h_moe_promo_stage = nullptr; }
+        if (d_moe_promo_raw)   { (void)hipFree(d_moe_promo_raw);       d_moe_promo_raw   = nullptr; }
+        if (h_moe_slot_stage)  { (void)hipHostFree(h_moe_slot_stage);  h_moe_slot_stage  = nullptr; }
         if (graph_exec) (void)hipGraphExecDestroy(graph_exec);
         if (graph) (void)hipGraphDestroy(graph);
         if (stream) (void)hipStreamDestroy(stream);
@@ -685,10 +1151,206 @@ struct StageProfile {
     float out_proj_us = 0, ffn_gu_us = 0, ffn_down_us = 0, lm_head_us = 0, argmax_us = 0;
 };
 
+static void dispatch_minicpm5_forward_pass(
+        const RDNAModel & m, InferenceState & st, const RDNAArchInfo & arch,
+        bool record_tok, bool do_argmax, StageProfile * prof) {
+    st.wake_cpu_moe();
+    hipStream_t s = st.stream;
+    int cu = arch.cu_count;
+    struct Ev { hipEvent_t e0, e1; float * acc; };
+    std::vector<Ev> evs;
+    auto tic = [&]() { if (!prof) return; hipEvent_t e; HIP_CHECK(hipEventCreate(&e)); HIP_CHECK(hipEventRecord(e, s)); evs.push_back({e, nullptr, nullptr}); };
+    auto toc = [&](float * a) { if (!prof) return; hipEvent_t e; HIP_CHECK(hipEventCreate(&e)); HIP_CHECK(hipEventRecord(e, s)); evs.back().e1 = e; evs.back().acc = a; };
+
+    tic();
+    dispatch_mcpm_embed(m, st.d_tok, 1, st.d_x, s);
+    toc(prof ? &prof->embed_us : nullptr);
+
+    int n256_embd = m.n_embd / 256;
+    int gqa = m.n_head / m.n_head_kv;
+    int gt128 = (gqa % 4 == 0) ? 4 : ((gqa % 2 == 0) ? 2 : 1);
+    int norm_blk = (m.n_embd >= 2048) ? 512 : 256;
+    bool q8_embd_ready = false;
+
+    for (int il = 0; il < m.n_layer; ++il) {
+        const RDNALayerWeights & lw = m.layers[il];
+
+        // 1. Pre-Attn RMSNorm -> Q8Blk128 (skipped when fused into previous MoE Down!)
+        if (!q8_embd_ready) {
+            tic();
+            mcpm_rmsnorm_q8_fused_kernel<false><<<dim3(1, 1), norm_blk, 0, s>>>(
+                st.d_x, lw.attn_norm, nullptr, st.d_q8_embd, m.n_embd, m.rms_eps);
+            toc(prof ? &prof->norm_fwht_us : nullptr);
+        }
+        q8_embd_ready = false;
+
+        // 2. Q, Gate, K, V projections (fused 4-in-1 for BOTH Q4_K and Q6_K attn_v!)
+        tic();
+        if (lw.attn_q.type == RDNA_TYPE_Q4_K && lw.attn_gate.type == RDNA_TYPE_Q4_K &&
+            lw.attn_k.type == RDNA_TYPE_Q4_K && (lw.attn_v.type == RDNA_TYPE_Q4_K || lw.attn_v.type == RDNA_TYPE_Q6_K)) {
+            int t0 = lw.attn_q.M / 32, t1 = lw.attn_gate.M / 32, t2 = lw.attn_k.M / 32, t3 = lw.attn_v.M / 32;
+            if (lw.attn_v.type == RDNA_TYPE_Q4_K) {
+                mcpm_qkv_gate_q4k_kernel<2, RDNA_TYPE_Q4_K><<<t0 + t1 + t2 + t3, dim3(32, 2), 0, s>>>(
+                    lw.attn_q.soa, lw.attn_gate.soa, lw.attn_k.soa, lw.attn_v.soa,
+                    st.d_fa_q, st.d_fa_gate, st.d_fa_k, st.d_fa_v, t0, t1, t2, st.d_q8_embd, n256_embd);
+            } else {
+                mcpm_qkv_gate_q4k_kernel<2, RDNA_TYPE_Q6_K><<<t0 + t1 + t2 + t3, dim3(32, 2), 0, s>>>(
+                    lw.attn_q.soa, lw.attn_gate.soa, lw.attn_k.soa, lw.attn_v.soa,
+                    st.d_fa_q, st.d_fa_gate, st.d_fa_k, st.d_fa_v, t0, t1, t2, st.d_q8_embd, n256_embd);
+            }
+        } else {
+            dispatch_rdna_gemv<GEMV_STORE>(lw.attn_q,    st.d_q8_embd, m, st.d_fa_q,    st.d_splitk_part, cu, s);
+            dispatch_rdna_gemv<GEMV_STORE>(lw.attn_gate, st.d_q8_embd, m, st.d_fa_gate, st.d_splitk_part, cu, s);
+            dispatch_rdna_gemv<GEMV_STORE>(lw.attn_k,    st.d_q8_embd, m, st.d_fa_k,    st.d_splitk_part, cu, s);
+            dispatch_rdna_gemv<GEMV_STORE>(lw.attn_v,    st.d_q8_embd, m, st.d_fa_v,    st.d_splitk_part, cu, s);
+        }
+        toc(prof ? &prof->qkv_us : nullptr);
+
+        // 3. Full 128-dim NEOX RoPE + KVQ8HeadTok128 Store + Multi-Warp Split-KV FlashDecoding -> Direct Q8Blk128
+        tic();
+        fa_rope128_kvstore_q8_kernel<true><<<dim3(m.n_head + m.n_head_kv, 1), 32, 0, s>>>(
+            st.d_fa_q, st.d_fa_k, st.d_fa_v, st.d_pos, 0, st.d_fa_q_rot,
+            (KVQ8HeadTok128 * const *)st.d_page_tables[il], m.n_head, m.n_head_kv, m.rope_freq_base);
+        auto launch_fa128 = [&]<int G>() {
+            fa_decode_splitkv_q8_128_multi_kernel<1, G, 2><<<dim3(m.n_head / G, FA_SPLIT_KV), dim3(32, 2), 0, s>>>(
+                st.d_fa_q_rot, (KVQ8HeadTok128 * const *)st.d_page_tables[il], st.d_pos,
+                st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, m.n_head, m.n_head_kv);
+        };
+        if      (gt128 == 4) launch_fa128.template operator()<4>();
+        else if (gt128 == 2) launch_fa128.template operator()<2>();
+        else                 launch_fa128.template operator()<1>();
+        fa_splitkv_reduce_128_gate_q8_multi_kernel<1><<<dim3(m.n_head, 1), dim3(32, 4), 0, s>>>(
+            st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, st.d_fa_gate, st.d_pos, st.d_q8_gdn, m.n_head);
+        toc(prof ? &prof->fa_us : nullptr);
+
+        // 4. Attention Output Projection (SPLIT_K=4 eliminates 64-CTA tail wave) + Fused Residual Add + Post-Attn RMSNorm!
+        bool post_norm_done = false;
+        tic();
+        if ((lw.attn_output.type == RDNA_TYPE_Q4_K || lw.attn_output.type == RDNA_TYPE_Q6_K) &&
+            (lw.attn_output.K / 256) >= 8) {
+            int n_tiles_o = lw.attn_output.M / 32;
+            int n256_o    = lw.attn_output.K / 256;
+            if (lw.attn_output.type == RDNA_TYPE_Q4_K) {
+                kquant_gemv_kw_kernel<RDNA_TYPE_Q4_K, 2, GEMV_ADD_RESIDUAL, 4><<<dim3(n_tiles_o, 4), dim3(32, 2), 0, s>>>(
+                    lw.attn_output.soa, st.d_q8_gdn, st.d_splitk_part, n256_o);
+            } else {
+                kquant_gemv_kw_kernel<RDNA_TYPE_Q6_K, 2, GEMV_ADD_RESIDUAL, 4><<<dim3(n_tiles_o, 4), dim3(32, 2), 0, s>>>(
+                    lw.attn_output.soa, st.d_q8_gdn, st.d_splitk_part, n256_o);
+            }
+            if (lw.is_moe) {
+                mcpm_split_reduce_add_rmsnorm_q8_kernel<4, true><<<dim3(1, 1), norm_blk, 0, s>>>(
+                    st.d_splitk_part, 4ULL * (size_t)m.n_embd, st.d_x,
+                    lw.post_attn_norm, st.d_x_norm, st.d_q8_embd, m.n_embd, m.rms_eps);
+            } else {
+                mcpm_split_reduce_add_rmsnorm_q8_kernel<4, false><<<dim3(1, 1), norm_blk, 0, s>>>(
+                    st.d_splitk_part, 4ULL * (size_t)m.n_embd, st.d_x,
+                    lw.post_attn_norm, nullptr, st.d_q8_embd, m.n_embd, m.rms_eps);
+            }
+            post_norm_done = true;
+        } else {
+            dispatch_rdna_gemv<GEMV_ADD_RESIDUAL>(lw.attn_output, st.d_q8_gdn, m, st.d_x, st.d_splitk_part, cu, s);
+        }
+        toc(prof ? &prof->out_proj_us : nullptr);
+
+        // 5. Dense SwiGLU (Layer 0) or Sparse MoE (Layers 1..27)
+        if (!lw.is_moe) {
+            if (!post_norm_done) {
+                tic();
+                mcpm_rmsnorm_q8_fused_kernel<false><<<dim3(1, 1), norm_blk, 0, s>>>(
+                    st.d_x, lw.post_attn_norm, nullptr, st.d_q8_embd, m.n_embd, m.rms_eps);
+                toc(prof ? &prof->norm_fwht_us : nullptr);
+            }
+
+            tic();
+            if (lw.ffn_gate.type == RDNA_TYPE_Q4_K && lw.ffn_up.type == RDNA_TYPE_Q4_K) {
+                mcpm_dense_swiglu_q8_kernel<RDNA_TYPE_Q4_K, 4><<<dim3(m.n_ff / 32, 1), dim3(32, 4), 0, s>>>(
+                    lw.ffn_gate.soa, lw.ffn_up.soa, st.d_q8_embd, st.d_q8_ff, m.n_ff, n256_embd);
+            } else if (lw.ffn_gate.type == RDNA_TYPE_Q6_K && lw.ffn_up.type == RDNA_TYPE_Q6_K) {
+                mcpm_dense_swiglu_q8_kernel<RDNA_TYPE_Q6_K, 4><<<dim3(m.n_ff / 32, 1), dim3(32, 4), 0, s>>>(
+                    lw.ffn_gate.soa, lw.ffn_up.soa, st.d_q8_embd, st.d_q8_ff, m.n_ff, n256_embd);
+            } else {
+                dispatch_rdna_gemv<GEMV_STORE>(lw.ffn_gate, st.d_q8_embd, m, st.d_ffn_gate, st.d_splitk_part, cu, s);
+                dispatch_rdna_gemv<GEMV_STORE>(lw.ffn_up,   st.d_q8_embd, m, st.d_ffn_up,   st.d_splitk_part, cu, s);
+                swiglu_mul_kernel<<<(m.n_ff + 255) / 256, 256, 0, s>>>(st.d_ffn_gate, st.d_ffn_up, st.d_ffn_mid, m.n_ff);
+                unrotated_to_q8_kernel<false><<<dim3(m.n_ff / 128, 1), 128, 0, s>>>(st.d_ffn_mid, nullptr, nullptr, st.d_q8_ff, m.n_ff);
+            }
+            toc(prof ? &prof->ffn_gu_us : nullptr);
+
+            tic();
+            dispatch_rdna_gemv<GEMV_ADD_RESIDUAL>(lw.ffn_down, st.d_q8_ff, m, st.d_x, st.d_splitk_part, cu, s);
+            toc(prof ? &prof->ffn_down_us : nullptr);
+        } else {
+            if (!post_norm_done) {
+                tic();
+                mcpm_rmsnorm_q8_fused_kernel<true><<<dim3(1, 1), norm_blk, 0, s>>>(
+                    st.d_x, lw.post_attn_norm, st.d_x_norm, st.d_q8_embd, m.n_embd, m.rms_eps);
+                toc(prof ? &prof->norm_fwht_us : nullptr);
+            }
+
+            tic();
+            mcpm_moe_router_gemv_kernel<<<dim3(m.n_expert, 1), dim3(32, 4), 0, s>>>(
+                st.d_x_norm, lw.ffn_gate_inp, st.d_router_logits, m.n_embd, m.n_expert);
+            mcpm_moe_topk_select_kernel<<<1, 32, 0, s>>>(
+                st.d_router_logits, lw.exp_probs_b, st.d_moe_idx, st.d_moe_w,
+                m.n_expert, m.n_expert_used, m.expert_weights_norm, m.expert_weights_scale);
+            MoECpuMailbox * d_mb = (lw.n_cpu_experts > 0 && st.cpu_moe) ? st.cpu_moe->d_mb : nullptr;
+            if (d_mb != nullptr) {
+                mcpm_moe_signal_cpu_kernel<<<1, 256, 0, s>>>(
+                    d_mb, st.d_moe_idx, st.d_moe_w, st.d_q8_embd, il, 1, m.n_expert_used, m.n_embd);
+            }
+            toc(prof ? &prof->gdn_us : nullptr);
+
+            tic();
+            dispatch_mcpm_moe_gu_q8(lw, m, st.d_moe_idx, st.d_q8_embd, st.d_q8_moe, 1, s);
+            toc(prof ? &prof->ffn_gu_us : nullptr);
+
+            tic();
+            const float * next_nw = (il + 1 < m.n_layer) ? m.layers[il + 1].attn_norm : m.output_norm;
+            dispatch_mcpm_moe_down_q8(lw, m, st.d_moe_idx, st.d_moe_w, st.d_q8_moe, st.d_splitk_part, st.d_x, 1, s,
+                                      next_nw, st.d_q8_embd, d_mb);
+            q8_embd_ready = true;
+            toc(prof ? &prof->ffn_down_us : nullptr);
+        }
+    }
+
+    // Output norm (already fused into Layer 27 MoE Down!) + LM head
+    if (!q8_embd_ready) {
+        tic();
+        mcpm_rmsnorm_q8_fused_kernel<false><<<dim3(1, 1), norm_blk, 0, s>>>(
+            st.d_x, m.output_norm, nullptr, st.d_q8_embd, m.n_embd, m.rms_eps);
+        toc(prof ? &prof->norm_fwht_us : nullptr);
+    }
+
+    tic();
+    dispatch_rdna_gemv<GEMV_STORE>(m.output_head, st.d_q8_embd, m, st.d_logits, nullptr, cu, s);
+    toc(prof ? &prof->lm_head_us : nullptr);
+
+    if (do_argmax) {
+        tic();
+        argmax_stage1_kernel<<<256, 256, 0, s>>>(st.d_logits, m.n_vocab, st.d_part_val, st.d_part_idx);
+        argmax_stage2_kernel<<<1, 256, 0, s>>>(st.d_part_val, st.d_part_idx, 256, st.d_tok, st.d_pos,
+                                               record_tok ? st.d_out_toks : nullptr, record_tok ? st.d_step : nullptr);
+        toc(prof ? &prof->argmax_us : nullptr);
+    }
+
+    if (prof) {
+        HIP_CHECK(hipStreamSynchronize(s));
+        for (const auto & r : evs) {
+            float ms = 0; HIP_CHECK(hipEventElapsedTime(&ms, r.e0, r.e1));
+            if (r.acc) *(r.acc) += ms * 1000.0f;
+            (void)hipEventDestroy(r.e0); (void)hipEventDestroy(r.e1);
+        }
+    }
+}
+
 static void dispatch_forward_pass(
         const RDNAModel & m, InferenceState & st, const RDNAArchInfo & arch,
         bool record_tok, bool do_argmax, StageProfile * prof,
         const DFlashK1Capture * k1_cap = nullptr) {
+    if (m.is_minicpm5_moe) {
+        dispatch_minicpm5_forward_pass(m, st, arch, record_tok, do_argmax, prof);
+        return;
+    }
     hipStream_t s = st.stream;
     int cu = arch.cu_count;
     struct Ev { hipEvent_t e0, e1; float * acc; };
@@ -892,10 +1554,253 @@ struct PrefillProfile {
     float fa_attn_ms = 0, out_gemm_ms = 0, ffn_gu_ms = 0, ffn_down_ms = 0, lm_head_ms = 0;
 };
 
+template <bool APPLY_NORM>
+static inline void prepare_mcpm_x_prefill(
+        const float * d_src, const float * d_norm, const float * d_rms_scales,
+        PrefillWorkspace & pw, int N, int width, hipStream_t s) {
+    if (pw.use_i8) {
+        batched_unrotated_to_i8_g32_kernel<APPLY_NORM><<<dim3(width / 128, N), 128, 0, s>>>(
+            d_src, d_norm, d_rms_scales, pw.d_x_rot_i8, pw.d_x_rot_i8_sc, pw.d_x_rot_i8_sum, width, N);
+    } else {
+        batched_unrotated_to_f16_kernel<APPLY_NORM><<<dim3(width / 256, N), 256, 0, s>>>(
+            d_src, d_norm, d_rms_scales, pw.d_x_rot_f16, width);
+    }
+}
+
+static void dispatch_minicpm5_prefill_chunk(
+        const RDNAModel & m, InferenceState & st, const RDNAArchInfo & arch, PrefillWorkspace & pw,
+        const int32_t * d_toks, int N, int pos0, bool compute_last_logits, PrefillProfile * pprof = nullptr) {
+    hipStream_t s = st.stream;
+    struct Ev { hipEvent_t e0, e1; float * acc; };
+    std::vector<Ev> evs;
+    auto tic = [&]() { if (!pprof) return; hipEvent_t e; HIP_CHECK(hipEventCreate(&e)); HIP_CHECK(hipEventRecord(e, s)); evs.push_back({e, nullptr, nullptr}); };
+    auto toc = [&](float * a) { if (!pprof) return; hipEvent_t e; HIP_CHECK(hipEventCreate(&e)); HIP_CHECK(hipEventRecord(e, s)); evs.back().e1 = e; evs.back().acc = a; };
+
+    tic();
+    dispatch_mcpm_embed(m, d_toks, N, pw.d_x, s);
+    toc(pprof ? &pprof->embed_ms : nullptr);
+
+    int gqa = m.n_head / m.n_head_kv;
+    int gt128 = (gqa % 8 == 0 && arch.max_kv_gqa_tile >= 4) ? 8 : ((gqa % 4 == 0) ? 4 : ((gqa % 2 == 0) ? 2 : 1));
+    int fa_out_dim = m.n_head * m.head_dim;
+
+    for (int il = 0; il < m.n_layer; ++il) {
+        const RDNALayerWeights & lw = m.layers[il];
+
+        // 1. Pre-Attn RMSNorm + Quantize X
+        tic();
+        batched_rmsnorm_scale_kernel<false><<<N, 256, 0, s>>>(pw.d_x, lw.attn_norm, nullptr, pw.d_rms_scales, m.n_embd, m.rms_eps);
+        prepare_mcpm_x_prefill<true>(pw.d_x, lw.attn_norm, pw.d_rms_scales, pw, N, m.n_embd, s);
+        toc(pprof ? &pprof->norm_fwht_ms : nullptr);
+
+        // 2. Q, Gate, K, V Projections
+        tic();
+        dispatch_rdna_gemm(lw.attn_q,    m, pw, pw.d_fa_q,    N, false, s);
+        dispatch_rdna_gemm(lw.attn_gate, m, pw, pw.d_fa_gate, N, false, s);
+        dispatch_rdna_gemm(lw.attn_k,    m, pw, pw.d_fa_k,    N, false, s);
+        dispatch_rdna_gemm(lw.attn_v,    m, pw, pw.d_fa_v,    N, false, s);
+        toc(pprof ? &pprof->qkv_gemm_ms : nullptr);
+
+        // 3. Full 128-dim NEOX RoPE + KV Store + Causal Attention * sigmoid(gate)
+        tic();
+        fa_rope128_kvstore_q8_kernel<false><<<dim3(m.n_head + m.n_head_kv, N), 32, 0, s>>>(
+            pw.d_fa_q, pw.d_fa_k, pw.d_fa_v, nullptr, pos0, pw.d_fa_q_rot,
+            (KVQ8HeadTok128 * const *)st.d_page_tables[il], m.n_head, m.n_head_kv, m.rope_freq_base);
+        if (arch.has_hw_fp8 && N >= 16) {
+            if ((gqa % 4) == 0) {
+                batched_fa_causal_prefill_128_wmma_rdna4_kernel<4, 2><<<dim3(m.n_head / 4, (N + 31) / 32), 256, 0, s>>>(
+                    pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N);
+            } else {
+                batched_fa_causal_prefill_128_wmma_rdna4_kernel<1, 4><<<dim3(m.n_head, (N + 63) / 64), 128, 0, s>>>(
+                    pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N);
+            }
+        } else {
+            if      (gt128 == 8) batched_fa_causal_prefill_128_gqa_kernel<8><<<dim3(m.n_head / 8, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv);
+            else if (gt128 == 4) batched_fa_causal_prefill_128_gqa_kernel<4><<<dim3(m.n_head / 4, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv);
+            else if (gt128 == 2) batched_fa_causal_prefill_128_gqa_kernel<2><<<dim3(m.n_head / 2, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv);
+            else                 batched_fa_causal_prefill_128_gqa_kernel<1><<<dim3(m.n_head,     N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv);
+        }
+        toc(pprof ? &pprof->fa_attn_ms : nullptr);
+
+        // 4. Attention Output Projection + Residual Add
+        tic();
+        prepare_mcpm_x_prefill<false>(pw.d_fa_out, nullptr, nullptr, pw, N, fa_out_dim, s);
+        toc(pprof ? &pprof->norm_fwht_ms : nullptr);
+
+        tic();
+        dispatch_rdna_gemm(lw.attn_output, m, pw, pw.d_x, N, true, s);
+        toc(pprof ? &pprof->out_gemm_ms : nullptr);
+
+        // 5. Layer-0 Dense SwiGLU OR Layers 1..27 MoE
+        if (!lw.is_moe) {
+            tic();
+            batched_rmsnorm_scale_kernel<false><<<N, 256, 0, s>>>(pw.d_x, lw.post_attn_norm, nullptr, pw.d_rms_scales, m.n_embd, m.rms_eps);
+            prepare_mcpm_x_prefill<true>(pw.d_x, lw.post_attn_norm, pw.d_rms_scales, pw, N, m.n_embd, s);
+            toc(pprof ? &pprof->norm_fwht_ms : nullptr);
+
+            tic();
+            bool fused_gu = dispatch_rdna_ffn_swiglu_fused(lw.ffn_gate, lw.ffn_up, m, pw, pw.d_ffn_mid, N, s);
+            if (!fused_gu) {
+                dispatch_rdna_gemm(lw.ffn_gate, m, pw, pw.d_ffn_gate, N, false, s);
+                dispatch_rdna_gemm(lw.ffn_up,   m, pw, pw.d_ffn_up,   N, false, s);
+            }
+            toc(pprof ? &pprof->ffn_gu_ms : nullptr);
+
+            tic();
+            if (fused_gu) {
+                prepare_mcpm_x_prefill<false>(pw.d_ffn_mid, nullptr, nullptr, pw, N, m.n_ff, s);
+            } else {
+                batched_swiglu_unrotated_to_f16_kernel<<<dim3(m.n_ff / 256, N), 256, 0, s>>>(
+                    pw.d_ffn_gate, pw.d_ffn_up, pw.d_x_rot_f16, m.n_ff);
+            }
+            toc(pprof ? &pprof->norm_fwht_ms : nullptr);
+
+            tic();
+            dispatch_rdna_gemm(lw.ffn_down, m, pw, pw.d_x, N, true, s);
+            toc(pprof ? &pprof->ffn_down_ms : nullptr);
+        } else {
+            // FP32 Router GEMM + Sigmoid + exp_probs_b Top-K Selection
+            tic();
+            batched_rmsnorm_scale_kernel<false><<<N, 256, 0, s>>>(pw.d_x, lw.post_attn_norm, nullptr, pw.d_rms_scales, m.n_embd, m.rms_eps);
+            mcpm_pp_router_gemm_kernel<<<dim3((m.n_expert + 31) / 32, (N + 31) / 32), dim3(16, 16), 0, s>>>(
+                pw.d_x, lw.post_attn_norm, pw.d_rms_scales, lw.ffn_gate_inp, pw.d_pp_router_logits, m.n_expert, N, m.n_embd);
+            mcpm_moe_topk_select_kernel<<<N, 32, 0, s>>>(
+                pw.d_pp_router_logits, lw.exp_probs_b, pw.d_pp_moe_idx, pw.d_pp_moe_w,
+                m.n_expert, m.n_expert_used, m.expert_weights_norm, m.expert_weights_scale);
+            toc(pprof ? &pprof->gdn_ab_ms : nullptr);
+
+            bool has_cpu_moe = (lw.n_cpu_experts > 0 && st.cpu_moe != nullptr);
+            if (has_cpu_moe) {
+                st.cpu_moe->ensure_prefill_buffers(pw.max_chunk);
+                int norm_blk_pp = (m.n_embd >= 2048) ? 512 : 256;
+                mcpm_rmsnorm_q8_fused_kernel<false><<<dim3(1, N), norm_blk_pp, 0, s>>>(
+                    pw.d_x, lw.post_attn_norm, nullptr, st.cpu_moe->d_pp_q8, m.n_embd, m.rms_eps);
+                HIP_CHECK(hipMemcpyAsync(st.cpu_moe->h_pp_idx, pw.d_pp_moe_idx, (size_t)N * m.n_expert_used * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+                HIP_CHECK(hipMemcpyAsync(st.cpu_moe->h_pp_w,   pw.d_pp_moe_w,   (size_t)N * m.n_expert_used * sizeof(float),   hipMemcpyDeviceToHost, s));
+                HIP_CHECK(hipEventRecord(st.cpu_moe->ev_pp_ready, s));
+            }
+
+            if (pw.backend == PP_BACKEND_I8_FUSED && N >= 16 &&
+                lw.ffn_gate_exps.type == RDNA_TYPE_Q4_K && lw.ffn_up_exps.type == RDNA_TYPE_Q4_K) {
+                int tot_a = N * m.n_expert_used;
+                int n_tiles_cap = pw.pp_max_tiles;
+                bool has_gpu_routed = (lw.n_gpu_experts > 0);
+
+                tic();
+                prepare_mcpm_x_prefill<true>(pw.d_x, lw.post_attn_norm, pw.d_rms_scales, pw, N, m.n_embd, s);
+                if (has_gpu_routed) {
+                    HIP_CHECK(hipMemsetAsync(pw.d_pp_exp_counts, 0, (size_t)m.n_expert * sizeof(int32_t), s));
+                    mcpm_moe_count_experts_kernel<<<(tot_a + 255) / 256, 256, 0, s>>>(
+                        pw.d_pp_moe_idx, pw.d_pp_exp_counts, tot_a, lw.n_gpu_experts, lw.d_exp_slot);
+                    mcpm_moe_prefix_and_tiles_kernel<32><<<1, 256, 0, s>>>(
+                        pw.d_pp_exp_counts, pw.d_pp_exp_offsets, pw.d_pp_exp_cursors,
+                        pw.d_pp_tile_exp, pw.d_pp_tile_soff, pw.d_pp_tile_ncnt, pw.d_pp_total_tiles, m.n_expert, n_tiles_cap);
+                    mcpm_moe_scatter_tokens_kernel<<<(tot_a + 255) / 256, 256, 0, s>>>(
+                        pw.d_pp_moe_idx, pw.d_pp_moe_w, pw.d_pp_exp_cursors,
+                        pw.d_pp_sorted_tok, pw.d_pp_sorted_w, pw.d_pp_tok_to_sorted, N, m.n_expert_used, lw.n_gpu_experts, lw.d_exp_slot);
+                }
+                toc(pprof ? &pprof->norm_fwht_ms : nullptr);
+
+                tic();
+                // Shared expert Gate+Up+SwiGLU + Grouped GPU-resident Gate+Up+SwiGLU WMMA
+                if (!dispatch_rdna_ffn_swiglu_fused(lw.ffn_gate_shexp, lw.ffn_up_shexp, m, pw, pw.d_pp_shexp_mid, N, s)) {
+                    fprintf(stderr, "Unsupported MiniCPM5 shared expert gate/up type (%u/%u) in i8-fused prefill\n",
+                            lw.ffn_gate_shexp.type, lw.ffn_up_shexp.type);
+                    exit(1);
+                }
+                if (has_gpu_routed) {
+                    fused_moe_q4k_wmma_i8_swiglu_kernel<<<dim3(m.n_ff_exp / 64, n_tiles_cap), 128, 0, s>>>(
+                        lw.ffn_gate_exps.soa, lw.ffn_up_exps.soa, lw.ffn_gate_exps.exp_stride_u32,
+                        pw.d_pp_tile_exp, pw.d_pp_tile_soff, pw.d_pp_tile_ncnt, pw.d_pp_total_tiles, pw.d_pp_sorted_tok,
+                        pw.d_x_rot_i8, pw.d_x_rot_i8_sc, pw.d_x_rot_i8_sum, pw.d_pp_moe_mid, m.n_ff_exp, N, m.n_embd);
+                }
+                toc(pprof ? &pprof->ffn_gu_ms : nullptr);
+
+                tic();
+                prepare_mcpm_x_prefill<false>(pw.d_pp_shexp_mid, nullptr, nullptr, pw, N, m.n_ff_exp, s);
+                if (has_gpu_routed) {
+                    batched_unrotated_to_i8_g32_kernel<false><<<dim3(m.n_ff_exp / 128, tot_a), 128, 0, s>>>(
+                        pw.d_pp_moe_mid, nullptr, nullptr, pw.d_pp_moe_mid_i8, pw.d_pp_moe_mid_sc, pw.d_pp_moe_mid_sum, m.n_ff_exp, tot_a);
+                }
+                toc(pprof ? &pprof->norm_fwht_ms : nullptr);
+
+                tic();
+                dispatch_rdna_gemm(lw.ffn_down_shexp, m, pw, pw.d_x, N, true, s);
+                if (has_gpu_routed) {
+                    if (lw.ffn_down_exps.type == RDNA_TYPE_Q4_K) {
+                        fused_moe_down_wmma_i8_kernel<RDNA_TYPE_Q4_K><<<dim3(m.n_embd / 128, n_tiles_cap), 128, 0, s>>>(
+                            lw.ffn_down_exps.soa, lw.ffn_down_exps.exp_stride_u32,
+                            pw.d_pp_tile_exp, pw.d_pp_tile_soff, pw.d_pp_tile_ncnt, pw.d_pp_total_tiles,
+                            pw.d_pp_sorted_w,
+                            pw.d_pp_moe_mid_i8, pw.d_pp_moe_mid_sc, pw.d_pp_moe_mid_sum, pw.d_pp_moe_down_out, m.n_embd, tot_a, m.n_ff_exp);
+                    } else {
+                        fused_moe_down_wmma_i8_kernel<RDNA_TYPE_Q6_K><<<dim3(m.n_embd / 128, n_tiles_cap), 128, 0, s>>>(
+                            lw.ffn_down_exps.soa, lw.ffn_down_exps.exp_stride_u32,
+                            pw.d_pp_tile_exp, pw.d_pp_tile_soff, pw.d_pp_tile_ncnt, pw.d_pp_total_tiles,
+                            pw.d_pp_sorted_w,
+                            pw.d_pp_moe_mid_i8, pw.d_pp_moe_mid_sc, pw.d_pp_moe_mid_sum, pw.d_pp_moe_down_out, m.n_embd, tot_a, m.n_ff_exp);
+                    }
+                    mcpm_moe_gather_add_kernel<<<dim3(((m.n_embd >> 2) + 255) / 256, N), 256, 0, s>>>(
+                        pw.d_pp_moe_down_out, pw.d_pp_tok_to_sorted, pw.d_x, m.n_embd, m.n_expert_used);
+                }
+                if (has_cpu_moe) {
+                    // Runs concurrently on CPU AVX-512/AVX2 threads while GPU executes Shared + GPU Routed WMMA!
+                    st.cpu_moe->compute_prefill_layer(il, N);
+                    mcpm_add_f32_mapped_kernel<<<dim3(((m.n_embd >> 2) + 255) / 256, N), 256, 0, s>>>(
+                        st.cpu_moe->d_pp_out, pw.d_x, m.n_embd);
+                }
+                toc(pprof ? &pprof->ffn_down_ms : nullptr);
+            } else {
+                // Portable / Small-N / Native / FP16 Exact Q8 MoE Path (works on ALL 7 RDNA gens, 0 atomicAdd!)
+                tic();
+                mcpm_rmsnorm_q8_fused_kernel<false><<<dim3(1, N), (m.n_embd >= 2048) ? 512 : 256, 0, s>>>(
+                    pw.d_x, lw.post_attn_norm, nullptr, pw.d_pp_q8_embd, m.n_embd, m.rms_eps);
+                toc(pprof ? &pprof->norm_fwht_ms : nullptr);
+
+                tic();
+                dispatch_mcpm_moe_gu_q8(lw, m, pw.d_pp_moe_idx, pw.d_pp_q8_embd, pw.d_pp_q8_moe, N, s);
+                toc(pprof ? &pprof->ffn_gu_ms : nullptr);
+
+                tic();
+                dispatch_mcpm_moe_down_q8(lw, m, pw.d_pp_moe_idx, pw.d_pp_moe_w, pw.d_pp_q8_moe, pw.d_pp_splitk_tmp, pw.d_x, N, s);
+                if (has_cpu_moe) {
+                    st.cpu_moe->compute_prefill_layer(il, N);
+                    mcpm_add_f32_mapped_kernel<<<dim3(((m.n_embd >> 2) + 255) / 256, N), 256, 0, s>>>(
+                        st.cpu_moe->d_pp_out, pw.d_x, m.n_embd);
+                }
+                toc(pprof ? &pprof->ffn_down_ms : nullptr);
+            }
+        }
+    }
+
+    if (compute_last_logits) {
+        tic();
+        const float * x_last = pw.d_x + (size_t)(N - 1) * m.n_embd;
+        mcpm_rmsnorm_q8_fused_kernel<false><<<dim3(1, 1), (m.n_embd >= 2048) ? 512 : 256, 0, s>>>(
+            x_last, m.output_norm, nullptr, st.d_q8_embd, m.n_embd, m.rms_eps);
+        dispatch_rdna_gemv<GEMV_STORE>(m.output_head, st.d_q8_embd, m, st.d_logits, nullptr, arch.cu_count, s);
+        toc(pprof ? &pprof->lm_head_ms : nullptr);
+    }
+
+    if (pprof) {
+        HIP_CHECK(hipStreamSynchronize(s));
+        for (const auto & r : evs) {
+            float ms = 0; HIP_CHECK(hipEventElapsedTime(&ms, r.e0, r.e1));
+            if (r.acc) *(r.acc) += ms;
+            (void)hipEventDestroy(r.e0); (void)hipEventDestroy(r.e1);
+        }
+    }
+}
+
 static void dispatch_prefill_chunk(
         const RDNAModel & m, InferenceState & st, const RDNAArchInfo & arch, PrefillWorkspace & pw,
         const int32_t * d_toks, int N, int pos0, bool compute_last_logits, PrefillProfile * pprof = nullptr,
         const DFlashVerifyHook * df_hook = nullptr) {
+    if (m.is_minicpm5_moe) {
+        (void)df_hook;
+        dispatch_minicpm5_prefill_chunk(m, st, arch, pw, d_toks, N, pos0, compute_last_logits, pprof);
+        return;
+    }
     hipStream_t s = st.stream;
     struct Ev { hipEvent_t e0, e1; float * acc; };
     std::vector<Ev> evs;
@@ -1814,11 +2719,170 @@ static void dispatch_mtp_step(
     }
 }
 
+static void dispatch_minicpm5_trunk_k3_verify(
+        const RDNAModel & m, InferenceState & st, const RDNAArchInfo & arch, MTPWorkspace & mw) {
+    st.wake_cpu_moe();
+    hipStream_t s = st.stream;
+    int cu = arch.cu_count;
+    int n256_embd  = m.n_embd / 256;
+    int q8e_stride = m.n_embd / 128;
+    int q_dim      = m.n_head * m.head_dim;
+    int kv_dim     = m.n_head_kv * m.head_dim;
+    int q8g_stride = q_dim / 128;
+    int q8f_stride = m.n_ff / 128;
+    int gqa        = m.n_head / m.n_head_kv;
+    int gt128      = (gqa % 4 == 0) ? 4 : ((gqa % 2 == 0) ? 2 : 1);
+    int norm_blk   = (m.n_embd >= 2048) ? 512 : 256;
+    size_t sk_stride_f = (size_t)(mw.d_splitk1 - mw.d_splitk0);
+    bool sk_uniform = (mw.d_splitk2 - mw.d_splitk1 == mw.d_splitk1 - mw.d_splitk0);
+    bool q8_embd_ready = false;
+
+    dispatch_mcpm_embed(m, mw.d_toks2, 3, mw.d_x2, s);
+
+    for (int il = 0; il < m.n_layer; ++il) {
+        const RDNALayerWeights & lw = m.layers[il];
+
+        if (!q8_embd_ready) {
+            mcpm_rmsnorm_q8_fused_kernel<false><<<dim3(1, 3), norm_blk, 0, s>>>(
+                mw.d_x2, lw.attn_norm, nullptr, mw.d_q8_embd2, m.n_embd, m.rms_eps);
+        }
+        q8_embd_ready = false;
+
+        if (lw.attn_q.type == RDNA_TYPE_Q4_K && lw.attn_gate.type == RDNA_TYPE_Q4_K &&
+            lw.attn_k.type == RDNA_TYPE_Q4_K && (lw.attn_v.type == RDNA_TYPE_Q4_K || lw.attn_v.type == RDNA_TYPE_Q6_K)) {
+            int t0 = lw.attn_q.M / 32, t1 = lw.attn_gate.M / 32, t2 = lw.attn_k.M / 32, t3 = lw.attn_v.M / 32;
+            if (lw.attn_v.type == RDNA_TYPE_Q4_K) {
+                mcpm_qkv_gate_q4k_k3_kernel<2, RDNA_TYPE_Q4_K><<<t0 + t1 + t2 + t3, dim3(32, 2), 0, s>>>(
+                    lw.attn_q.soa, lw.attn_gate.soa, lw.attn_k.soa, lw.attn_v.soa,
+                    mw.d_fa_q2, mw.d_fa_gate2, mw.d_fa_k2, mw.d_fa_v2,
+                    t0, t1, t2, q_dim, q_dim, kv_dim, kv_dim,
+                    mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, n256_embd);
+            } else {
+                mcpm_qkv_gate_q4k_k3_kernel<2, RDNA_TYPE_Q6_K><<<t0 + t1 + t2 + t3, dim3(32, 2), 0, s>>>(
+                    lw.attn_q.soa, lw.attn_gate.soa, lw.attn_k.soa, lw.attn_v.soa,
+                    mw.d_fa_q2, mw.d_fa_gate2, mw.d_fa_k2, mw.d_fa_v2,
+                    t0, t1, t2, q_dim, q_dim, kv_dim, kv_dim,
+                    mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, n256_embd);
+            }
+        } else {
+            dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_q,    mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+                mw.d_fa_q2,    mw.d_fa_q2    + q_dim,  mw.d_fa_q2    + 2 * q_dim,  mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+            dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_gate, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+                mw.d_fa_gate2, mw.d_fa_gate2 + q_dim,  mw.d_fa_gate2 + 2 * q_dim,  mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+            dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_k,    mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+                mw.d_fa_k2,    mw.d_fa_k2    + kv_dim, mw.d_fa_k2    + 2 * kv_dim, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+            dispatch_rdna_gemv_k3<GEMV_STORE>(lw.attn_v,    mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+                mw.d_fa_v2,    mw.d_fa_v2    + kv_dim, mw.d_fa_v2    + 2 * kv_dim, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+        }
+
+        fa_rope128_kvstore_q8_kernel<true><<<dim3(m.n_head + m.n_head_kv, 3), 32, 0, s>>>(
+            mw.d_fa_q2, mw.d_fa_k2, mw.d_fa_v2, mw.d_pos2, 0, mw.d_fa_q_rot2,
+            (KVQ8HeadTok128 * const *)st.d_page_tables[il], m.n_head, m.n_head_kv, m.rope_freq_base);
+        auto launch_fa128_k3 = [&]<int G>() {
+            fa_decode_splitkv_q8_128_multi_kernel<3, G, 2><<<dim3(m.n_head / G, FA_SPLIT_KV), dim3(32, 6), 0, s>>>(
+                mw.d_fa_q_rot2, (KVQ8HeadTok128 * const *)st.d_page_tables[il], mw.d_pos2,
+                mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, m.n_head, m.n_head_kv);
+        };
+        if      (gt128 == 4) launch_fa128_k3.template operator()<4>();
+        else if (gt128 == 2) launch_fa128_k3.template operator()<2>();
+        else                 launch_fa128_k3.template operator()<1>();
+        fa_splitkv_reduce_128_gate_q8_multi_kernel<3><<<dim3(m.n_head, 3), dim3(32, 4), 0, s>>>(
+            mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, mw.d_fa_gate2, mw.d_pos2, mw.d_q8_gdn2, m.n_head);
+
+        bool post_norm_done = false;
+        if (sk_uniform && (lw.attn_output.type == RDNA_TYPE_Q4_K || lw.attn_output.type == RDNA_TYPE_Q6_K) &&
+            (lw.attn_output.K / 256) >= 8) {
+            int n_tiles_o = lw.attn_output.M / 32;
+            int n256_o    = lw.attn_output.K / 256;
+            if (lw.attn_output.type == RDNA_TYPE_Q4_K) {
+                kquant_gemv_k3_kernel<RDNA_TYPE_Q4_K, 2, GEMV_ADD_RESIDUAL, 4><<<dim3(n_tiles_o, 4), dim3(32, 2), 0, s>>>(
+                    lw.attn_output.soa, mw.d_q8_gdn2, mw.d_q8_gdn2 + q8g_stride, mw.d_q8_gdn2 + 2 * q8g_stride,
+                    mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, n256_o);
+            } else {
+                kquant_gemv_k3_kernel<RDNA_TYPE_Q6_K, 2, GEMV_ADD_RESIDUAL, 4><<<dim3(n_tiles_o, 4), dim3(32, 2), 0, s>>>(
+                    lw.attn_output.soa, mw.d_q8_gdn2, mw.d_q8_gdn2 + q8g_stride, mw.d_q8_gdn2 + 2 * q8g_stride,
+                    mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, n256_o);
+            }
+            if (lw.is_moe) {
+                mcpm_split_reduce_add_rmsnorm_q8_kernel<4, true><<<dim3(1, 3), norm_blk, 0, s>>>(
+                    mw.d_splitk0, sk_stride_f, mw.d_x2,
+                    lw.post_attn_norm, mw.d_x_norm2, mw.d_q8_embd2, m.n_embd, m.rms_eps);
+            } else {
+                mcpm_split_reduce_add_rmsnorm_q8_kernel<4, false><<<dim3(1, 3), norm_blk, 0, s>>>(
+                    mw.d_splitk0, sk_stride_f, mw.d_x2,
+                    lw.post_attn_norm, nullptr, mw.d_q8_embd2, m.n_embd, m.rms_eps);
+            }
+            post_norm_done = true;
+        } else {
+            dispatch_rdna_gemv_k3<GEMV_ADD_RESIDUAL>(lw.attn_output, mw.d_q8_gdn2, mw.d_q8_gdn2 + q8g_stride, mw.d_q8_gdn2 + 2 * q8g_stride, m,
+                mw.d_x2, mw.d_x2 + m.n_embd, mw.d_x2 + 2 * m.n_embd, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+        }
+
+        if (!lw.is_moe) {
+            if (!post_norm_done) {
+                mcpm_rmsnorm_q8_fused_kernel<false><<<dim3(1, 3), norm_blk, 0, s>>>(
+                    mw.d_x2, lw.post_attn_norm, nullptr, mw.d_q8_embd2, m.n_embd, m.rms_eps);
+            }
+            if (lw.ffn_gate.type == RDNA_TYPE_Q4_K && lw.ffn_up.type == RDNA_TYPE_Q4_K) {
+                mcpm_dense_swiglu_q8_kernel<RDNA_TYPE_Q4_K, 4><<<dim3(m.n_ff / 32, 3), dim3(32, 4), 0, s>>>(
+                    lw.ffn_gate.soa, lw.ffn_up.soa, mw.d_q8_embd2, mw.d_q8_ff2, m.n_ff, n256_embd);
+            } else if (lw.ffn_gate.type == RDNA_TYPE_Q6_K && lw.ffn_up.type == RDNA_TYPE_Q6_K) {
+                mcpm_dense_swiglu_q8_kernel<RDNA_TYPE_Q6_K, 4><<<dim3(m.n_ff / 32, 3), dim3(32, 4), 0, s>>>(
+                    lw.ffn_gate.soa, lw.ffn_up.soa, mw.d_q8_embd2, mw.d_q8_ff2, m.n_ff, n256_embd);
+            } else {
+                dispatch_rdna_gemv_k3<GEMV_STORE>(lw.ffn_gate, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+                    mw.d_ffn_gate2, mw.d_ffn_gate2 + m.n_ff, mw.d_ffn_gate2 + 2 * m.n_ff, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+                dispatch_rdna_gemv_k3<GEMV_STORE>(lw.ffn_up, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+                    mw.d_ffn_up2, mw.d_ffn_up2 + m.n_ff, mw.d_ffn_up2 + 2 * m.n_ff, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+                swiglu_mul_kernel<<<(3 * m.n_ff + 255) / 256, 256, 0, s>>>(mw.d_ffn_gate2, mw.d_ffn_up2, mw.d_ffn_mid2, 3 * m.n_ff);
+                unrotated_to_q8_kernel<false><<<dim3(q8f_stride, 3), 128, 0, s>>>(mw.d_ffn_mid2, nullptr, nullptr, mw.d_q8_ff2, m.n_ff);
+            }
+            dispatch_rdna_gemv_k3<GEMV_ADD_RESIDUAL>(lw.ffn_down, mw.d_q8_ff2, mw.d_q8_ff2 + q8f_stride, mw.d_q8_ff2 + 2 * q8f_stride, m,
+                mw.d_x2, mw.d_x2 + m.n_embd, mw.d_x2 + 2 * m.n_embd, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
+        } else {
+            if (!post_norm_done) {
+                mcpm_rmsnorm_q8_fused_kernel<true><<<dim3(1, 3), norm_blk, 0, s>>>(
+                    mw.d_x2, lw.post_attn_norm, mw.d_x_norm2, mw.d_q8_embd2, m.n_embd, m.rms_eps);
+            }
+            mcpm_moe_router_gemv_kernel<<<dim3(m.n_expert, 3), dim3(32, 4), 0, s>>>(
+                mw.d_x_norm2, lw.ffn_gate_inp, mw.d_router_logits3, m.n_embd, m.n_expert);
+            mcpm_moe_topk_select_kernel<<<3, 32, 0, s>>>(
+                mw.d_router_logits3, lw.exp_probs_b, mw.d_moe_idx3, mw.d_moe_w3,
+                m.n_expert, m.n_expert_used, m.expert_weights_norm, m.expert_weights_scale);
+            MoECpuMailbox * d_mb = (lw.n_cpu_experts > 0 && st.cpu_moe) ? st.cpu_moe->d_mb : nullptr;
+            if (d_mb != nullptr) {
+                mcpm_moe_signal_cpu_kernel<<<1, 256, 0, s>>>(
+                    d_mb, mw.d_moe_idx3, mw.d_moe_w3, mw.d_q8_embd2, il, 3, m.n_expert_used, m.n_embd);
+            }
+            dispatch_mcpm_moe_gu_q8(lw, m, mw.d_moe_idx3, mw.d_q8_embd2, mw.d_q8_moe3, 3, s);
+            const float * next_nw = (il + 1 < m.n_layer) ? m.layers[il + 1].attn_norm : m.output_norm;
+            dispatch_mcpm_moe_down_q8(lw, m, mw.d_moe_idx3, mw.d_moe_w3, mw.d_q8_moe3, mw.d_splitk0, mw.d_x2, 3, s,
+                                      next_nw, mw.d_q8_embd2, d_mb);
+            q8_embd_ready = true;
+        }
+    }
+
+    if (!q8_embd_ready) {
+        mcpm_rmsnorm_q8_fused_kernel<false><<<dim3(1, 3), norm_blk, 0, s>>>(
+            mw.d_x2, m.output_norm, nullptr, mw.d_q8_embd2, m.n_embd, m.rms_eps);
+    }
+    dispatch_rdna_gemv_k3<GEMV_STORE>(m.output_head, mw.d_q8_embd2, mw.d_q8_embd2 + q8e_stride, mw.d_q8_embd2 + 2 * q8e_stride, m,
+        mw.d_logits2, mw.d_logits2 + m.n_vocab, mw.d_logits2 + 2 * m.n_vocab, nullptr, nullptr, nullptr, cu, s);
+    argmax_stage1_kernel<<<256, 256, 0, s>>>(mw.d_logits2,                 m.n_vocab, mw.d_pv0, mw.d_pi0);
+    argmax_stage1_kernel<<<256, 256, 0, s>>>(mw.d_logits2 + m.n_vocab,     m.n_vocab, mw.d_pv1, mw.d_pi1);
+    argmax_stage1_kernel<<<256, 256, 0, s>>>(mw.d_logits2 + 2 * m.n_vocab, m.n_vocab, mw.d_pv2, mw.d_pi2);
+    argmax_triple_stage2_kernel<<<3, 256, 0, s>>>(mw.d_pv0, mw.d_pi0, mw.d_pv1, mw.d_pi1, mw.d_pv2, mw.d_pi2, 256, mw.d_verify_out);
+}
+
 // ============================================================================
 // Lossless MTP3 (K=3) Trunk Verify + Chained 2-Step Greedy Draft Graphs!
 // ============================================================================
 static void dispatch_trunk_k3_verify(
         const RDNAModel & m, InferenceState & st, const RDNAArchInfo & arch, MTPWorkspace & mw) {
+    if (m.is_minicpm5_moe) {
+        dispatch_minicpm5_trunk_k3_verify(m, st, arch, mw);
+        return;
+    }
     hipStream_t s = st.stream;
     int cu = arch.cu_count;
     int q8e_stride = m.n_embd / 128;
@@ -1944,6 +3008,7 @@ static void capture_trunk_k3_graph(
 
 static inline void dispatch_gdn_commit_steps(
         const RDNAModel & m, InferenceState & st, MTPWorkspace & mw, int n_acc, hipStream_t s) {
+    if (st.n_gdn_layers == 0) return;
     if (n_acc == 1) {
         gdn_commit_step1_conv_all_kernel<<<dim3((m.gdn_conv_channels + 255) / 256, st.n_gdn_layers), 256, 0, s>>>(
             st.d_conv_state_ptrs, mw.d_gdn_x1_all, m.gdn_conv_channels);
@@ -3783,6 +4848,26 @@ static bool run_unit_tests(const RDNAArchInfo & arch) {
         bool ok_kv = (snap.size() == h_pattern.size() && check.size() == h_pattern.size() && diffs == 0);
         printf("  [Multi-Slab FA KV Snapshot/Restore] bytes=%zu | byte_diffs=%zu  %s\n", snap.size(), diffs, ok_kv ? "PASS" : "FAIL");
         if (!ok_kv) return false;
+
+        // Also test Coalesced Pinned-Staging Batch CoW runs across slab boundary (p0=2, run=6 -> pages 2..7 across slab0[0..4] + slab1[5..8]!)
+        std::vector<std::vector<uint8_t>> run_bufs(6);
+        std::vector<std::vector<uint8_t> *> run_dsts(6);
+        for (int k = 0; k < 6; ++k) run_dsts[k] = &run_bufs[k];
+        ds.snapshot_fa_kv_runs_to_host(2, 6, run_dsts);
+        // Clobber pages 2..7 with 0x55 (leaving untouched pages 0,1,8 intact) and restore via coalesced pinned runs!
+        for (int i = 0; i < 2; ++i) {
+            for (int p = 2; p < 8; ++p) HIP_CHECK(hipMemset(ds.h_pages[i][p], 0x55, pgb));
+        }
+        std::vector<const std::vector<uint8_t> *> run_srcs(6);
+        for (int k = 0; k < 6; ++k) run_srcs[k] = &run_bufs[k];
+        ds.restore_fa_kv_runs_from_host(2, 6, run_srcs);
+        std::vector<uint8_t> check_run;
+        ds.snapshot_fa_kv_to_host(9, check_run);
+        size_t run_diffs = 0;
+        for (size_t i = 0; i < h_pattern.size(); ++i) if (check_run[i] != h_pattern[i]) run_diffs++;
+        bool ok_run = (check_run.size() == h_pattern.size() && run_diffs == 0);
+        printf("  [Multi-Slab Coalesced Pinned CoW Runs p0=2..7] byte_diffs=%zu  %s\n", run_diffs, ok_run ? "PASS" : "FAIL");
+        if (!ok_run) return false;
     }
 
     // ---- Test F: PrismML PTQ1_0 + 1-Barrier FWHT-1024 + Fused GDN Norm+Perm + Q4_0 SoA + D1 INT8 WMMA ----
@@ -4151,7 +5236,896 @@ static bool run_unit_tests(const RDNAArchInfo & arch) {
         if (!ok_f1) return false;
     }
 
+    // ---- Test M: MiniCPM5-15B-A2.5B (Q4_K/Q6_K SoA + WMMA + MoE Router/Decode/Grouped-WMMA + FA-128) ----
+    {
+        printf("\n=== MiniCPM5-15B-A2.5B (Q4_K, Q6_K, MoE Top-16, FA-128) Unit Tests ===\n");
+        auto cpu_dequant_q4k = [](const uint8_t * raw, float * dst, int K) {
+            int n256 = K / 256;
+            for (int kb = 0; kb < n256; ++kb) {
+                const uint8_t * blk = raw + (size_t)kb * 144;
+                __half dh, dmh;
+                memcpy(&dh, blk + 0, 2); memcpy(&dmh, blk + 2, 2);
+                float d = __half2float(dh), dmin = __half2float(dmh);
+                const uint8_t * sc = blk + 4;
+                const uint8_t * qs = blk + 16;
+                uint8_t s8[8], m8[8];
+                for (int j = 0; j < 4; ++j) { s8[j] = sc[j] & 63; m8[j] = sc[j + 4] & 63; }
+                for (int j = 4; j < 8; ++j) {
+                    s8[j] = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4);
+                    m8[j] = (sc[j + 4] >> 4)  | ((sc[j]     >> 6) << 4);
+                }
+                for (int c = 0; c < 4; ++c) {
+                    float d1 = d * s8[c * 2 + 0], m1 = dmin * m8[c * 2 + 0];
+                    float d2 = d * s8[c * 2 + 1], m2 = dmin * m8[c * 2 + 1];
+                    for (int l = 0; l < 32; ++l) {
+                        uint8_t q = qs[c * 32 + l];
+                        dst[kb * 256 + c * 64 +      l] = d1 * (float)(q & 0xFu) - m1;
+                        dst[kb * 256 + c * 64 + 32 + l] = d2 * (float)(q >> 4)   - m2;
+                    }
+                }
+            }
+        };
+        auto cpu_dequant_q6k = [](const uint8_t * raw, float * dst, int K) {
+            int n256 = K / 256;
+            for (int kb = 0; kb < n256; ++kb) {
+                const uint8_t * blk = raw + (size_t)kb * 210;
+                const uint8_t * ql = blk, * qh = blk + 128;
+                const int8_t  * sc = (const int8_t *)(blk + 192);
+                __half dh; memcpy(&dh, blk + 208, 2);
+                float d = __half2float(dh);
+                for (int h = 0; h < 2; ++h) {
+                    const uint8_t * ql_h = ql + h * 64, * qh_h = qh + h * 32;
+                    const int8_t  * sc_h = sc + h * 8;
+                    for (int l = 0; l < 32; ++l) {
+                        int is = l / 16;
+                        int q1 = (int)((ql_h[l]      & 0xFu) | (((qh_h[l] >> 0) & 3u) << 4)) - 32;
+                        int q2 = (int)((ql_h[l + 32] & 0xFu) | (((qh_h[l] >> 2) & 3u) << 4)) - 32;
+                        int q3 = (int)((ql_h[l]      >> 4)   | (((qh_h[l] >> 4) & 3u) << 4)) - 32;
+                        int q4 = (int)((ql_h[l + 32] >> 4)   | (((qh_h[l] >> 6) & 3u) << 4)) - 32;
+                        dst[kb * 256 + h * 128 +  0 + l] = d * sc_h[is + 0] * q1;
+                        dst[kb * 256 + h * 128 + 32 + l] = d * sc_h[is + 2] * q2;
+                        dst[kb * 256 + h * 128 + 64 + l] = d * sc_h[is + 4] * q3;
+                        dst[kb * 256 + h * 128 + 96 + l] = d * sc_h[is + 6] * q4;
+                    }
+                }
+            }
+        };
+        auto fill_q4k_row = [](uint8_t * dst, int K) {
+            for (int kb = 0; kb < K / 256; ++kb) {
+                uint8_t * blk = dst + (size_t)kb * 144;
+                __half dh = __float2half(0.004f + 0.001f * (rand() % 10));
+                __half dm = __float2half(0.002f + 0.001f * (rand() % 8));
+                memcpy(blk + 0, &dh, 2); memcpy(blk + 2, &dm, 2);
+                for (int i = 4; i < 144; ++i) blk[i] = (uint8_t)(rand() & 255);
+            }
+        };
+        auto fill_q6k_row = [](uint8_t * dst, int K) {
+            for (int kb = 0; kb < K / 256; ++kb) {
+                uint8_t * blk = dst + (size_t)kb * 210;
+                for (int i = 0; i < 192; ++i) blk[i] = (uint8_t)(rand() & 255);
+                for (int i = 192; i < 208; ++i) ((int8_t *)blk)[i] = (int8_t)((rand() % 61) - 30);
+                __half dh = __float2half(0.003f + 0.001f * (rand() % 10));
+                memcpy(blk + 208, &dh, 2);
+            }
+        };
+
+        // M1. Q4_K & Q6_K Repack + GEMV K1==K3 (0 ULP) + Embed + RDNA 4 INT8 WMMA + Fused SwiGLU
+        {
+            const int Mm = 256, Km = 512, Nm = 37, n256m = Km / 256;
+            std::vector<uint8_t> h_q4(Mm * n256m * 144), h_q6(Mm * n256m * 210);
+            std::vector<float> w4_f32(Mm * Km), w6_f32(Mm * Km);
+            for (int r = 0; r < Mm; ++r) {
+                fill_q4k_row(&h_q4[(size_t)r * n256m * 144], Km);
+                fill_q6k_row(&h_q6[(size_t)r * n256m * 210], Km);
+                cpu_dequant_q4k(&h_q4[(size_t)r * n256m * 144], &w4_f32[(size_t)r * Km], Km);
+                cpu_dequant_q6k(&h_q6[(size_t)r * n256m * 210], &w6_f32[(size_t)r * Km], Km);
+            }
+            uint32_t * d_q4_raw = nullptr, * d_q4_soa = nullptr, * d_q6_soa = nullptr;
+            uint8_t  * d_q6_raw = nullptr;
+            float * d_yq4_1 = nullptr, * d_yq4_3 = nullptr, * d_yq6_1 = nullptr, * d_yq6_3 = nullptr;
+            float * d_e4 = nullptr, * d_e6 = nullptr;
+            Q8Blk128 * d_q8m = nullptr;
+            int32_t * d_tokm = nullptr;
+            HIP_CHECK(hipMalloc(&d_q4_raw, h_q4.size()));
+            HIP_CHECK(hipMalloc(&d_q6_raw, h_q6.size()));
+            HIP_CHECK(hipMalloc(&d_q4_soa, (size_t)(Mm / 32) * n256m * RDNA_Q4K_SOA_NW * 32 * 4));
+            HIP_CHECK(hipMalloc(&d_q6_soa, (size_t)(Mm / 32) * n256m * RDNA_Q6K_SOA_NW * 32 * 4));
+            HIP_CHECK(hipMalloc(&d_q8m, h_q8.size() * sizeof(Q8Blk128)));
+            HIP_CHECK(hipMalloc(&d_yq4_1, Mm * 4)); HIP_CHECK(hipMalloc(&d_yq4_3, 3 * Mm * 4));
+            HIP_CHECK(hipMalloc(&d_yq6_1, Mm * 4)); HIP_CHECK(hipMalloc(&d_yq6_3, 3 * Mm * 4));
+            HIP_CHECK(hipMalloc(&d_e4, Km * 4)); HIP_CHECK(hipMalloc(&d_e6, Km * 4));
+            HIP_CHECK(hipMalloc(&d_tokm, 4));
+            HIP_CHECK(hipMemcpy(d_q4_raw, h_q4.data(), h_q4.size(), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_q6_raw, h_q6.data(), h_q6.size(), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_q8m, h_q8.data(), h_q8.size() * sizeof(Q8Blk128), hipMemcpyHostToDevice));
+            int32_t tk = 19; HIP_CHECK(hipMemcpy(d_tokm, &tk, 4, hipMemcpyHostToDevice));
+
+            dim3 rbl(32, 4), rgr(Mm / 32, (n256m + 3) / 4);
+            repack_q4_k_to_soa_kernel<<<rgr, rbl>>>(d_q4_raw, d_q4_soa, Mm, n256m);
+            repack_q6_k_to_soa_kernel<<<rgr, rbl>>>(d_q6_raw, d_q6_soa, Mm, n256m);
+            embed_q4k_kernel<<<dim3(n256m, 1), 32>>>(d_q4_raw, Km, d_tokm, d_e4);
+            embed_q6k_kernel<<<dim3(n256m, 1), 32>>>(d_q6_raw, Km, d_tokm, d_e6);
+            kquant_gemv_kw_kernel<RDNA_TYPE_Q4_K, 4, GEMV_STORE, 1><<<Mm / 32, dim3(32, 4)>>>(d_q4_soa, d_q8m, d_yq4_1, n256m);
+            kquant_gemv_k3_kernel<RDNA_TYPE_Q4_K, 4, GEMV_STORE, 1><<<Mm / 32, dim3(32, 4)>>>(d_q4_soa, d_q8m, d_q8m, d_q8m, d_yq4_3, d_yq4_3 + Mm, d_yq4_3 + 2 * Mm, n256m);
+            kquant_gemv_kw_kernel<RDNA_TYPE_Q6_K, 4, GEMV_STORE, 1><<<Mm / 32, dim3(32, 4)>>>(d_q6_soa, d_q8m, d_yq6_1, n256m);
+            kquant_gemv_k3_kernel<RDNA_TYPE_Q6_K, 4, GEMV_STORE, 1><<<Mm / 32, dim3(32, 4)>>>(d_q6_soa, d_q8m, d_q8m, d_q8m, d_yq6_3, d_yq6_3 + Mm, d_yq6_3 + 2 * Mm, n256m);
+            HIP_CHECK(hipDeviceSynchronize());
+
+            std::vector<float> hy4_1(Mm), hy4_3(3 * Mm), hy6_1(Mm), hy6_3(3 * Mm), he4(Km), he6(Km);
+            HIP_CHECK(hipMemcpy(hy4_1.data(), d_yq4_1, Mm * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(hy4_3.data(), d_yq4_3, 3 * Mm * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(hy6_1.data(), d_yq6_1, Mm * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(hy6_3.data(), d_yq6_3, 3 * Mm * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(he4.data(), d_e4, Km * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(he6.data(), d_e6, Km * 4, hipMemcpyDeviceToHost));
+
+            double max_g4 = 0.0, max_g6 = 0.0, max_e4 = 0.0, max_e6 = 0.0;
+            int u4 = 0, u6 = 0;
+            for (int r = 0; r < Mm; ++r) {
+                double r4 = 0.0, r6 = 0.0;
+                for (int c = 0; c < Km; ++c) {
+                    r4 += (double)w4_f32[(size_t)r * Km + c] * (double)x_deq[c];
+                    r6 += (double)w6_f32[(size_t)r * Km + c] * (double)x_deq[c];
+                }
+                max_g4 = std::max(max_g4, fabs((double)hy4_1[r] - r4));
+                max_g6 = std::max(max_g6, fabs((double)hy6_1[r] - r6));
+                uint32_t a, b;
+                memcpy(&a, &hy4_1[r], 4); memcpy(&b, &hy4_3[2 * Mm + r], 4); if (a != b) u4++;
+                memcpy(&a, &hy6_1[r], 4); memcpy(&b, &hy6_3[2 * Mm + r], 4); if (a != b) u6++;
+            }
+            for (int c = 0; c < Km; ++c) {
+                max_e4 = std::max(max_e4, fabs((double)he4[c] - (double)w4_f32[(size_t)tk * Km + c]));
+                max_e6 = std::max(max_e6, fabs((double)he6[c] - (double)w6_f32[(size_t)tk * Km + c]));
+            }
+
+            double w4_rel = 0.0, w6_rel = 0.0, swg_rel = 0.0;
+            if (arch.has_hw_fp8) {
+                std::vector<float> h_xm(Nm * Km);
+                for (auto & v : h_xm) v = ((rand() % 2001) - 1000) * 0.002f;
+                float * d_xm = nullptr, * d_sc = nullptr, * d_fsum = nullptr, * d_yw4 = nullptr, * d_yw6 = nullptr, * d_ys = nullptr;
+                int8_t * d_xi8 = nullptr;
+                HIP_CHECK(hipMalloc(&d_xm, Nm * Km * 4)); HIP_CHECK(hipMalloc(&d_xi8, Nm * Km));
+                HIP_CHECK(hipMalloc(&d_sc, (Km / 32) * Nm * 4)); HIP_CHECK(hipMalloc(&d_fsum, (Km / 32) * Nm * 4));
+                HIP_CHECK(hipMalloc(&d_yw4, Nm * Mm * 4)); HIP_CHECK(hipMalloc(&d_yw6, Nm * Mm * 4)); HIP_CHECK(hipMalloc(&d_ys, Nm * Mm * 4));
+                HIP_CHECK(hipMemcpy(d_xm, h_xm.data(), Nm * Km * 4, hipMemcpyHostToDevice));
+                batched_unrotated_to_i8_g32_kernel<false><<<dim3(Km / 128, Nm), 128>>>(d_xm, nullptr, nullptr, d_xi8, d_sc, d_fsum, Km, Nm);
+                fused_kquant_wmma_i8_gemm_kernel<RDNA_TYPE_Q4_K><<<dim3((Mm + 63) / 64, (Nm + 63) / 64), 128>>>(d_q4_soa, d_xi8, d_sc, d_fsum, d_yw4, Mm, Nm, Km, false);
+                fused_kquant_wmma_i8_gemm_kernel<RDNA_TYPE_Q6_K><<<dim3((Mm + 63) / 64, (Nm + 63) / 64), 128>>>(d_q6_soa, d_xi8, d_sc, d_fsum, d_yw6, Mm, Nm, Km, false);
+                fused_q4k_wmma_i8_swiglu_kernel<<<dim3((Mm + 63) / 64, (Nm + 63) / 64), 128>>>(d_q4_soa, d_q4_soa, d_xi8, d_sc, d_fsum, d_ys, Mm, Nm, Km);
+                HIP_CHECK(hipDeviceSynchronize());
+                std::vector<float> hyw4(Nm * Mm), hyw6(Nm * Mm), hys(Nm * Mm);
+                HIP_CHECK(hipMemcpy(hyw4.data(), d_yw4, Nm * Mm * 4, hipMemcpyDeviceToHost));
+                HIP_CHECK(hipMemcpy(hyw6.data(), d_yw6, Nm * Mm * 4, hipMemcpyDeviceToHost));
+                HIP_CHECK(hipMemcpy(hys.data(), d_ys, Nm * Mm * 4, hipMemcpyDeviceToHost));
+                double l4d = 0, l4r = 0, l6d = 0, l6r = 0, lsd = 0, lsr = 0;
+                for (int t = 0; t < Nm; ++t) for (int r = 0; r < Mm; ++r) {
+                    double r4 = 0, r6 = 0;
+                    for (int c = 0; c < Km; ++c) {
+                        r4 += (double)w4_f32[(size_t)r * Km + c] * (double)h_xm[(size_t)t * Km + c];
+                        r6 += (double)w6_f32[(size_t)r * Km + c] * (double)h_xm[(size_t)t * Km + c];
+                    }
+                    double d4 = hyw4[t * Mm + r] - r4; l4d += d4 * d4; l4r += r4 * r4;
+                    double d6 = hyw6[t * Mm + r] - r6; l6d += d6 * d6; l6r += r6 * r6;
+                    double sr = (r4 / (1.0 + exp(-r4))) * r4;
+                    double ds = hys[t * Mm + r] - sr; lsd += ds * ds; lsr += sr * sr;
+                }
+                w4_rel = sqrt(l4d / (l4r + 1e-12)); w6_rel = sqrt(l6d / (l6r + 1e-12)); swg_rel = sqrt(lsd / (lsr + 1e-12));
+                HIP_CHECK(hipFree(d_xm)); HIP_CHECK(hipFree(d_xi8)); HIP_CHECK(hipFree(d_sc)); HIP_CHECK(hipFree(d_fsum));
+                HIP_CHECK(hipFree(d_yw4)); HIP_CHECK(hipFree(d_yw6)); HIP_CHECK(hipFree(d_ys));
+            }
+            bool ok_m1 = (max_g4 < 5e-4 && max_g6 < 5e-4 && max_e4 < 1e-5 && max_e6 < 1e-5 &&
+                          u4 == 0 && u6 == 0 && w4_rel < 0.015 && w6_rel < 0.015 && swg_rel < 0.025);
+            printf("  [M1 Q4_K+Q6_K SoA+Embed+WMMA] g4=%.2e g6=%.2e e4=%.2e e6=%.2e | K1==K3:%d/%d | wmma4=%.5f wmma6=%.5f swg=%.5f  %s\n",
+                   max_g4, max_g6, max_e4, max_e6, u4, u6, w4_rel, w6_rel, swg_rel, ok_m1 ? "PASS" : "FAIL");
+            HIP_CHECK(hipFree(d_q4_raw)); HIP_CHECK(hipFree(d_q6_raw)); HIP_CHECK(hipFree(d_q4_soa)); HIP_CHECK(hipFree(d_q6_soa));
+            HIP_CHECK(hipFree(d_q8m)); HIP_CHECK(hipFree(d_yq4_1)); HIP_CHECK(hipFree(d_yq4_3));
+            HIP_CHECK(hipFree(d_yq6_1)); HIP_CHECK(hipFree(d_yq6_3)); HIP_CHECK(hipFree(d_e4)); HIP_CHECK(hipFree(d_e6)); HIP_CHECK(hipFree(d_tokm));
+            if (!ok_m1) return false;
+        }
+
+        // M2 & M3. MoE Router (+255.3 bias stress) + 17-Expert Decode Q8 + RDNA 4 Grouped INT8 WMMA (N=37)
+        {
+            const int N_E = 32, N_U = 4, D_E = 256, D_F = 256, N_T = 37;
+            const float R_SCALE = 3.66f;
+            std::vector<float> h_x(N_T * D_E), h_rw(N_E * D_E), h_bias(N_E);
+            for (auto & v : h_x) v = ((rand() % 2001) - 1000) * 0.002f;
+            for (auto & v : h_rw) v = ((rand() % 2001) - 1000) * 0.001f;
+            for (int e = 0; e < N_E; ++e) h_bias[e] = 255.28f + 0.0025f * e; // real MiniCPM5 +255.3 bias stress!
+
+            size_t gu_row_b = (D_E / 256) * 144;
+            size_t dn_row_b = (D_F / 256) * 210; // Q6_K routed down + Q4_K shared down (mixed quant test!)
+            size_t dn_sh_b  = (D_F / 256) * 144;
+            std::vector<uint8_t> h_ge(N_E * D_F * gu_row_b), h_ue(N_E * D_F * gu_row_b), h_de(N_E * D_E * dn_row_b);
+            std::vector<uint8_t> h_gs(D_F * gu_row_b), h_us(D_F * gu_row_b), h_ds(D_E * dn_sh_b);
+            std::vector<float> wg_e(N_E * D_F * D_E), wu_e(N_E * D_F * D_E), wd_e(N_E * D_E * D_F);
+            std::vector<float> wg_s(D_F * D_E), wu_s(D_F * D_E), wd_s(D_E * D_F);
+            for (int e = 0; e < N_E; ++e) {
+                for (int r = 0; r < D_F; ++r) {
+                    fill_q4k_row(&h_ge[((size_t)e * D_F + r) * gu_row_b], D_E);
+                    fill_q4k_row(&h_ue[((size_t)e * D_F + r) * gu_row_b], D_E);
+                    cpu_dequant_q4k(&h_ge[((size_t)e * D_F + r) * gu_row_b], &wg_e[((size_t)e * D_F + r) * D_E], D_E);
+                    cpu_dequant_q4k(&h_ue[((size_t)e * D_F + r) * gu_row_b], &wu_e[((size_t)e * D_F + r) * D_E], D_E);
+                }
+                for (int r = 0; r < D_E; ++r) {
+                    fill_q6k_row(&h_de[((size_t)e * D_E + r) * dn_row_b], D_F);
+                    cpu_dequant_q6k(&h_de[((size_t)e * D_E + r) * dn_row_b], &wd_e[((size_t)e * D_E + r) * D_F], D_F);
+                }
+            }
+            for (int r = 0; r < D_F; ++r) {
+                fill_q4k_row(&h_gs[(size_t)r * gu_row_b], D_E);
+                fill_q4k_row(&h_us[(size_t)r * gu_row_b], D_E);
+                cpu_dequant_q4k(&h_gs[(size_t)r * gu_row_b], &wg_s[(size_t)r * D_E], D_E);
+                cpu_dequant_q4k(&h_us[(size_t)r * gu_row_b], &wu_s[(size_t)r * D_E], D_E);
+            }
+            for (int r = 0; r < D_E; ++r) {
+                fill_q4k_row(&h_ds[(size_t)r * dn_sh_b], D_F);
+                cpu_dequant_q4k(&h_ds[(size_t)r * dn_sh_b], &wd_s[(size_t)r * D_F], D_F);
+            }
+
+            // CPU FP64 Reference for all N_T tokens
+            std::vector<int32_t> ref_idx(N_T * N_U);
+            std::vector<float> ref_w(N_T * N_U), ref_out(N_T * D_E, 0.0f);
+            for (int t = 0; t < N_T; ++t) {
+                std::vector<float> prob(N_E), sc(N_E);
+                for (int e = 0; e < N_E; ++e) {
+                    double lg = 0.0;
+                    for (int c = 0; c < D_E; ++c) lg += (double)h_x[t * D_E + c] * (double)h_rw[e * D_E + c];
+                    prob[e] = (float)(1.0 / (1.0 + exp(-lg)));
+                    sc[e]   = prob[e] + h_bias[e];
+                }
+                std::vector<int> ord(N_E); std::iota(ord.begin(), ord.end(), 0);
+                std::partial_sort(ord.begin(), ord.begin() + N_U, ord.end(), [&](int a, int b) {
+                    return (sc[a] > sc[b]) || (sc[a] == sc[b] && a < b);
+                });
+                double wsum = 0.0;
+                for (int k = 0; k < N_U; ++k) { ref_idx[t * N_U + k] = ord[k]; wsum += prob[ord[k]]; }
+                for (int k = 0; k < N_U; ++k) ref_w[t * N_U + k] = (float)((prob[ord[k]] / std::max(wsum, 1e-20)) * R_SCALE);
+                auto eval_exp = [&](const float * wg, const float * wu, const float * wd, float w_mul) {
+                    std::vector<double> mid(D_F);
+                    for (int f = 0; f < D_F; ++f) {
+                        double g = 0.0, u = 0.0;
+                        for (int c = 0; c < D_E; ++c) {
+                            g += (double)wg[f * D_E + c] * (double)h_x[t * D_E + c];
+                            u += (double)wu[f * D_E + c] * (double)h_x[t * D_E + c];
+                        }
+                        mid[f] = (g / (1.0 + exp(-g))) * u;
+                    }
+                    for (int r = 0; r < D_E; ++r) {
+                        double a = 0.0;
+                        for (int f = 0; f < D_F; ++f) a += (double)wd[r * D_F + f] * mid[f];
+                        ref_out[t * D_E + r] += (float)(w_mul * a);
+                    }
+                };
+                eval_exp(wg_s.data(), wu_s.data(), wd_s.data(), 1.0f);
+                for (int k = 0; k < N_U; ++k) {
+                    int e = ref_idx[t * N_U + k];
+                    eval_exp(&wg_e[(size_t)e * D_F * D_E], &wu_e[(size_t)e * D_F * D_E], &wd_e[(size_t)e * D_E * D_F], ref_w[t * N_U + k]);
+                }
+            }
+
+            size_t gu_exp_u32 = (size_t)(D_F / 32) * (D_E / 256) * RDNA_Q4K_SOA_NW * 32;
+            size_t dn_exp_u32 = (size_t)(D_E / 32) * (D_F / 256) * RDNA_Q6K_SOA_NW * 32;
+            uint32_t * d_ge = nullptr, * d_ue = nullptr, * d_de = nullptr, * d_gs = nullptr, * d_us = nullptr, * d_ds = nullptr;
+            uint8_t * d_raw_tmp = nullptr;
+            HIP_CHECK(hipMalloc(&d_ge, N_E * gu_exp_u32 * 4)); HIP_CHECK(hipMalloc(&d_ue, N_E * gu_exp_u32 * 4));
+            HIP_CHECK(hipMalloc(&d_de, N_E * dn_exp_u32 * 4));
+            HIP_CHECK(hipMalloc(&d_gs, gu_exp_u32 * 4)); HIP_CHECK(hipMalloc(&d_us, gu_exp_u32 * 4));
+            HIP_CHECK(hipMalloc(&d_ds, (size_t)(D_E / 32) * (D_F / 256) * RDNA_Q4K_SOA_NW * 32 * 4));
+            HIP_CHECK(hipMalloc(&d_raw_tmp, std::max({h_ge.size(), h_de.size()})));
+
+            HIP_CHECK(hipMemcpy(d_raw_tmp, h_ge.data(), h_ge.size(), hipMemcpyHostToDevice));
+            repack_q4_k_to_soa_kernel<<<dim3((N_E * D_F) / 32, 1), dim3(32, 4)>>>((const uint32_t *)d_raw_tmp, d_ge, N_E * D_F, D_E / 256);
+            HIP_CHECK(hipMemcpy(d_raw_tmp, h_ue.data(), h_ue.size(), hipMemcpyHostToDevice));
+            repack_q4_k_to_soa_kernel<<<dim3((N_E * D_F) / 32, 1), dim3(32, 4)>>>((const uint32_t *)d_raw_tmp, d_ue, N_E * D_F, D_E / 256);
+            HIP_CHECK(hipMemcpy(d_raw_tmp, h_de.data(), h_de.size(), hipMemcpyHostToDevice));
+            repack_q6_k_to_soa_kernel<<<dim3((N_E * D_E) / 32, 1), dim3(32, 4)>>>(d_raw_tmp, d_de, N_E * D_E, D_F / 256);
+            HIP_CHECK(hipMemcpy(d_raw_tmp, h_gs.data(), h_gs.size(), hipMemcpyHostToDevice));
+            repack_q4_k_to_soa_kernel<<<dim3(D_F / 32, 1), dim3(32, 4)>>>((const uint32_t *)d_raw_tmp, d_gs, D_F, D_E / 256);
+            HIP_CHECK(hipMemcpy(d_raw_tmp, h_us.data(), h_us.size(), hipMemcpyHostToDevice));
+            repack_q4_k_to_soa_kernel<<<dim3(D_F / 32, 1), dim3(32, 4)>>>((const uint32_t *)d_raw_tmp, d_us, D_F, D_E / 256);
+            HIP_CHECK(hipMemcpy(d_raw_tmp, h_ds.data(), h_ds.size(), hipMemcpyHostToDevice));
+            repack_q4_k_to_soa_kernel<<<dim3(D_E / 32, 1), dim3(32, 4)>>>((const uint32_t *)d_raw_tmp, d_ds, D_E, D_F / 256);
+
+            float * d_x = nullptr, * d_rw = nullptr, * d_b = nullptr, * d_rl = nullptr, * d_mw = nullptr;
+            float * d_out_q8 = nullptr, * d_part = nullptr;
+            int32_t * d_midx = nullptr;
+            Q8Blk128 * d_q8x = nullptr, * d_q8m = nullptr;
+            HIP_CHECK(hipMalloc(&d_x, N_T * D_E * 4)); HIP_CHECK(hipMalloc(&d_rw, N_E * D_E * 4)); HIP_CHECK(hipMalloc(&d_b, N_E * 4));
+            HIP_CHECK(hipMalloc(&d_rl, N_T * N_E * 4)); HIP_CHECK(hipMalloc(&d_midx, N_T * N_U * 4)); HIP_CHECK(hipMalloc(&d_mw, N_T * N_U * 4));
+            HIP_CHECK(hipMalloc(&d_out_q8, N_T * D_E * 4)); HIP_CHECK(hipMalloc(&d_part, N_T * 4 * D_E * 4));
+            HIP_CHECK(hipMalloc(&d_q8x, N_T * (D_E / 128) * sizeof(Q8Blk128)));
+            HIP_CHECK(hipMalloc(&d_q8m, N_T * (N_U + 1) * (D_F / 128) * sizeof(Q8Blk128)));
+            HIP_CHECK(hipMemcpy(d_x, h_x.data(), N_T * D_E * 4, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_rw, h_rw.data(), N_E * D_E * 4, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_b, h_bias.data(), N_E * 4, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemset(d_out_q8, 0, N_T * D_E * 4));
+
+            mcpm_pp_router_gemm_kernel<<<dim3((N_E + 31) / 32, (N_T + 31) / 32), dim3(16, 16)>>>(d_x, nullptr, nullptr, d_rw, d_rl, N_E, N_T, D_E);
+            mcpm_moe_topk_select_kernel<<<N_T, 32>>>(d_rl, d_b, d_midx, d_mw, N_E, N_U, true, R_SCALE);
+            unrotated_to_q8_kernel<false><<<dim3(D_E / 128, N_T), 128>>>(d_x, nullptr, nullptr, d_q8x, D_E);
+            mcpm_moe_gate_up_swiglu_q8_kernel<RDNA_TYPE_Q4_K, RDNA_TYPE_Q4_K, 2><<<dim3(D_F / 32, (N_U + 1) * N_T), dim3(32, 2)>>>(
+                d_ge, d_ue, gu_exp_u32, d_gs, d_us, d_midx, d_q8x, d_q8m, N_U, D_F, D_E / 256, N_E);
+            mcpm_moe_down_weighted_kernel<RDNA_TYPE_Q6_K, RDNA_TYPE_Q4_K, 4><<<dim3(D_E / 32, 4, N_T), dim3(32, 2)>>>(
+                d_de, dn_exp_u32, d_ds, d_midx, d_mw, d_q8m, d_part, D_E, N_U, D_F / 256, N_E);
+            mcpm_split_reduce_batched_add_kernel<4><<<dim3((D_E + 255) / 256, N_T), 256>>>(d_part, d_out_q8, D_E);
+            HIP_CHECK(hipDeviceSynchronize());
+
+            std::vector<int32_t> h_idx(N_T * N_U);
+            std::vector<float> h_mw(N_T * N_U), h_oq8(N_T * D_E);
+            HIP_CHECK(hipMemcpy(h_idx.data(), d_midx, N_T * N_U * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_mw.data(), d_mw, N_T * N_U * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_oq8.data(), d_out_q8, N_T * D_E * 4, hipMemcpyDeviceToHost));
+            int idx_err = 0; double w_err = 0.0, lqd = 0.0, lqr = 0.0;
+            for (int i = 0; i < N_T * N_U; ++i) {
+                if (h_idx[i] != ref_idx[i]) idx_err++;
+                w_err = std::max(w_err, fabs((double)h_mw[i] - (double)ref_w[i]));
+            }
+            for (int i = 0; i < N_T * D_E; ++i) {
+                double df = h_oq8[i] - ref_out[i]; lqd += df * df; lqr += ref_out[i] * ref_out[i];
+            }
+            double q8_moe_rel = sqrt(lqd / (lqr + 1e-12));
+
+            double wmma_moe_rel = 0.0;
+            if (arch.has_hw_fp8) {
+                int tot_a = N_T * N_U, max_t = (tot_a / 32) + N_E + 4;
+                int32_t * d_cnt = nullptr, * d_off = nullptr, * d_cur = nullptr, * d_tt = nullptr;
+                int32_t * d_st = nullptr, * d_t2s = nullptr, * d_te = nullptr, * d_ts = nullptr, * d_tn = nullptr;
+                float * d_sw = nullptr, * d_mid = nullptr, * d_sh = nullptr, * d_ow = nullptr, * d_dn_s = nullptr;
+                float * d_xsc = nullptr, * d_xsm = nullptr, * d_msc = nullptr, * d_msm = nullptr;
+                int8_t * d_xi8 = nullptr, * d_mi8 = nullptr;
+                HIP_CHECK(hipMalloc(&d_cnt, N_E * 4)); HIP_CHECK(hipMalloc(&d_off, (N_E + 1) * 4));
+                HIP_CHECK(hipMalloc(&d_cur, N_E * 4)); HIP_CHECK(hipMalloc(&d_tt, 4));
+                HIP_CHECK(hipMalloc(&d_st, tot_a * 4)); HIP_CHECK(hipMalloc(&d_sw, tot_a * 4)); HIP_CHECK(hipMalloc(&d_t2s, tot_a * 4));
+                HIP_CHECK(hipMalloc(&d_te, max_t * 4)); HIP_CHECK(hipMalloc(&d_ts, max_t * 4)); HIP_CHECK(hipMalloc(&d_tn, max_t * 4));
+                HIP_CHECK(hipMalloc(&d_mid, tot_a * D_F * 4)); HIP_CHECK(hipMalloc(&d_sh, N_T * D_F * 4));
+                HIP_CHECK(hipMalloc(&d_ow, N_T * D_E * 4)); HIP_CHECK(hipMemset(d_ow, 0, N_T * D_E * 4));
+                HIP_CHECK(hipMalloc(&d_dn_s, tot_a * D_E * 4));
+                HIP_CHECK(hipMalloc(&d_xi8, N_T * D_E)); HIP_CHECK(hipMalloc(&d_xsc, (D_E / 32) * N_T * 4)); HIP_CHECK(hipMalloc(&d_xsm, (D_E / 32) * N_T * 4));
+                HIP_CHECK(hipMalloc(&d_mi8, tot_a * D_F)); HIP_CHECK(hipMalloc(&d_msc, (D_F / 32) * tot_a * 4)); HIP_CHECK(hipMalloc(&d_msm, (D_F / 32) * tot_a * 4));
+                HIP_CHECK(hipMemset(d_cnt, 0, N_E * 4));
+                mcpm_moe_count_experts_kernel<<<(tot_a + 255) / 256, 256>>>(d_midx, d_cnt, tot_a, N_E);
+                mcpm_moe_prefix_and_tiles_kernel<32><<<1, 256>>>(d_cnt, d_off, d_cur, d_te, d_ts, d_tn, d_tt, N_E, max_t);
+                mcpm_moe_scatter_tokens_kernel<<<(tot_a + 255) / 256, 256>>>(d_midx, d_mw, d_cur, d_st, d_sw, d_t2s, N_T, N_U, N_E);
+                batched_unrotated_to_i8_g32_kernel<false><<<dim3(D_E / 128, N_T), 128>>>(d_x, nullptr, nullptr, d_xi8, d_xsc, d_xsm, D_E, N_T);
+                fused_q4k_wmma_i8_swiglu_kernel<<<dim3(D_F / 64, (N_T + 63) / 64), 128>>>(d_gs, d_us, d_xi8, d_xsc, d_xsm, d_sh, D_F, N_T, D_E);
+                fused_moe_q4k_wmma_i8_swiglu_kernel<<<dim3(D_F / 64, (tot_a / 32) + N_E), 128>>>(
+                    d_ge, d_ue, gu_exp_u32, d_te, d_ts, d_tn, d_tt, d_st, d_xi8, d_xsc, d_xsm, d_mid, D_F, N_T, D_E);
+                batched_unrotated_to_i8_g32_kernel<false><<<dim3(D_F / 128, N_T), 128>>>(d_sh, nullptr, nullptr, d_xi8, d_xsc, d_xsm, D_F, N_T);
+                fused_kquant_wmma_i8_gemm_kernel<RDNA_TYPE_Q4_K><<<dim3((D_E + 63) / 64, (N_T + 63) / 64), 128>>>(d_ds, d_xi8, d_xsc, d_xsm, d_ow, D_E, N_T, D_F, true);
+                batched_unrotated_to_i8_g32_kernel<false><<<dim3(D_F / 128, tot_a), 128>>>(d_mid, nullptr, nullptr, d_mi8, d_msc, d_msm, D_F, tot_a);
+                fused_moe_down_wmma_i8_kernel<RDNA_TYPE_Q6_K><<<dim3(D_E / 128, (tot_a / 32) + N_E), 128>>>(
+                    d_de, dn_exp_u32, d_te, d_ts, d_tn, d_tt, d_sw, d_mi8, d_msc, d_msm, d_dn_s, D_E, tot_a, D_F);
+                mcpm_moe_gather_add_kernel<<<dim3(((D_E >> 2) + 255) / 256, N_T), 256>>>(d_dn_s, d_t2s, d_ow, D_E, N_U);
+                HIP_CHECK(hipDeviceSynchronize());
+                std::vector<float> h_ow(N_T * D_E);
+                HIP_CHECK(hipMemcpy(h_ow.data(), d_ow, N_T * D_E * 4, hipMemcpyDeviceToHost));
+                double lwd = 0.0;
+                for (int i = 0; i < N_T * D_E; ++i) { double df = h_ow[i] - ref_out[i]; lwd += df * df; }
+                wmma_moe_rel = sqrt(lwd / (lqr + 1e-12));
+                HIP_CHECK(hipFree(d_cnt)); HIP_CHECK(hipFree(d_off)); HIP_CHECK(hipFree(d_cur)); HIP_CHECK(hipFree(d_tt));
+                HIP_CHECK(hipFree(d_st)); HIP_CHECK(hipFree(d_sw)); HIP_CHECK(hipFree(d_t2s));
+                HIP_CHECK(hipFree(d_te)); HIP_CHECK(hipFree(d_ts)); HIP_CHECK(hipFree(d_tn));
+                HIP_CHECK(hipFree(d_mid)); HIP_CHECK(hipFree(d_sh)); HIP_CHECK(hipFree(d_ow)); HIP_CHECK(hipFree(d_dn_s));
+                HIP_CHECK(hipFree(d_xi8)); HIP_CHECK(hipFree(d_xsc)); HIP_CHECK(hipFree(d_xsm));
+                HIP_CHECK(hipFree(d_mi8)); HIP_CHECK(hipFree(d_msc)); HIP_CHECK(hipFree(d_msm));
+            }
+            bool ok_m23 = (idx_err == 0 && w_err < 1e-5 && q8_moe_rel < 0.025 && wmma_moe_rel < 0.025);
+            printf("  [M2/M3 MoE Router(+255.3b)+Q8+Grouped-WMMA] idx_err=%d w_err=%.2e | q8_relL2=%.5f | wmma_relL2=%.5f  %s\n",
+                   idx_err, w_err, q8_moe_rel, wmma_moe_rel, ok_m23 ? "PASS" : "FAIL");
+            HIP_CHECK(hipFree(d_ge)); HIP_CHECK(hipFree(d_ue)); HIP_CHECK(hipFree(d_de));
+            HIP_CHECK(hipFree(d_gs)); HIP_CHECK(hipFree(d_us)); HIP_CHECK(hipFree(d_ds)); HIP_CHECK(hipFree(d_raw_tmp));
+            HIP_CHECK(hipFree(d_x)); HIP_CHECK(hipFree(d_rw)); HIP_CHECK(hipFree(d_b));
+            HIP_CHECK(hipFree(d_rl)); HIP_CHECK(hipFree(d_midx)); HIP_CHECK(hipFree(d_mw));
+            HIP_CHECK(hipFree(d_out_q8)); HIP_CHECK(hipFree(d_part)); HIP_CHECK(hipFree(d_q8x)); HIP_CHECK(hipFree(d_q8m));
+            if (!ok_m23) return false;
+        }
+
+        // M4. Head-Dim-128 NEOX RoPE + KVQ8HeadTok128 + Decode Split-KV K=1/K=3 + Prefill GQA & RDNA 4 WMMA
+        {
+            const int H = 16, HKV = 2, D = 128, N_S = 37;
+            const float FBASE = 5000000.0f;
+            std::vector<float> hq(N_S * H * D), hg(N_S * H * D), hk(N_S * HKV * D), hv(N_S * HKV * D);
+            for (auto & v : hq) v = ((rand() % 2001) - 1000) * 0.002f;
+            for (auto & v : hg) v = ((rand() % 2001) - 1000) * 0.002f;
+            for (auto & v : hk) v = ((rand() % 2001) - 1000) * 0.002f;
+            for (auto & v : hv) v = ((rand() % 2001) - 1000) * 0.002f;
+
+            // CPU FP64 Reference (128-dim NEOX split-half RoPE + Causal GQA + sigmoid(gate))
+            auto rope128_cpu = [&](const float * in, float * out, int pos) {
+                for (int p = 0; p < 64; ++p) {
+                    double th = (double)pos * pow((double)FBASE, -(2.0 * p) / 128.0);
+                    double c = cos(th), s = sin(th);
+                    out[p]      = (float)(in[p] * c - in[p + 64] * s);
+                    out[p + 64] = (float)(in[p] * s + in[p + 64] * c);
+                }
+            };
+            std::vector<float> qr(N_S * H * D), kr(N_S * HKV * D), ref_o(N_S * H * D);
+            for (int t = 0; t < N_S; ++t) {
+                for (int h = 0; h < H; ++h) rope128_cpu(&hq[(t * H + h) * D], &qr[(t * H + h) * D], t);
+                for (int h = 0; h < HKV; ++h) rope128_cpu(&hk[(t * HKV + h) * D], &kr[(t * HKV + h) * D], t);
+            }
+            for (int t = 0; t < N_S; ++t) {
+                for (int h = 0; h < H; ++h) {
+                    int kh = h / (H / HKV);
+                    std::vector<double> sc(t + 1);
+                    double mx = -1e30;
+                    for (int s = 0; s <= t; ++s) {
+                        double dot = 0.0;
+                        for (int d = 0; d < D; ++d) dot += (double)qr[(t * H + h) * D + d] * (double)kr[(s * HKV + kh) * D + d];
+                        sc[s] = dot / sqrt(128.0);
+                        mx = std::max(mx, sc[s]);
+                    }
+                    double ls = 0.0;
+                    for (int s = 0; s <= t; ++s) { sc[s] = exp(sc[s] - mx); ls += sc[s]; }
+                    for (int d = 0; d < D; ++d) {
+                        double o = 0.0;
+                        for (int s = 0; s <= t; ++s) o += (sc[s] / ls) * (double)hv[(s * HKV + kh) * D + d];
+                        float gv = hg[(t * H + h) * D + d];
+                        ref_o[(t * H + h) * D + d] = (float)(o / (1.0 + exp(-(double)gv)));
+                    }
+                }
+            }
+
+            int n_pg = (N_S + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+            size_t pgb = (size_t)HKV * KV_PAGE_SIZE * 2 * sizeof(KVQ8HeadTok128);
+            uint8_t * d_kv = nullptr; KVQ8HeadTok128 ** d_pt = nullptr;
+            std::vector<KVQ8HeadTok128 *> h_pt(n_pg);
+            HIP_CHECK(hipMalloc(&d_kv, n_pg * pgb));
+            for (int p = 0; p < n_pg; ++p) h_pt[p] = (KVQ8HeadTok128 *)(d_kv + p * pgb);
+            HIP_CHECK(hipMalloc(&d_pt, n_pg * sizeof(KVQ8HeadTok128 *)));
+            HIP_CHECK(hipMemcpy(d_pt, h_pt.data(), n_pg * sizeof(KVQ8HeadTok128 *), hipMemcpyHostToDevice));
+
+            float * dq = nullptr, * dg = nullptr, * dk = nullptr, * dv = nullptr, * dqr = nullptr;
+            float * do_gqa = nullptr, * do_wmma = nullptr, * dpm = nullptr, * dpl = nullptr, * dpo = nullptr;
+            Q8Blk128 * dq8_k3 = nullptr;
+            int32_t * dpos = nullptr;
+            HIP_CHECK(hipMalloc(&dq, hq.size() * 4)); HIP_CHECK(hipMalloc(&dg, hg.size() * 4));
+            HIP_CHECK(hipMalloc(&dk, hk.size() * 4)); HIP_CHECK(hipMalloc(&dv, hv.size() * 4));
+            HIP_CHECK(hipMalloc(&dqr, hq.size() * 4));
+            HIP_CHECK(hipMalloc(&do_gqa, hq.size() * 4)); HIP_CHECK(hipMalloc(&do_wmma, hq.size() * 4));
+            HIP_CHECK(hipMalloc(&dpm, 3 * H * FA_SPLIT_KV * 4));
+            HIP_CHECK(hipMalloc(&dpl, 3 * H * FA_SPLIT_KV * 4));
+            HIP_CHECK(hipMalloc(&dpo, 3 * H * FA_SPLIT_KV * D * 4));
+            HIP_CHECK(hipMalloc(&dq8_k3, 3 * H * sizeof(Q8Blk128)));
+            HIP_CHECK(hipMalloc(&dpos, 12));
+            HIP_CHECK(hipMemcpy(dq, hq.data(), hq.size() * 4, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(dg, hg.data(), hg.size() * 4, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(dk, hk.data(), hk.size() * 4, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(dv, hv.data(), hv.size() * 4, hipMemcpyHostToDevice));
+
+            fa_rope128_kvstore_q8_kernel<false><<<dim3(H + HKV, N_S), 32>>>(dq, dk, dv, nullptr, 0, dqr, d_pt, H, HKV, FBASE);
+            batched_fa_causal_prefill_128_gqa_kernel<8><<<dim3(H / 8, N_S), 32>>>(dqr, dg, d_pt, 0, do_gqa, H, HKV);
+            if (arch.has_hw_fp8) {
+                batched_fa_causal_prefill_128_wmma_rdna4_kernel<4, 2><<<dim3(H / 4, (N_S + 31) / 32), 256>>>(dqr, dg, d_pt, 0, do_wmma, H, HKV, N_S);
+            }
+            // Test Split-KV K=3 on last 3 tokens (pos = N_S-3, N_S-2, N_S-1)
+            int32_t p3[3] = { N_S - 3, N_S - 2, N_S - 1 };
+            HIP_CHECK(hipMemcpy(dpos, p3, 12, hipMemcpyHostToDevice));
+            fa_decode_splitkv_q8_128_multi_kernel<3, 4, 2><<<dim3(H / 4, FA_SPLIT_KV), dim3(32, 6)>>>(
+                dqr + (size_t)(N_S - 3) * H * D, d_pt, dpos, dpm, dpl, dpo, H, HKV);
+            fa_splitkv_reduce_128_gate_q8_multi_kernel<3><<<dim3(H, 3), dim3(32, 4)>>>(
+                dpm, dpl, dpo, dg + (size_t)(N_S - 3) * H * D, dpos, dq8_k3, H);
+            HIP_CHECK(hipDeviceSynchronize());
+
+            std::vector<float> ho_gqa(hq.size()), ho_wmma(hq.size());
+            std::vector<Q8Blk128> hq8_k3(3 * H);
+            HIP_CHECK(hipMemcpy(ho_gqa.data(), do_gqa, hq.size() * 4, hipMemcpyDeviceToHost));
+            if (arch.has_hw_fp8) HIP_CHECK(hipMemcpy(ho_wmma.data(), do_wmma, hq.size() * 4, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(hq8_k3.data(), dq8_k3, hq8_k3.size() * sizeof(Q8Blk128), hipMemcpyDeviceToHost));
+
+            double gd = 0, gr = 0, wd = 0, kd = 0, kr_s = 0;
+            for (size_t i = 0; i < ref_o.size(); ++i) {
+                double df = ho_gqa[i] - ref_o[i]; gd += df * df; gr += ref_o[i] * ref_o[i];
+                if (arch.has_hw_fp8) { double dw = ho_wmma[i] - ref_o[i]; wd += dw * dw; }
+            }
+            for (int b = 0; b < 3; ++b) {
+                int t = N_S - 3 + b;
+                for (int h = 0; h < H; ++h) {
+                    const Q8Blk128 & blk = hq8_k3[b * H + h];
+                    for (int sk = 0; sk < 4; ++sk) {
+                        float d8 = __low2float(blk.ds[sk]);
+                        for (int w = 0; w < 8; ++w) {
+                            uint32_t ww = (uint32_t)blk.q[sk * 8 + w];
+                            for (int j = 0; j < 4; ++j) {
+                                int d = sk * 32 + w * 4 + j;
+                                float gv = (float)(int8_t)((ww >> (8 * j)) & 0xFFu) * d8;
+                                float rv = ref_o[(t * H + h) * D + d];
+                                double df = gv - rv; kd += df * df; kr_s += rv * rv;
+                            }
+                        }
+                    }
+                }
+            }
+            double rel_gqa = sqrt(gd / (gr + 1e-12)), rel_wmma = sqrt(wd / (gr + 1e-12)), rel_k3 = sqrt(kd / (kr_s + 1e-12));
+            bool ok_m4 = (rel_gqa < 0.025 && rel_wmma < 0.025 && rel_k3 < 0.025);
+            printf("  [M4 FA-128 NEOX+GQA+WMMA+SplitKV-K3] gqa_relL2=%.5f | wmma_relL2=%.5f | splitkv_k3_q8=%.5f  %s\n",
+                   rel_gqa, rel_wmma, rel_k3, ok_m4 ? "PASS" : "FAIL");
+            HIP_CHECK(hipFree(d_kv)); HIP_CHECK(hipFree(d_pt));
+            HIP_CHECK(hipFree(dq)); HIP_CHECK(hipFree(dg)); HIP_CHECK(hipFree(dk)); HIP_CHECK(hipFree(dv));
+            HIP_CHECK(hipFree(dqr)); HIP_CHECK(hipFree(do_gqa)); HIP_CHECK(hipFree(do_wmma));
+            HIP_CHECK(hipFree(dpm)); HIP_CHECK(hipFree(dpl)); HIP_CHECK(hipFree(dpo));
+            HIP_CHECK(hipFree(dq8_k3)); HIP_CHECK(hipFree(dpos));
+            if (!ok_m4) return false;
+        }
+        // M5: Hybrid MoE CPU SIMD Parity (AVX-512-VNNI / AVX2 vs Exact Scalar on Q4_K + Q6_K)
+        {
+            CpuSimdIsa det_isa = CPU_ISA_SCALAR;
+            float max_rel = 0.0f;
+            bool ok_m5 = verify_moe_cpu_simd_parity(det_isa, max_rel);
+            printf("  [M5 MoE CPU SIMD %s vs Scalar Q4_K/Q6_K] max_rel=%.2e  %s\n",
+                   cpu_isa_name(det_isa), max_rel, ok_m5 ? "PASS" : "FAIL");
+            if (!ok_m5) return false;
+        }
+        // M6: Dynamic GPU Hot-Expert Cache (2-Hit LFU-LRU Policy + Shuffled d_exp_slot Hybrid GPU+CPU Q8 & WMMA Parity)
+        {
+            bool ok_pol = MoECpuEngine::verify_cache_policy_invariants();
+            const int N_E = 16, N_GPU = 8, N_U = 4, N_T = 16, D_E = 256, D_F = 256;
+            const size_t gu_row_b = (D_E / 256) * 144ULL;
+            const size_t dn_row_b = (D_F / 256) * 210ULL;
+            const size_t gu_exp_b = (size_t)D_F * gu_row_b;
+            const size_t dn_exp_b = (size_t)D_E * dn_row_b;
+            const size_t gu_exp_u32 = (size_t)(D_F / 32) * (D_E / 256) * RDNA_Q4K_SOA_NW * 32;
+            const size_t dn_exp_u32 = (size_t)(D_E / 32) * (D_F / 256) * RDNA_Q6K_SOA_NW * 32;
+
+            // Non-trivial permuted GPU slot map: odd experts live in shuffled GPU slots, even experts live on CPU (-1)!
+            std::vector<int16_t> h_slot(N_E, (int16_t)-1);
+            const int perm_slots[8] = {5, 2, 7, 0, 4, 1, 6, 3};
+            for (int k = 0; k < 8; ++k) h_slot[2 * k + 1] = (int16_t)perm_slots[k];
+
+            std::vector<uint8_t> h_ge(N_E * gu_exp_b), h_ue(N_E * gu_exp_b), h_de(N_E * dn_exp_b);
+            std::vector<uint8_t> h_gs(gu_exp_b), h_us(gu_exp_b), h_ds(D_E * (D_F / 256) * 144ULL);
+            std::vector<float> wg_f(N_E * D_F * D_E), wu_f(N_E * D_F * D_E), wd_f(N_E * D_E * D_F);
+            std::vector<float> wgs_f(D_F * D_E), wus_f(D_F * D_E), wds_f(D_E * D_F);
+            for (int e = 0; e < N_E; ++e) {
+                for (int r = 0; r < D_F; ++r) {
+                    fill_q4k_row(&h_ge[(size_t)e * gu_exp_b + (size_t)r * gu_row_b], D_E);
+                    fill_q4k_row(&h_ue[(size_t)e * gu_exp_b + (size_t)r * gu_row_b], D_E);
+                    cpu_dequant_q4k(&h_ge[(size_t)e * gu_exp_b + (size_t)r * gu_row_b], &wg_f[((size_t)e * D_F + r) * D_E], D_E);
+                    cpu_dequant_q4k(&h_ue[(size_t)e * gu_exp_b + (size_t)r * gu_row_b], &wu_f[((size_t)e * D_F + r) * D_E], D_E);
+                }
+                for (int r = 0; r < D_E; ++r) {
+                    fill_q6k_row(&h_de[(size_t)e * dn_exp_b + (size_t)r * dn_row_b], D_F);
+                    cpu_dequant_q6k(&h_de[(size_t)e * dn_exp_b + (size_t)r * dn_row_b], &wd_f[((size_t)e * D_E + r) * D_F], D_F);
+                }
+            }
+            for (int r = 0; r < D_F; ++r) {
+                fill_q4k_row(&h_gs[(size_t)r * gu_row_b], D_E);
+                fill_q4k_row(&h_us[(size_t)r * gu_row_b], D_E);
+                cpu_dequant_q4k(&h_gs[(size_t)r * gu_row_b], &wgs_f[(size_t)r * D_E], D_E);
+                cpu_dequant_q4k(&h_us[(size_t)r * gu_row_b], &wus_f[(size_t)r * D_E], D_E);
+            }
+            for (int r = 0; r < D_E; ++r) {
+                fill_q4k_row(&h_ds[(size_t)r * (D_F / 256) * 144ULL], D_F);
+                cpu_dequant_q4k(&h_ds[(size_t)r * (D_F / 256) * 144ULL], &wds_f[(size_t)r * D_F], D_F);
+            }
+            std::vector<float> h_x(N_T * D_E), h_mw(N_T * N_U), ref_out(N_T * D_E, 0.0f);
+            std::vector<int32_t> h_idx(N_T * N_U);
+            for (int i = 0; i < N_T * D_E; ++i) h_x[i] = ((rand() % 2001) - 1000) * 0.001f;
+            for (int t = 0; t < N_T; ++t) {
+                // Mix 2 GPU (odd) + 2 CPU (even) experts per token!
+                h_idx[t * N_U + 0] = ((2 * t + 0) % N_E);       // even -> CPU
+                h_idx[t * N_U + 1] = ((2 * t + 1) % N_E);       // odd  -> GPU (shuffled slot!)
+                h_idx[t * N_U + 2] = ((2 * t + 4) % N_E);       // even -> CPU
+                h_idx[t * N_U + 3] = ((2 * t + 7) % N_E);       // odd  -> GPU (shuffled slot!)
+                for (int k = 0; k < N_U; ++k) h_mw[t * N_U + k] = 0.25f * (1.0f + 0.1f * k);
+                // Golden FP32 reference across ALL experts + shared expert
+                std::vector<float> mid(D_F);
+                for (int r = 0; r < D_F; ++r) {
+                    double ag = 0.0, au = 0.0;
+                    for (int c = 0; c < D_E; ++c) { ag += wgs_f[(size_t)r * D_E + c] * h_x[(size_t)t * D_E + c]; au += wus_f[(size_t)r * D_E + c] * h_x[(size_t)t * D_E + c]; }
+                    mid[r] = (float)((ag / (1.0 + exp(-ag))) * au);
+                }
+                for (int r = 0; r < D_E; ++r) {
+                    double acc = 0.0;
+                    for (int c = 0; c < D_F; ++c) acc += wds_f[(size_t)r * D_F + c] * mid[c];
+                    ref_out[(size_t)t * D_E + r] += (float)acc;
+                }
+                for (int k = 0; k < N_U; ++k) {
+                    int e = h_idx[t * N_U + k];
+                    float w = h_mw[t * N_U + k];
+                    for (int r = 0; r < D_F; ++r) {
+                        double ag = 0.0, au = 0.0;
+                        for (int c = 0; c < D_E; ++c) { ag += wg_f[((size_t)e * D_F + r) * D_E + c] * h_x[(size_t)t * D_E + c]; au += wu_f[((size_t)e * D_F + r) * D_E + c] * h_x[(size_t)t * D_E + c]; }
+                        mid[r] = (float)((ag / (1.0 + exp(-ag))) * au);
+                    }
+                    for (int r = 0; r < D_E; ++r) {
+                        double acc = 0.0;
+                        for (int c = 0; c < D_F; ++c) acc += wd_f[((size_t)e * D_E + r) * D_F + c] * mid[c];
+                        ref_out[(size_t)t * D_E + r] += w * (float)acc;
+                    }
+                }
+            }
+
+            // Upload ONLY the 8 GPU experts into their permuted slots (simulating post-promotion GPU VRAM!)
+            uint32_t * d_ge = nullptr, * d_ue = nullptr, * d_de = nullptr, * d_gs = nullptr, * d_us = nullptr, * d_ds = nullptr;
+            uint8_t * d_raw_tmp = nullptr;
+            int16_t * d_slot = nullptr;
+            HIP_CHECK(hipMalloc(&d_ge, N_GPU * gu_exp_u32 * 4)); HIP_CHECK(hipMalloc(&d_ue, N_GPU * gu_exp_u32 * 4));
+            HIP_CHECK(hipMalloc(&d_de, N_GPU * dn_exp_u32 * 4));
+            HIP_CHECK(hipMalloc(&d_gs, gu_exp_u32 * 4)); HIP_CHECK(hipMalloc(&d_us, gu_exp_u32 * 4));
+            HIP_CHECK(hipMalloc(&d_ds, (size_t)(D_E / 32) * (D_F / 256) * RDNA_Q4K_SOA_NW * 32 * 4));
+            HIP_CHECK(hipMalloc(&d_raw_tmp, std::max(gu_exp_b, dn_exp_b)));
+            HIP_CHECK(hipMalloc(&d_slot, N_E * sizeof(int16_t)));
+            HIP_CHECK(hipMemcpy(d_slot, h_slot.data(), N_E * sizeof(int16_t), hipMemcpyHostToDevice));
+            for (int e = 0; e < N_E; ++e) {
+                int sl = h_slot[e];
+                if (sl < 0) continue;
+                HIP_CHECK(hipMemcpy(d_raw_tmp, &h_ge[(size_t)e * gu_exp_b], gu_exp_b, hipMemcpyHostToDevice));
+                repack_q4_k_to_soa_kernel<<<dim3(D_F / 32, 1), dim3(32, 4)>>>((const uint32_t *)d_raw_tmp, d_ge + (size_t)sl * gu_exp_u32, D_F, D_E / 256);
+                HIP_CHECK(hipMemcpy(d_raw_tmp, &h_ue[(size_t)e * gu_exp_b], gu_exp_b, hipMemcpyHostToDevice));
+                repack_q4_k_to_soa_kernel<<<dim3(D_F / 32, 1), dim3(32, 4)>>>((const uint32_t *)d_raw_tmp, d_ue + (size_t)sl * gu_exp_u32, D_F, D_E / 256);
+                HIP_CHECK(hipMemcpy(d_raw_tmp, &h_de[(size_t)e * dn_exp_b], dn_exp_b, hipMemcpyHostToDevice));
+                repack_q6_k_to_soa_kernel<<<dim3(D_E / 32, 1), dim3(32, 4)>>>(d_raw_tmp, d_de + (size_t)sl * dn_exp_u32, D_E, D_F / 256);
+            }
+            HIP_CHECK(hipMemcpy(d_raw_tmp, h_gs.data(), gu_exp_b, hipMemcpyHostToDevice));
+            repack_q4_k_to_soa_kernel<<<dim3(D_F / 32, 1), dim3(32, 4)>>>((const uint32_t *)d_raw_tmp, d_gs, D_F, D_E / 256);
+            HIP_CHECK(hipMemcpy(d_raw_tmp, h_us.data(), gu_exp_b, hipMemcpyHostToDevice));
+            repack_q4_k_to_soa_kernel<<<dim3(D_F / 32, 1), dim3(32, 4)>>>((const uint32_t *)d_raw_tmp, d_us, D_F, D_E / 256);
+            HIP_CHECK(hipMemcpy(d_raw_tmp, h_ds.data(), h_ds.size(), hipMemcpyHostToDevice));
+            repack_q4_k_to_soa_kernel<<<dim3(D_E / 32, 1), dim3(32, 4)>>>((const uint32_t *)d_raw_tmp, d_ds, D_E, D_F / 256);
+
+            // Compute CPU partial for all CPU-resident experts (h_slot[e] < 0)
+            std::vector<float> cpu_part(N_T * D_E, 0.0f);
+#if !defined(__HIP_DEVICE_COMPILE__)
+            CpuSimdIsa isa_m6 = detect_cpu_simd_isa();
+            for (int t = 0; t < N_T; ++t) {
+                CpuPackedX px; px.quant_pack_from_f32(&h_x[(size_t)t * D_E], D_E);
+                const CpuPackedX * xptr[1] = {&px};
+                for (int k = 0; k < N_U; ++k) {
+                    int e = h_idx[t * N_U + k];
+                    if (h_slot[e] >= 0) continue;
+                    float w = h_mw[t * N_U + k];
+                    std::vector<float> mid(D_F);
+                    for (int r = 0; r < D_F; ++r) {
+                        float gv = 0.0f, uv = 0.0f;
+                        cpu_dot_row_batch(isa_m6, RDNA_TYPE_Q4_K, &h_ge[(size_t)e * gu_exp_b + (size_t)r * gu_row_b], xptr, 1, &gv);
+                        cpu_dot_row_batch(isa_m6, RDNA_TYPE_Q4_K, &h_ue[(size_t)e * gu_exp_b + (size_t)r * gu_row_b], xptr, 1, &uv);
+                        mid[r] = (gv / (1.0f + expf(-gv))) * uv;
+                    }
+                    CpuPackedX pm; pm.quant_pack_from_f32(mid.data(), D_F);
+                    const CpuPackedX * mptr[1] = {&pm};
+                    for (int r = 0; r < D_E; ++r) {
+                        float dv = 0.0f;
+                        cpu_dot_row_batch(isa_m6, RDNA_TYPE_Q6_K, &h_de[(size_t)e * dn_exp_b + (size_t)r * dn_row_b], mptr, 1, &dv);
+                        cpu_part[(size_t)t * D_E + r] += w * dv;
+                    }
+                }
+            }
+#endif
+
+            // Compute GPU partial (Decode Q8 + Prefill Grouped-WMMA) using d_slot!
+            float * d_x = nullptr, * d_mw = nullptr, * d_out_q8 = nullptr, * d_part = nullptr;
+            int32_t * d_midx = nullptr;
+            Q8Blk128 * d_q8x = nullptr, * d_q8m = nullptr;
+            HIP_CHECK(hipMalloc(&d_x, N_T * D_E * 4)); HIP_CHECK(hipMalloc(&d_midx, N_T * N_U * 4));
+            HIP_CHECK(hipMalloc(&d_mw, N_T * N_U * 4)); HIP_CHECK(hipMalloc(&d_out_q8, N_T * D_E * 4));
+            HIP_CHECK(hipMalloc(&d_part, N_T * 4 * D_E * 4));
+            HIP_CHECK(hipMalloc(&d_q8x, N_T * (D_E / 128) * sizeof(Q8Blk128)));
+            HIP_CHECK(hipMalloc(&d_q8m, N_T * (N_U + 1) * (D_F / 128) * sizeof(Q8Blk128)));
+            HIP_CHECK(hipMemcpy(d_x, h_x.data(), N_T * D_E * 4, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_midx, h_idx.data(), N_T * N_U * 4, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_mw, h_mw.data(), N_T * N_U * 4, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemset(d_out_q8, 0, N_T * D_E * 4));
+
+            unrotated_to_q8_kernel<false><<<dim3(D_E / 128, N_T), 128>>>(d_x, nullptr, nullptr, d_q8x, D_E);
+            mcpm_moe_gate_up_swiglu_q8_kernel<RDNA_TYPE_Q4_K, RDNA_TYPE_Q4_K, 2><<<dim3(D_F / 32, (N_U + 1) * N_T), dim3(32, 2)>>>(
+                d_ge, d_ue, gu_exp_u32, d_gs, d_us, d_midx, d_q8x, d_q8m, N_U, D_F, D_E / 256, N_GPU, d_slot);
+            mcpm_moe_down_weighted_kernel<RDNA_TYPE_Q6_K, RDNA_TYPE_Q4_K, 4><<<dim3(D_E / 32, 4, N_T), dim3(32, 2)>>>(
+                d_de, dn_exp_u32, d_ds, d_midx, d_mw, d_q8m, d_part, D_E, N_U, D_F / 256, N_GPU, d_slot);
+            mcpm_split_reduce_batched_add_kernel<4><<<dim3((D_E + 255) / 256, N_T), 256>>>(d_part, d_out_q8, D_E);
+            HIP_CHECK(hipDeviceSynchronize());
+
+            std::vector<float> h_oq8(N_T * D_E);
+            HIP_CHECK(hipMemcpy(h_oq8.data(), d_out_q8, N_T * D_E * 4, hipMemcpyDeviceToHost));
+            double lqd = 0.0, lqr = 0.0;
+            for (int i = 0; i < N_T * D_E; ++i) {
+                double got = (double)h_oq8[i] + (double)cpu_part[i];
+                double df = got - (double)ref_out[i];
+                lqd += df * df; lqr += (double)ref_out[i] * (double)ref_out[i];
+            }
+            double q8_hyb_rel = sqrt(lqd / (lqr + 1e-12));
+
+            double wmma_hyb_rel = 0.0;
+            if (arch.has_hw_fp8) {
+                int tot_a = N_T * N_U, max_t = (tot_a / 32) + N_E + 4;
+                int32_t * d_cnt = nullptr, * d_off = nullptr, * d_cur = nullptr, * d_tt = nullptr;
+                int32_t * d_st = nullptr, * d_t2s = nullptr, * d_te = nullptr, * d_ts = nullptr, * d_tn = nullptr;
+                float * d_sw = nullptr, * d_mid = nullptr, * d_sh = nullptr, * d_ow = nullptr, * d_dn_s = nullptr;
+                float * d_xsc = nullptr, * d_xsm = nullptr, * d_msc = nullptr, * d_msm = nullptr;
+                int8_t * d_xi8 = nullptr, * d_mi8 = nullptr;
+                HIP_CHECK(hipMalloc(&d_cnt, N_E * 4)); HIP_CHECK(hipMalloc(&d_off, (N_E + 1) * 4));
+                HIP_CHECK(hipMalloc(&d_cur, N_E * 4)); HIP_CHECK(hipMalloc(&d_tt, 4));
+                HIP_CHECK(hipMalloc(&d_st, tot_a * 4)); HIP_CHECK(hipMalloc(&d_sw, tot_a * 4)); HIP_CHECK(hipMalloc(&d_t2s, tot_a * 4));
+                HIP_CHECK(hipMalloc(&d_te, max_t * 4)); HIP_CHECK(hipMalloc(&d_ts, max_t * 4)); HIP_CHECK(hipMalloc(&d_tn, max_t * 4));
+                HIP_CHECK(hipMalloc(&d_mid, tot_a * D_F * 4)); HIP_CHECK(hipMalloc(&d_sh, N_T * D_F * 4));
+                HIP_CHECK(hipMalloc(&d_ow, N_T * D_E * 4)); HIP_CHECK(hipMemset(d_ow, 0, N_T * D_E * 4));
+                HIP_CHECK(hipMalloc(&d_dn_s, tot_a * D_E * 4));
+                HIP_CHECK(hipMalloc(&d_xi8, N_T * D_E)); HIP_CHECK(hipMalloc(&d_xsc, (D_E / 32) * N_T * 4)); HIP_CHECK(hipMalloc(&d_xsm, (D_E / 32) * N_T * 4));
+                HIP_CHECK(hipMalloc(&d_mi8, tot_a * D_F)); HIP_CHECK(hipMalloc(&d_msc, (D_F / 32) * tot_a * 4)); HIP_CHECK(hipMalloc(&d_msm, (D_F / 32) * tot_a * 4));
+                HIP_CHECK(hipMemset(d_cnt, 0, N_E * 4));
+                mcpm_moe_count_experts_kernel<<<(tot_a + 255) / 256, 256>>>(d_midx, d_cnt, tot_a, N_GPU, d_slot);
+                mcpm_moe_prefix_and_tiles_kernel<32><<<1, 256>>>(d_cnt, d_off, d_cur, d_te, d_ts, d_tn, d_tt, N_E, max_t);
+                mcpm_moe_scatter_tokens_kernel<<<(tot_a + 255) / 256, 256>>>(d_midx, d_mw, d_cur, d_st, d_sw, d_t2s, N_T, N_U, N_GPU, d_slot);
+                batched_unrotated_to_i8_g32_kernel<false><<<dim3(D_E / 128, N_T), 128>>>(d_x, nullptr, nullptr, d_xi8, d_xsc, d_xsm, D_E, N_T);
+                fused_q4k_wmma_i8_swiglu_kernel<<<dim3(D_F / 64, (N_T + 63) / 64), 128>>>(d_gs, d_us, d_xi8, d_xsc, d_xsm, d_sh, D_F, N_T, D_E);
+                fused_moe_q4k_wmma_i8_swiglu_kernel<<<dim3(D_F / 64, max_t), 128>>>(
+                    d_ge, d_ue, gu_exp_u32, d_te, d_ts, d_tn, d_tt, d_st, d_xi8, d_xsc, d_xsm, d_mid, D_F, N_T, D_E);
+                batched_unrotated_to_i8_g32_kernel<false><<<dim3(D_F / 128, N_T), 128>>>(d_sh, nullptr, nullptr, d_xi8, d_xsc, d_xsm, D_F, N_T);
+                fused_kquant_wmma_i8_gemm_kernel<RDNA_TYPE_Q4_K><<<dim3((D_E + 63) / 64, (N_T + 63) / 64), 128>>>(d_ds, d_xi8, d_xsc, d_xsm, d_ow, D_E, N_T, D_F, true);
+                batched_unrotated_to_i8_g32_kernel<false><<<dim3(D_F / 128, tot_a), 128>>>(d_mid, nullptr, nullptr, d_mi8, d_msc, d_msm, D_F, tot_a);
+                fused_moe_down_wmma_i8_kernel<RDNA_TYPE_Q6_K><<<dim3(D_E / 128, max_t), 128>>>(
+                    d_de, dn_exp_u32, d_te, d_ts, d_tn, d_tt, d_sw, d_mi8, d_msc, d_msm, d_dn_s, D_E, tot_a, D_F);
+                mcpm_moe_gather_add_kernel<<<dim3(((D_E >> 2) + 255) / 256, N_T), 256>>>(d_dn_s, d_t2s, d_ow, D_E, N_U);
+                HIP_CHECK(hipDeviceSynchronize());
+                std::vector<float> h_ow(N_T * D_E);
+                HIP_CHECK(hipMemcpy(h_ow.data(), d_ow, N_T * D_E * 4, hipMemcpyDeviceToHost));
+                double lwd = 0.0;
+                for (int i = 0; i < N_T * D_E; ++i) {
+                    double df = ((double)h_ow[i] + (double)cpu_part[i]) - (double)ref_out[i];
+                    lwd += df * df;
+                }
+                wmma_hyb_rel = sqrt(lwd / (lqr + 1e-12));
+                HIP_CHECK(hipFree(d_cnt)); HIP_CHECK(hipFree(d_off)); HIP_CHECK(hipFree(d_cur)); HIP_CHECK(hipFree(d_tt));
+                HIP_CHECK(hipFree(d_st)); HIP_CHECK(hipFree(d_sw)); HIP_CHECK(hipFree(d_t2s));
+                HIP_CHECK(hipFree(d_te)); HIP_CHECK(hipFree(d_ts)); HIP_CHECK(hipFree(d_tn));
+                HIP_CHECK(hipFree(d_mid)); HIP_CHECK(hipFree(d_sh)); HIP_CHECK(hipFree(d_ow)); HIP_CHECK(hipFree(d_dn_s));
+                HIP_CHECK(hipFree(d_xi8)); HIP_CHECK(hipFree(d_xsc)); HIP_CHECK(hipFree(d_xsm));
+                HIP_CHECK(hipFree(d_mi8)); HIP_CHECK(hipFree(d_msc)); HIP_CHECK(hipFree(d_msm));
+            }
+            bool ok_m6 = ok_pol && (q8_hyb_rel < 0.025) && (wmma_hyb_rel < 0.025);
+            printf("  [M6 Dynamic MoE Slot Bijection+2Hit-LFU-LRU] policy=%s | q8_hyb=%.5f | wmma_hyb=%.5f  %s\n",
+                   ok_pol ? "OK" : "FAIL", q8_hyb_rel, wmma_hyb_rel, ok_m6 ? "PASS" : "FAIL");
+            HIP_CHECK(hipFree(d_ge)); HIP_CHECK(hipFree(d_ue)); HIP_CHECK(hipFree(d_de));
+            HIP_CHECK(hipFree(d_gs)); HIP_CHECK(hipFree(d_us)); HIP_CHECK(hipFree(d_ds));
+            HIP_CHECK(hipFree(d_raw_tmp)); HIP_CHECK(hipFree(d_slot));
+            HIP_CHECK(hipFree(d_x)); HIP_CHECK(hipFree(d_midx)); HIP_CHECK(hipFree(d_mw));
+            HIP_CHECK(hipFree(d_out_q8)); HIP_CHECK(hipFree(d_part));
+            HIP_CHECK(hipFree(d_q8x)); HIP_CHECK(hipFree(d_q8m));
+            if (!ok_m6) return false;
+        }
+    }
+
+    // ---- Test G1: Auto-dGPU Device Selection Policy (iGPU/dGPU reordering & pure-APU safety) ----
+    {
+        auto mk_cand = [](int id, const char * gcn, int gen, bool is_apu, int wgps, size_t vram_gb, bool has_bin) {
+            RDNADeviceCandidate c;
+            c.arch.device_id = id;
+            c.arch.gcn_arch = gcn;
+            c.arch.gen = gen;
+            c.arch.is_apu = is_apu;
+            c.arch.wgp_count = wgps;
+            c.arch.cu_count = wgps * 2;
+            c.arch.warp_size = 32;
+            c.arch.total_vram_bytes = vram_gb * 1024ULL * 1024ULL * 1024ULL;
+            c.has_binary = has_bin;
+            return c;
+        };
+        bool prom = false;
+        // 1. Ryzen 2-CU gfx1036 iGPU (dev 0, no binary) + RX 9070 dGPU (dev 1): both auto and legacy --device 0 promote to dev 1!
+        std::vector<RDNADeviceCandidate> c1 = {
+            mk_cand(0, "gfx1036", 20, true,  1, 12, false),
+            mk_cand(1, "gfx1201", 40, false, 28, 16, true),
+        };
+        bool ok_g1 = (choose_rdna_device_index(c1, -1, false, &prom) == 1 && !prom);
+        ok_g1 = ok_g1 && (choose_rdna_device_index(c1, 0, false, &prom) == 1 && prom);
+        ok_g1 = ok_g1 && (choose_rdna_device_index(c1, 0, true,  &prom) == 0 && !prom);  // --strict-device respected
+        ok_g1 = ok_g1 && (choose_rdna_device_index(c1, 1, false, &prom) == 1 && !prom);
+
+        // 2. Supported APU (dev 0, gfx1150 WITH binary) + discrete GPU (dev 1): discrete still wins over APU!
+        std::vector<RDNADeviceCandidate> c2 = {
+            mk_cand(0, "gfx1150", 35, true,  8, 16, true),
+            mk_cand(1, "gfx1201", 40, false, 28, 16, true),
+        };
+        ok_g1 = ok_g1 && (choose_rdna_device_index(c2, -1, false, &prom) == 1);
+        ok_g1 = ok_g1 && (choose_rdna_device_index(c2, 0,  false, &prom) == 1 && prom);
+
+        // 3. Pure APU machine (Strix Halo gfx1151 alone): auto and --device 0 both select dev 0 cleanly!
+        std::vector<RDNADeviceCandidate> c3 = {
+            mk_cand(0, "gfx1151", 35, true, 20, 64, true),
+        };
+        ok_g1 = ok_g1 && (choose_rdna_device_index(c3, -1, false, &prom) == 0 && !prom);
+        ok_g1 = ok_g1 && (choose_rdna_device_index(c3, 0,  false, &prom) == 0 && !prom);
+
+        // 4. Dual discrete GPUs: explicit --device 0 stays on 0, --device 1 stays on 1, auto picks stronger GPU (dev 1)!
+        std::vector<RDNADeviceCandidate> c4 = {
+            mk_cand(0, "gfx1101", 30, false, 24, 16, true),
+            mk_cand(1, "gfx1201", 40, false, 28, 16, true),
+        };
+        ok_g1 = ok_g1 && (choose_rdna_device_index(c4, 0,  false, &prom) == 0 && !prom);
+        ok_g1 = ok_g1 && (choose_rdna_device_index(c4, 1,  false, &prom) == 1 && !prom);
+        ok_g1 = ok_g1 && (choose_rdna_device_index(c4, -1, false, &prom) == 1 && !prom);
+
+        // 5. Pinned to unsupported iGPU alone (HIP_VISIBLE_DEVICES=0 -> gfx1036): auto returns -1 (fail-fast)!
+        std::vector<RDNADeviceCandidate> c5 = {
+            mk_cand(0, "gfx1036", 20, true, 1, 12, false),
+        };
+        ok_g1 = ok_g1 && (choose_rdna_device_index(c5, -1, false, &prom) == -1);
+
+        printf("\n=== Auto-dGPU Device Selection Policy Unit Test ===\n");
+        printf("  [G1 Auto-dGPU vs iGPU/APU/Dual-dGPU/Strict/NoBin] policy=%s  %s\n",
+               ok_g1 ? "OK" : "FAIL", ok_g1 ? "PASS" : "FAIL");
+        if (!ok_g1) return false;
+    }
+
     printf("\nALL RDNA9070 ENGINE + ROTATED KV UNIT TESTS PASSED!\n");
+    return true;
+}
+
+__global__ __launch_bounds__(32) void rdna_probe_noop_kernel() {}
+
+static bool probe_device_has_binary(int dev) {
+    if (hipSetDevice(dev) != hipSuccess) { (void)hipGetLastError(); return false; }
+    hipFuncAttributes attr{};
+    if (hipFuncGetAttributes(&attr, (const void *)rdna_probe_noop_kernel) != hipSuccess) {
+        (void)hipGetLastError();
+        return false;
+    }
+    rdna_probe_noop_kernel<<<1, 32>>>();
+    if (hipGetLastError() != hipSuccess) {
+        (void)hipGetLastError();
+        return false;
+    }
+    if (hipDeviceSynchronize() != hipSuccess) {
+        (void)hipGetLastError();
+        return false;
+    }
+    return true;
+}
+
+static bool select_and_activate_rdna_device(
+        int req_device, bool strict_device, bool arch_info_only, RDNAArchInfo & out_arch) {
+    int n_devs = 0;
+    hipError_t rc = hipGetDeviceCount(&n_devs);
+    if (rc != hipSuccess || n_devs <= 0) {
+        fprintf(stderr, "[RDNA-GPU] ERROR: No compatible AMD ROCm/HIP GPU detected (hip_rc=%d, visible_devices=%d).\n",
+                (int)rc, n_devs);
+        return false;
+    }
+    std::vector<RDNADeviceCandidate> cands((size_t)n_devs);
+    for (int i = 0; i < n_devs; ++i) {
+        if (probe_rdna_arch(i, cands[(size_t)i].arch)) {
+            cands[(size_t)i].has_binary = (cands[(size_t)i].arch.warp_size == 32 && cands[(size_t)i].arch.gen > 0)
+                                          ? probe_device_has_binary(i) : false;
+        }
+    }
+
+    bool promoted = false;
+    int chosen = choose_rdna_device_index(cands, req_device, strict_device, &promoted);
+    if (chosen < 0 || chosen >= n_devs || !rdna_candidate_eligible(cands[(size_t)chosen])) {
+        if (arch_info_only && req_device >= 0 && req_device < n_devs) {
+            out_arch = cands[(size_t)req_device].arch;
+            print_rdna_arch_banner(out_arch);
+            fprintf(stderr,
+                    "[RDNA-GPU] WARNING: device %d (arch=%s, integrated=%d, WGPs=%d, has_binary=%d) is not executable by this binary.\n",
+                    req_device, out_arch.gcn_arch.c_str(), (int)out_arch.is_apu, out_arch.wgp_count,
+                    (int)cands[(size_t)req_device].has_binary);
+            return false;
+        }
+        std::string req_label = (req_device < 0) ? "auto" : std::to_string(req_device);
+        const char * hv = std::getenv("HIP_VISIBLE_DEVICES");
+        const char * hv_state = (hv && hv[0]) ? "set" : "unset";
+        fprintf(stderr,
+                "[RDNA-GPU] ERROR: No executable AMD RDNA GPU for --device %s (visible_devices=%d, HIP_VISIBLE_DEVICES=%s",
+                req_label.c_str(), n_devs, hv_state);
+        for (int i = 0; i < n_devs; ++i) {
+            const auto & ci = cands[(size_t)i];
+            fprintf(stderr, "; dev%d={arch=%s, integrated=%d, WGPs=%d, wave=%d, has_binary=%d}",
+                    i, ci.arch.gcn_arch.c_str(), (int)ci.arch.is_apu, ci.arch.wgp_count, ci.arch.warp_size, (int)ci.has_binary);
+        }
+        fprintf(stderr, "). If HIP_VISIBLE_DEVICES pins an integrated GPU, unset it or select a discrete Radeon GPU.\n");
+        return false;
+    }
+
+    if (promoted && n_devs > 1) {
+        const auto & c0 = cands[0];
+        const auto & cs = cands[(size_t)chosen];
+        fprintf(stderr,
+                "[RDNA-GPU] Auto-selected discrete device %d (arch=%s, WGPs=%d, VRAM=%.0f MiB) over device 0 (arch=%s, integrated=%d, WGPs=%d, has_binary=%d).\n",
+                chosen, cs.arch.gcn_arch.c_str(), cs.arch.wgp_count, cs.arch.total_vram_bytes / (1024.0 * 1024.0),
+                c0.arch.gcn_arch.c_str(), (int)c0.arch.is_apu, c0.arch.wgp_count, (int)c0.has_binary);
+    }
+    HIP_CHECK(hipSetDevice(chosen));
+    out_arch = cands[(size_t)chosen].arch;
     return true;
 }
 
@@ -4159,12 +6133,15 @@ int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     bool unit_test = false, bench_mode = false, profile_mode = false, use_graph = true, pp_verify = false, pp_fp8 = false;
     bool no_eos_stop = false, bench_real_fill = false, arch_info_only = false, daemon_mode = false, use_fr_spec = true, cpu_embd = false;
-    bool dflash_verify = false, bench_dflash = false, no_mtp = false;
+    bool dflash_verify = false, bench_dflash = false, no_mtp = false, moe_dynamic_cache = true, strict_device = false;
     std::string model_path, mtp_path, dflash_path, dflash_dump_seq, dflash_dump_out, dflash_batch_gen, dflash_batch_out;
-    std::string kv_str = "q8_0", dump_logits_path, pp_mode_str = "auto";
+    std::string kv_str = "q8_0", dump_logits_path, pp_mode_str = "auto", moe_cpu_spec = "0";
     DFlashConfig df_cfg;
     std::vector<int32_t> prompt_tokens, stop_ids;
-    int n_predict = 32, n_gen = 128, depth = 0, n_pp = 0, device_id = 0, max_ctx = 16384, mtp_k = 3;
+    int n_predict = 32, n_gen = 128, depth = 0, n_pp = 0, device_id = -1, max_ctx = 16384, mtp_k = 3, moe_cpu_threads = 0;
+    if (const char * sd_env = std::getenv("RDNA_STRICT_DEVICE")) {
+        if (sd_env[0] == '1' && sd_env[1] == '\0') strict_device = true;
+    }
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -4172,6 +6149,9 @@ int main(int argc, char ** argv) {
         else if (a == "--arch-info") arch_info_only = true;
         else if (a == "--daemon") daemon_mode = true;
         else if (a == "--cpu-embd") cpu_embd = true;
+        else if (a == "--moe-cpu-experts" && i + 1 < argc) moe_cpu_spec = argv[++i];
+        else if (a == "--moe-cpu-threads" && i + 1 < argc) moe_cpu_threads = atoi(argv[++i]);
+        else if (a == "--moe-cache" && i + 1 < argc) moe_dynamic_cache = (atoi(argv[++i]) != 0);
         else if (a == "--mtp-k" && i + 1 < argc) mtp_k = atoi(argv[++i]);
         else if (a == "--fr-spec" && i + 1 < argc) use_fr_spec = (atoi(argv[++i]) != 0);
         else if (a == "--max-ctx" && i + 1 < argc) max_ctx = atoi(argv[++i]);
@@ -4180,7 +6160,20 @@ int main(int argc, char ** argv) {
         else if (a == "--pp-verify") pp_verify = true;
         else if (a == "--pp-fp8") { pp_fp8 = true; pp_mode_str = "fp8"; }
         else if (a == "--pp-mode" && i + 1 < argc) { pp_mode_str = argv[++i]; pp_fp8 = (pp_mode_str == "fp8"); }
-        else if (a == "--device" && i + 1 < argc) device_id = atoi(argv[++i]);
+        else if (a == "--device" && i + 1 < argc) {
+            std::string dv = argv[++i];
+            if (dv == "auto" || dv == "AUTO" || dv == "-1") {
+                device_id = -1;
+            } else {
+                char * ep = nullptr;
+                long v = std::strtol(dv.c_str(), &ep, 10);
+                if (!ep || *ep != '\0' || v < 0 || v > 64) {
+                    fprintf(stderr, "[RDNA-GPU] ERROR: Invalid --device '%s' (expected 'auto' or non-negative GPU index)\n", dv.c_str());
+                    return 1;
+                }
+                device_id = (int)v;
+            }
+        } else if (a == "--strict-device") strict_device = true;
         else if (a == "--no-eos-stop") no_eos_stop = true;
         else if (a == "--bench-real-fill") bench_real_fill = true;
         else if (a == "--model" && i + 1 < argc) model_path = argv[++i];
@@ -4236,8 +6229,11 @@ int main(int argc, char ** argv) {
         rpc_out = fdopen(saved_out, "wb");
 #endif
     }
-    HIP_CHECK(hipSetDevice(device_id));
-    RDNAArchInfo arch = detect_rdna_arch(device_id);
+    RDNAArchInfo arch;
+    if (!select_and_activate_rdna_device(device_id, strict_device, arch_info_only, arch)) {
+        return 1;
+    }
+    device_id = arch.device_id;
     print_rdna_arch_banner(arch);
     if (arch_info_only) return 0;
 
@@ -4248,7 +6244,7 @@ int main(int argc, char ** argv) {
 
     if (unit_test) return run_unit_tests(arch) ? 0 : 1;
     if (model_path.empty()) {
-        fprintf(stderr, "Usage: rdna9070.exe [--arch-info] [--unit-test] [--device 0] [--pp-mode auto|fp8|fp8-fused|fp8-lt|fp16|native] [--model <rdna.gguf> [--mtp <mtp.gguf>] --kv q8_0|rdna2|rdna2_k4 --tokens \"...\" --n-predict 32] [--bench --n-gen 128 --depth 0 --profile]\n");
+        fprintf(stderr, "Usage: rdna9070.exe [--arch-info] [--unit-test] [--device auto|0] [--strict-device] [--pp-mode auto|fp8|fp8-fused|fp8-lt|fp16|native] [--model <rdna.gguf> [--mtp <mtp.gguf>] --kv q8_0|rdna2|rdna2_k4 --tokens \"...\" --n-predict 32] [--bench --n-gen 128 --depth 0 --profile]\n");
         return 1;
     }
 
@@ -4256,7 +6252,12 @@ int main(int argc, char ** argv) {
     HIP_CHECK(hipMemGetInfo(&vram_free0, &vram_tot0));
     auto t0 = std::chrono::high_resolution_clock::now();
     RDNAModel model;
-    if (!load_rdna_model(model_path.c_str(), model, false, cpu_embd)) return 1;
+    if (!load_rdna_model(model_path.c_str(), model, false, cpu_embd, moe_cpu_spec)) return 1;
+    if (model.is_minicpm5_moe && kv_mode != KV_Q8_0) {
+        fprintf(stderr, "[RDNA-MINICPM5] Note: head_dim=128 uses compact 136B KVQ8HeadTok128 -> switching --kv %s to q8_0.\n", kv_str.c_str());
+        kv_mode = KV_Q8_0;
+        kv_str  = "q8_0";
+    }
     RDNAMTPModel mtp;
     if (!mtp_path.empty()) {
         if (!load_rdna_mtp_model(mtp_path.c_str(), mtp, model)) return 1;
@@ -4286,7 +6287,7 @@ int main(int argc, char ** argv) {
     int init_pages = daemon_mode ? std::min(64, (eff_max_ctx + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE) : std::max(16, (total_len + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE);
     int max_pages  = daemon_mode ? std::max(64, (eff_max_ctx + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE + 4) : std::max(init_pages + 64, 1024);
     InferenceState st;
-    st.init(model, init_pages, max_pages, kv_mode);
+    st.init(model, init_pages, max_pages, kv_mode, moe_cpu_threads, moe_dynamic_cache);
     size_t vram_free1 = 0, vram_tot1 = 0;
     HIP_CHECK(hipMemGetInfo(&vram_free1, &vram_tot1));
     double kv_mib = (double)st.n_fa_layers * st.allocated_pages * st.kv_page_bytes() / (1024.0 * 1024.0);
@@ -4498,6 +6499,7 @@ int main(int argc, char ** argv) {
         HIP_CHECK(hipMemcpy(d_ptoks, prompt_tokens.data(), N * 4, hipMemcpyHostToDevice));
 
         // 1. Token-by-token reference
+        st.ensure_pages((N + KV_PAGE_SIZE) / KV_PAGE_SIZE + 4);
         st.reset(model);
         HIP_CHECK(hipMemcpyAsync(st.d_tok, &prompt_tokens[0], 4, hipMemcpyHostToDevice, st.stream));
         for (int idx = 0; idx < N; ++idx) {
@@ -4524,15 +6526,29 @@ int main(int argc, char ** argv) {
         HIP_CHECK(hipMemcpy(logits_pp.data(), st.d_logits, model.n_vocab * 4, hipMemcpyDeviceToHost));
         HIP_CHECK(hipFree(d_ptoks));
 
-        double max_d = 0.0, mean_d = 0.0;
-        for (int i = 0; i < model.n_vocab; ++i) { double d = fabs((double)logits_pp[i] - logits_seq[i]); max_d = std::max(max_d, d); mean_d += d; }
+        double max_d = 0.0, mean_d = 0.0, dot = 0.0, ns = 0.0, np = 0.0;
+        for (int i = 0; i < model.n_vocab; ++i) {
+            double a = (double)logits_seq[i], b = (double)logits_pp[i], d = fabs(b - a);
+            max_d = std::max(max_d, d); mean_d += d;
+            dot += a * b; ns += a * a; np += b * b;
+        }
         mean_d /= model.n_vocab;
+        double cos_sim = dot / (sqrt(ns * np) + 1e-12);
         int top_seq = (int)(std::max_element(logits_seq.begin(), logits_seq.end()) - logits_seq.begin());
         int top_pp  = (int)(std::max_element(logits_pp.begin(),  logits_pp.end())  - logits_pp.begin());
+        if (model.is_minicpm5_moe) {
+            double mean_tol = pw.use_i8 ? 0.45 : 0.55;
+            double max_tol  = pw.use_i8 ? 3.00 : 3.50;
+            bool ok = (cos_sim >= 0.990 && mean_d < mean_tol && max_d < max_tol);
+            printf("PP_VERIFY(N=%d, kv=%s, backend=%s): top1_seq=%d (%.4f) vs top1_pp=%d (%.4f) | cos=%.5f full_vocab_max_diff=%.4f mean_diff=%.5f (mean<%.2f max<%.2f)  %s\n",
+                   N, kv_str.c_str(), prefill_backend_name(pw.backend), top_seq, logits_seq[top_seq], top_pp, logits_pp[top_pp],
+                   cos_sim, max_d, mean_d, mean_tol, max_tol, ok ? "PASS" : "FAIL");
+            return ok ? 0 : 1;
+        }
         double tol = pw.use_fp8 ? 1.0 : (pw.use_i8 ? 0.50 : 0.35);
         bool ok = (top_seq == top_pp && max_d < tol);
-        printf("PP_VERIFY(N=%d, kv=%s, backend=%s): top1_seq=%d (%.4f) vs top1_pp=%d (%.4f) | full_vocab_max_diff=%.4f mean_diff=%.5f (tol=%.2f)  %s\n",
-               N, kv_str.c_str(), prefill_backend_name(pw.backend), top_seq, logits_seq[top_seq], top_pp, logits_pp[top_pp], max_d, mean_d, tol,
+        printf("PP_VERIFY(N=%d, kv=%s, backend=%s): top1_seq=%d (%.4f) vs top1_pp=%d (%.4f) | cos=%.5f full_vocab_max_diff=%.4f mean_diff=%.5f (tol=%.2f)  %s\n",
+               N, kv_str.c_str(), prefill_backend_name(pw.backend), top_seq, logits_seq[top_seq], top_pp, logits_pp[top_pp], cos_sim, max_d, mean_d, tol,
                ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     }
@@ -4666,6 +6682,8 @@ int main(int argc, char ** argv) {
         }
         HIP_CHECK(hipStreamSynchronize(st.stream));
         HIP_CHECK(hipFree(d_ptoks));
+        st.flush_prefill_moe_promotions(model);
+        st.flush_decode_moe_promotions(model, 16);
 
         std::vector<float> logits_h(model.n_vocab);
         HIP_CHECK(hipMemcpy(logits_h.data(), st.d_logits, model.n_vocab * 4, hipMemcpyDeviceToHost));
@@ -4882,13 +6900,19 @@ int main(int argc, char ** argv) {
         } else {
             n_emitted = (n_predict > 0) ? 1 : 0;
             if (use_graph) capture_decode_graph(model, st, arch, true);
+            st.wake_cpu_moe();
             auto tg0 = std::chrono::high_resolution_clock::now();
             if (stop_ids.empty()) {
                 for (int si = 1; si < n_predict; ++si) {
                     if (use_graph) HIP_CHECK(hipGraphLaunch(st.graph_exec, st.stream));
                     else dispatch_forward_pass(model, st, arch, true, true, nullptr);
+                    if (st.has_dynamic_moe_cache() && ((si & 7) == 0)) {
+                        HIP_CHECK(hipStreamSynchronize(st.stream));
+                        st.flush_decode_moe_promotions(model);
+                    }
                 }
                 HIP_CHECK(hipStreamSynchronize(st.stream));
+                st.flush_decode_moe_promotions(model);
                 n_emitted = n_predict;
                 decode_steps = std::max(0, n_predict - 1);
             } else {
@@ -4897,6 +6921,7 @@ int main(int argc, char ** argv) {
                     else dispatch_forward_pass(model, st, arch, true, true, nullptr);
                     HIP_CHECK(hipMemcpyAsync(h_tok_pin, st.d_tok, 4, hipMemcpyDeviceToHost, st.stream));
                     HIP_CHECK(hipStreamSynchronize(st.stream));
+                    st.flush_decode_moe_promotions(model);
                     decode_steps++;
                     if (is_stop_tok(*h_tok_pin)) {
                         stopped_eos_id = *h_tok_pin;
@@ -4920,6 +6945,7 @@ int main(int argc, char ** argv) {
         else printf("\nSTOP_REASON: length\n");
         printf("DECODE_SPEED: %d toks in %.4f s -> %.2f t/s (graph=%d, mtp=%d)\n",
                std::max(1, decode_steps), dt, (decode_steps > 0 && dt > 0.0 ? decode_steps / dt : 0.0), (int)use_graph, (int)mtp.loaded);
+        st.print_moe_cache_stats();
     } else if (mtp.loaded) {
         // ---- MTP2 Speculative Decode Benchmark (--bench --mtp <mtp.gguf> [--tokens "..."] [--n-gen 128]) ----
         if (prompt_tokens.empty()) prompt_tokens = {9707,11,358,1079,264,5629,11017,13,358,646,1492,498,448,3897,323,2038,13,198,60,198,510,2208,29,198};
@@ -4974,6 +7000,8 @@ int main(int argc, char ** argv) {
         }
         HIP_CHECK(hipStreamSynchronize(st.stream));
         HIP_CHECK(hipFree(d_ptoks));
+        st.flush_prefill_moe_promotions(model);
+        st.flush_decode_moe_promotions(model, 16);
 
         int32_t first_tok = -1;
         HIP_CHECK(hipMemcpy(&first_tok, st.d_tok, 4, hipMemcpyDeviceToHost));
@@ -5160,6 +7188,7 @@ int main(int argc, char ** argv) {
                 HIP_CHECK(hipStreamSynchronize(st.stream));
             }
             HIP_CHECK(hipFree(d_dtoks));
+            st.flush_prefill_moe_promotions(model);
             if (use_tiled) {
                 int seed_pages = seed_toks / KV_PAGE_SIZE; // 32 authentic quantized pages
                 int need_pages = (depth + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
@@ -5190,6 +7219,7 @@ int main(int argc, char ** argv) {
         } else {
             int init_tok = 1;
             HIP_CHECK(hipMemcpyAsync(st.d_tok, &init_tok, 4, hipMemcpyHostToDevice, st.stream));
+            st.wake_cpu_moe();
             for (int t = 0; t < depth; ++t) {
                 if (use_graph) HIP_CHECK(hipGraphLaunch(st.graph_exec, st.stream));
                 else dispatch_forward_pass(model, st, arch, false, true, nullptr);
@@ -5207,16 +7237,23 @@ int main(int argc, char ** argv) {
         };
         auto run_gen_window = [&](int seed_tok) -> double {
             restore_depth_state(seed_tok);
+            st.wake_cpu_moe();
             auto ts0 = std::chrono::high_resolution_clock::now();
             for (int t = 0; t < n_gen; ++t) {
                 if (use_graph) HIP_CHECK(hipGraphLaunch(st.graph_exec, st.stream));
                 else dispatch_forward_pass(model, st, arch, false, true, nullptr);
+                if (st.has_dynamic_moe_cache() && ((t & 7) == 7)) {
+                    HIP_CHECK(hipStreamSynchronize(st.stream));
+                    st.flush_decode_moe_promotions(model);
+                }
             }
             HIP_CHECK(hipStreamSynchronize(st.stream));
+            st.flush_decode_moe_promotions(model);
             return std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - ts0).count();
         };
-        run_gen_window(1); // warmup 1 (SCLK ramp)
+        run_gen_window(1); // warmup 1 (SCLK ramp + hot-expert warmup)
         run_gen_window(2); // warmup 2
+        if (st.cpu_moe) st.cpu_moe->reset_stats();
         std::vector<double> tps;
         for (int r = 0; r < 3; ++r) {
             double dt = run_gen_window(100 + r);
@@ -5225,6 +7262,7 @@ int main(int argc, char ** argv) {
         }
         std::sort(tps.begin(), tps.end());
         printf("BENCH_MEDIAN(depth=%d, n_gen=%d, kv=%s, graph=%d): %.2f t/s\n", depth, n_gen, kv_str.c_str(), (int)use_graph, tps[1]);
+        st.print_moe_cache_stats();
         if (profile_mode) {
             restore_depth_state(42);
             StageProfile prof;

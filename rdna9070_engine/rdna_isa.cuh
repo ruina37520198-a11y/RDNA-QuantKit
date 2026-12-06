@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 // ============================================================================
 // RDNA Family Compile-Time ISA Detection (RDNA 1 / 2 / 3 / 3.5 / 4)
@@ -148,13 +149,13 @@ struct RDNAArchInfo {
     int max_kv_gqa_tile = 4;     // 6 on RDNA 3/3.5/4 (1536 VGPR/SIMD), 4 on RDNA 2 (1024 VGPR/SIMD)
 };
 
-inline RDNAArchInfo detect_rdna_arch(int device_id = 0) {
-    RDNAArchInfo info;
+inline bool probe_rdna_arch(int device_id, RDNAArchInfo & info) {
+    info = RDNAArchInfo{};
     info.device_id = device_id;
     hipDeviceProp_t prop{};
     if (hipGetDeviceProperties(&prop, device_id) != hipSuccess) {
-        fprintf(stderr, "ERROR: hipGetDeviceProperties(%d) failed — no compatible AMD ROCm/HIP GPU detected!\n", device_id);
-        exit(1);
+        (void)hipGetLastError();
+        return false;
     }
     info.device_name = prop.name;
     std::string raw_arch = prop.gcnArchName;
@@ -196,7 +197,15 @@ inline RDNAArchInfo detect_rdna_arch(int device_id = 0) {
         info.gen = 0; info.gen_label = "Unknown/Non-RDNA";
         info.max_kv_gqa_tile = 4;
     }
+    return true;
+}
 
+inline RDNAArchInfo detect_rdna_arch(int device_id = 0) {
+    RDNAArchInfo info;
+    if (!probe_rdna_arch(device_id, info)) {
+        fprintf(stderr, "ERROR: hipGetDeviceProperties(%d) failed — no compatible AMD ROCm/HIP GPU detected!\n", device_id);
+        exit(1);
+    }
     if (info.warp_size != 32) {
         fprintf(stderr, "ERROR: RDNA-QuantKit requires Wave32 GPU (detected %s with warpSize=%d).\n",
                 info.gcn_arch.c_str(), info.warp_size);
@@ -205,9 +214,79 @@ inline RDNAArchInfo detect_rdna_arch(int device_id = 0) {
     return info;
 }
 
+// Pure deterministic ranking key for auto-selecting the best discrete RDNA GPU over an integrated iGPU.
+// Returns false if `a` is ineligible (missing kernel binary, non-Wave32, or unknown non-RDNA arch).
+struct RDNADeviceCandidate {
+    RDNAArchInfo arch;
+    bool has_binary = false;
+};
+
+inline bool rdna_candidate_eligible(const RDNADeviceCandidate & c) {
+    return c.has_binary && c.arch.warp_size == 32 && c.arch.gen > 0;
+}
+
+inline bool rdna_candidate_better(const RDNADeviceCandidate & a, const RDNADeviceCandidate & b) {
+    bool ea = rdna_candidate_eligible(a), eb = rdna_candidate_eligible(b);
+    if (ea != eb) return ea;
+    if (!ea) return false;
+    // 1. Discrete GPU ALWAYS takes precedence over integrated APU/iGPU (prevents binding to 2-CU gfx1036!)
+    bool da = !a.arch.is_apu, db = !b.arch.is_apu;
+    if (da != db) return da;
+    // 2. Higher compute capacity (WGPs)
+    if (a.arch.wgp_count != b.arch.wgp_count) return a.arch.wgp_count > b.arch.wgp_count;
+    // 3. Larger VRAM
+    if (a.arch.total_vram_bytes != b.arch.total_vram_bytes) return a.arch.total_vram_bytes > b.arch.total_vram_bytes;
+    // 4. Newer RDNA generation
+    if (a.arch.gen != b.arch.gen) return a.arch.gen > b.arch.gen;
+    return a.arch.device_id < b.arch.device_id;
+}
+
+// Choose target device index from probed candidates:
+//   - req_device < 0 ("auto"): pick highest-ranked eligible GPU (discrete > APU > WGP > VRAM > gen).
+//   - req_device == 0 && !strict_device: backward-compatible default (all legacy configs pass `--device 0`).
+//     If device 0 is integrated (APU/iGPU) OR lacks a compiled kernel binary, and a better eligible
+//     discrete GPU exists, auto-promote to that discrete GPU (pure APU-only machines still keep device 0!).
+//   - req_device > 0 or strict_device: honor requested device index strictly.
+inline int choose_rdna_device_index(
+        const std::vector<RDNADeviceCandidate> & cands,
+        int req_device,
+        bool strict_device,
+        bool * auto_promoted = nullptr) {
+    if (auto_promoted) *auto_promoted = false;
+    int n = (int)cands.size();
+    if (n <= 0) return -1;
+
+    int best_idx = -1;
+    for (int i = 0; i < n; ++i) {
+        if (!rdna_candidate_eligible(cands[i])) continue;
+        if (best_idx < 0 || rdna_candidate_better(cands[i], cands[best_idx])) {
+            best_idx = i;
+        }
+    }
+
+    if (req_device < 0) {
+        return best_idx;
+    }
+    if (req_device >= n) {
+        return -1;
+    }
+    if (req_device == 0 && !strict_device) {
+        const auto & c0 = cands[0];
+        bool need_promote = (!rdna_candidate_eligible(c0)) || c0.arch.is_apu;
+        if (need_promote && best_idx > 0 && rdna_candidate_eligible(cands[best_idx])) {
+            // Only auto-promote from a valid APU to a discrete GPU (or from an ineligible device to any eligible GPU)
+            if (!rdna_candidate_eligible(c0) || !cands[best_idx].arch.is_apu) {
+                if (auto_promoted) *auto_promoted = true;
+                return best_idx;
+            }
+        }
+    }
+    return req_device;
+}
+
 inline void print_rdna_arch_banner(const RDNAArchInfo & info) {
-    printf("[RDNA-GPU] %s | arch=%s (%s%s) | WGPs=%d (~%d CUs) | wave=%d | VRAM=%.0f MiB | fp8_wmma=%d wmma_f16=%d sudot4=%d sdot4=%d kv_max_gqa=%d\n",
-           info.device_name.c_str(), info.gcn_arch.c_str(), info.gen_label.c_str(),
+    printf("[RDNA-GPU] dev=%d | %s | arch=%s (%s%s) | WGPs=%d (~%d CUs) | wave=%d | VRAM=%.0f MiB | fp8_wmma=%d wmma_f16=%d sudot4=%d sdot4=%d kv_max_gqa=%d\n",
+           info.device_id, info.device_name.c_str(), info.gcn_arch.c_str(), info.gen_label.c_str(),
            info.is_apu ? ", APU/Unified" : "",
            info.wgp_count, info.cu_count, info.warp_size, info.total_vram_bytes / (1024.0 * 1024.0),
            (int)info.has_hw_fp8, (int)info.has_wmma_f16, (int)info.has_sudot4, (int)info.has_sdot4,

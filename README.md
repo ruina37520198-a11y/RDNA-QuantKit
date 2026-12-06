@@ -1,8 +1,8 @@
-# RDNA-QuantKit (`v2.17.0`)
+# RDNA-QuantKit (`v2.18.2`)
 
-> Native **AMD RDNA 4 / RDNA 3.5 / RDNA 3 / RDNA 2** HIP LLM inference engine (`rdna9070.exe`), **native PrismML 1.58-bit `PTQ1_0` Ternary-Bonsai 2.5 27B + embedded `Q4_0` MTP3 + 65K FR-Spec** (**`85.1 tok/s` K=1 / `172.5 tok/s` MTP3 / `2,073 tok/s` pp512** on RX 9070), **native RDNA 4 HIP DFlash block-diffusion speculative decoding** (up to **`2.83×` / `302–446 tok/s`** lossless in CLI & OpenAI Server), **pure-CPU native AVX-512 VNNI / AVX2 embedding engine (`rdna_embed_cpu.exe`)**, zero-calibration local quantizer (`rdna_fast_quant.py`), and resident OpenAI-compatible server (`rdna_server.py`) with `llguidance` constrained tool calling, `--cpu-embd` zero-copy Host-RAM embedding offload, 8-slot CoW prefix caching, and customizable decoding-time phrase banning & on-the-fly TTS vocal tag redirection.
+> Native **AMD RDNA 4 / RDNA 3.5 / RDNA 3 / RDNA 2** HIP LLM inference engine (`rdna9070.exe`), **native MiniCPM5-15B-A2.5B MoE + Hybrid Concurrent CPU+GPU MoE & Dynamic Expert Cache**, **native PrismML 1.58-bit `PTQ1_0` Ternary-Bonsai 2.5 27B + embedded `Q4_0` MTP3 + 65K FR-Spec** (**`85.1 tok/s` K=1 / `172.5 tok/s` MTP3 / `2,073 tok/s` pp512** on RX 9070), **native RDNA 4 HIP DFlash block-diffusion speculative decoding** (up to **`2.83×` / `302–446 tok/s`** lossless in CLI & OpenAI Server), **pure-CPU native AVX-512 VNNI / AVX2 embedding engine (`rdna_embed_cpu.exe`)**, zero-calibration local quantizer (`rdna_fast_quant.py`), and resident OpenAI-compatible server (`rdna_server.py`) with `llguidance` constrained tool calling, `--device auto` discrete-GPU auto-selection, `--cpu-embd` zero-copy Host-RAM embedding offload, 8-slot coalesced-pinned CoW prefix caching, and customizable decoding-time phrase banning & on-the-fly TTS vocal tag redirection.
 >
-> **繁體中文簡介**：專為 AMD RDNA GPU（RX 9070 等 Windows ROCm HIP 環境）與現代 x86-64 CPU 打造的自研推論引擎、純 CPU 原生 AVX-512 VNNI / AVX2 向量引擎、免校準快速量化器與 OpenAI 相容常駐伺服器；`v2.17.0` 新增**原生 PrismML `PTQ1_0` 三值 1.58-bit（Ternary-Bonsai 2.5 27B）極限壓榨後端**（單屏障 FWHT-1024、融合 GDN Norm+Perm+FWHT、0-ULP `PTQ1_0` / `Q4_0` 內嵌 MTP3 + 65K FR-Spec、D1 融合 INT8 WMMA `N_MAT=2/3` 與確定性 `SPLIT_K=2` 預填充，RX 9070 實測 `K=1 85.1 t/s`、`MTP3 172.5 t/s`、`pp512 2,073 t/s`、僅占 `~6.1 GiB` VRAM），並完整承襲 `v2.16.0` 原生 DFlash、CoW 分頁 KV 快取（B12）、增量 N-gram 索引（B6）與 `_CachedLLMatcher`（B13）。
+> **繁體中文簡介**：專為 AMD RDNA GPU（RX 9070 等 Windows ROCm HIP 環境）與現代 x86-64 CPU 打造的自研推論引擎、純 CPU 原生 AVX-512 VNNI / AVX2 向量引擎、免校準快速量化器與 OpenAI 相容常駐伺服器；`v2.18.0–v2.18.2` 新增**原生 MiniCPM5-15B-A2.5B MoE + CPU/GPU 並行動態專家快取**、**批次固定記憶體 CoW KV DMA（將多輪快取與伺服器額外開銷自 `453–534 ms` 降至 `4–60 ms`、最高減幅 `53.5×`）**、**自動避開 2-CU 內顯選取獨顯（`--device auto`，免手動設定 `HIP_VISIBLE_DEVICES`）**、可選 HMAC 雙向認證（`RDNA_API_KEY`／`/v1/rdna-proof`）與 Win32 Job Object 孤兒行程防護，並完整承襲 `v2.17.0` PrismML `PTQ1_0` Bonsai 27B、`v2.16.0` 原生 DFlash 與 `v2.15.0` `--cpu-embd` / 純 CPU Embedding 引擎。
 
 ---
 
@@ -10,49 +10,48 @@
 
 | Resource | Link | What's Inside |
 |---|---|---|
-| **Prebuilt Engine Release (GitHub Releases)** | [`RDNA-QuantKit v2.17.0`](https://github.com/ruina37520198-a11y/RDNA-QuantKit/releases/tag/v2.17.0) | Self-contained Windows x64 `rdna9070.exe` (13-arch fat binary, `7,904` kernels, `0` spills) + **all 7 matched AMD ROCm 7 runtime DLLs** + native CPU **`rdna_embed_cpu.exe`** + server & DFlash scripts + `SHA256SUMS.txt` |
-| **Pre-Quantized Model Weights (Hugging Face)** | [`Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M`](https://huggingface.co/Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M) | Three RDNA-GGUF v3 tiers: **`Q4_M`** (`5.243 GiB`), **`Q5_M-E8`** (`6.312 GiB`), **`Q6-E8`** (`6.769 GiB`) + `phrase_rules.example.json` + `SHA256SUMS.txt` |
-| **Source Code & Docs (GitHub)** | [`ruina37520198-a11y/RDNA-QuantKit`](https://github.com/ruina37520198-a11y/RDNA-QuantKit) | Full HIP/C++20 LLM + `PTQ1_0` Bonsai + DFlash engine (`rdna9070_engine/`), pure-CPU AVX-512 VNNI / AVX2 embedding engine (`cpu_embed_engine/`), Python OpenAI server, local quantizer, DFlash packer/trainer, unit & E2E suites |
+| **Prebuilt Engine Release (GitHub Releases)** | [`RDNA-QuantKit v2.18.2 (Latest)`](https://github.com/ruina37520198-a11y/RDNA-QuantKit/releases/latest) | Self-contained Windows x64 `rdna9070.exe` (13-arch fat binary, `9,438` kernels, `0` spills) + **all 7 matched AMD ROCm 7 runtime DLLs** + native CPU **`rdna_embed_cpu.exe`** + server & DFlash scripts + `SHA256SUMS.txt` |
+| **Pre-Quantized 9B Weights (Hugging Face)** | [`Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M`](https://huggingface.co/Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M) | Three RDNA-GGUF v3 tiers: **`Q4_M`** (`5.243 GiB`), **`Q5_M-E8`** (`6.312 GiB`), **`Q6-E8`** (`6.769 GiB`) + `phrase_rules.example.json` + `SHA256SUMS.txt` |
+| **Pre-Quantized 27B Weights (Hugging Face)** | [`Roland2531/Huihui-Qwen3.8-27B-abliterated-RDNA`](https://huggingface.co/Roland2531/Huihui-Qwen3.8-27B-abliterated-RDNA) | Calibrated 27B RDNA-GGUF v3 champions: **`Q3G-PERM`** (`9.88 GiB`), **`S4-8b`** (`7.05 GiB`) + shared **`MTP-Q4I`** (`208.9 MiB`) sidecar |
+| **Source Code & Docs (GitHub)** | [`ruina37520198-a11y/RDNA-QuantKit`](https://github.com/ruina37520198-a11y/RDNA-QuantKit) | Full HIP/C++20 LLM + MiniCPM5 MoE + `PTQ1_0` Bonsai + DFlash engine (`rdna9070_engine/`), pure-CPU AVX-512 VNNI / AVX2 embedding engine (`cpu_embed_engine/`), Python OpenAI server, local quantizer, DFlash packer/trainer, unit & E2E suites |
 
 ---
 
-## What's New in `v2.17.0` / 版本亮點
+## What's New in `v2.18.2` (`v2.18.0` – `v2.18.2`) / 版本亮點
 
-1. **Native PrismML 1.58-bit `PTQ1_0` (Ternary-Bonsai 2.5 27B) + Embedded `Q4_0` MTP3 Backend (`rdna_ptq1.cuh`)**:
+1. **Auto-dGPU Selection & Fail-Fast iGPU Guard (`v2.18.2`, `rdna_isa.cuh`, `rdna9070.hip`, `rdna_server.py`)**:
+   - **Zero-config discrete GPU selection (`--device auto`, default)**: probes every visible HIP device via `hipFuncGetAttributes` on `rdna_probe_noop_kernel` to verify compiled binary compatibility and compute capability, automatically selecting the strongest executable discrete AMD RDNA GPU even when `HIP_VISIBLE_DEVICES` is unset and a Ryzen 2-CU `gfx1036` iGPU sits at device `0`.
+   - **Legacy `--device 0` auto-promotion + `--strict-device` override**: automatically promotes legacy `--device 0` off an incompatible/2-CU iGPU onto the discrete RDNA GPU while preserving pure-APU single-GPU machines (e.g. Strix Halo `gfx1151`), and honors `--strict-device` when explicit pinning is required.
+   - **Structured Fail-Fast Diagnostics**: if explicitly pinned to an unsupported iGPU (e.g. `HIP_VISIBLE_DEVICES=0` on `gfx1036`), exits immediately with a clear privacy-safe `[RDNA-GPU]` error instead of silently crashing mid-allocation.
+2. **Coalesced Pinned CoW KV DMA + Server Fast-Paths (`v2.18.1`, `rdna_cow_kv.cuh`, `rdna_daemon.cuh`, `rdna_server.py`)**:
+   - **Coalesced Pinned CoW Runs (`save_snapshot_runs` / `restore_snapshot_runs`)**: batches contiguous CoW KV pages through a lazy `<= 16 MiB` pinned staging buffer (`h_cow_pin`) across GDN, FlashAttention, MTP, and DFlash states, verified by a 2,500-op randomized CPU oracle ([`test_cow_ckpt_cpu.cpp`](rdna9070_engine/test_cow_ckpt_cpu.cpp)).
+   - **`LLMatcher.deep_copy()` Template Cache & Single-Pass `_sys_tok_cache`**: reuses pre-instantiated grammar matchers and caches tokenized system prefixes (16-slot LRU) inside `_encode_prompt_with_cuts`.
+   - **Real-Silicon Impact (RX 9070)**: drops per-request CoW + server extra overhead from **`453–534 ms → 4–60 ms`** (up to **`53.5×` reduction**), cutting MiniCPM5 cold TTFT from **`1.42 s → 0.78–1.13 s`** (faster than `llama.cpp` ROCm `1.25 s`) with **`0/177` MiniCPM5 diffs** and **`0/59` Ornith 9B diffs**.
+   - **Production Server Enhancements**: optional `RDNA_API_KEY` + `/v1/rdna-proof` HMAC mutual authentication, `hist_prefix_len` exact chat-history cut tracking, `cache_class="auxiliary"` prefix-slot pool isolation, and `strict_ban_bounds`.
+3. **Native MiniCPM5-15B-A2.5B MoE + Hybrid Concurrent CPU+GPU MoE (`v2.18.0`, `rdna_minicpm5.cuh`, `rdna_moe_cpu.cuh`)**:
+   - **Zero-conversion direct GGML `Q4_K` + `Q6_K` Wave32 SoA**: natively executes `general.architecture="minicpm5_moe"` (Layer 0 dense + Layers 1–27 MoE with 160 routed experts top-16 + 1 shared expert, gated 16:1 GQA `head_dim=128`, NEOX split-half RoPE, fused 17-expert Gate+Up+SwiGLU, deterministic 17-expert Down+Residual with `0` `atomicAdd`, and GPU counting-sort grouped MoE INT8 WMMA prefill).
+   - **Hybrid Concurrent CPU+GPU MoE & Dynamic Expert Cache (`--moe-cpu-experts`, `--moe-cpu-threads`, `--moe-cache 0|1`)**: splits routed experts between GPU VRAM and Host-RAM CPU workers (runtime-dispatched AVX-512 VNNI / AVX2+FMA) over a coherent pinned mailbox (`0` per-layer `hipStreamSynchronize`, `100%` static `hipGraph` safe), with dynamic hot-expert GPU caching.
+   - **Win32 Job Object Orphan-Process Guard**: binds daemon child processes to a `KILL_ON_JOB_CLOSE` job object so GPU memory is always released cleanly if the server process exits unexpectedly.
+4. **Carried Forward from `v2.17.0` — Native PrismML 1.58-bit `PTQ1_0` (Ternary-Bonsai 2.5 27B) + Embedded `Q4_0` MTP3 (`rdna_ptq1.cuh`)**:
    - **Zero-conversion direct GGUF execution**: runs PrismML `Ternary-Bonsai-2.5-27B-*PTQ1_0-mtp.gguf` directly with automatic detection of `prism.hadamard.block_size=1024`, `prism.hadamard.gdn_v_grouped=true`, and embedded `blk.64` (`Q4_0` / `Q8_0`) MTP layer (`--cpu-embd` keeps total GPU delta at `~6.1 GiB`!).
-   - **Hardware-limit RDNA 4 kernels (`0` VGPR/SGPR spills across all 7 RDNA gens `gfx1010..gfx1201`)**:
-     - Single-barrier LDS **FWHT-1024** + fused **GDN Norm + Permute + FWHT-1024** (`1` kernel launch instead of `3`).
-     - Bit-exact (`0`-ULP `K1==K2==K3`) **`PTQ1_0`** and **`Q4_0`** multi-token decode GEMVs (`PTQ1_MULTI_KWARPS=4`, full `hipGraph` capture) + **FR-Spec 65K tile-subset draft LM head** (`+0` extra weight VRAM).
-     - **D1 Fused INT8 WMMA Prefill (`<SPLIT_K=1/2, N_MAT=1/2/3>`)**: `float4` (`ds_load_b128`) double-buffered LDS scales, fused multi-matrix `QKV+Gate` (`N_MAT=2`) and `Q+K+V` (`N_MAT=3`), plus deterministic `SPLIT_K=2` on `ffn_down` (`K=17408`) reusing the idle staging slab — hitting **`2,073.0 tok/s` (`246.99 ms`)** on `pp512` (`pp1024`: `2,036.8 tok/s`).
-   - **RX 9070 Real-Silicon Highlights (Bonsai 2.5 27B `PTQ1_0` + Embedded `Q4_0` MTP)**:
-     - Graphed `K=1` (`tg128`): **`85.07 tok/s`** | `MTP2+FR65K`: **`134.53 tok/s`** (`acc=98.5%`) | **`MTP3+FR65K`**: **`172.50 tok/s`** (`d1=93.5%, d2_cond=93.0%`) | Full-vocab `MTP3`: **`161.1 tok/s`** | `pp512`: **`2,073.0 tok/s`** (`PP_VERIFY` PASS at `N=24/128/556`, `mean_diff=0.013–0.050`).
-   - **Full OpenAI Server Feature Parity**: `zh-TW`/`en` SSE streaming, embedded `MTP3 + 65K FR-Spec`, 8-slot CoW prefix cache, `T=0.6` Leviathan stochastic verification, `llguidance` JSON Schema & tool calling, `phrase_rules` ban & redirect, and `--cpu-embd`.
-2. **Carried Forward from `v2.16.0` (Native DFlash & Algorithmic Speedups)**:
-   - Full native `RDNA-DFLASH` GGUF v3 sidecar support (`rdna_dflash.cuh`, `D_CMD_DFLASH_DRAFT=19`, `D_CMD_DFLASH_VERIFY=20`, `D_CMD_INFO` `caps & 16`) with shared target `embed_tokens` + `lm_head`, 8-layer target hidden capture, 6-layer mixed sliding-causal/bidirectional Draft Transformer, `O(1)`-croppable FP16 Draft KV, and bit-exact GDN + FA rollback.
-   - **New `32M × 16N` 4-Wave Split-K INT8 WMMA GEMM & SwiGLU kernels (`rdna_wmma_i8.cuh`)**: private 1 KB LDS per wave (`0` `__syncthreads()` in K-loop), `4×` more CTAs saturating all 56 CUs on RX 9070, `4×` fewer WMMAs for `N ≤ 16`, cutting verify latency from `20.3 ms → 11.6 ms` (`1.74×` step speedup, `0` VGPR/SGPR spills across all 7 RDNA generations).
-   - **Confidence-Gated Adaptive-K + Automatic Graphed `K=1` Circuit Breaker (`--dflash-auto-k1`)**: when rolling acceptance drops below breakeven (`df_streak >= 6`, EMA `τ < 1.50` — e.g. high-entropy casual Traditional Chinese chat), seamlessly switches to Graphed `K=1` (`~102–110 tok/s`) while capturing target hidden states inside the `hipGraph` for zero-recompute Draft KV sync.
-   - **Full OpenAI Server Integration (`rdna_server.py` + `start_rdna_server.ps1 -DFlash`)**: supports exact greedy (`T=0`), lossless point-mass rejection sampling for `T>0` with live penalties, `llguidance` constrained `json_schema` & native tool calling (with per-position grammar bitmasks and `matcher.rollback`), per-page CoW Draft KV snapshots (`df_cow`) for 8-slot prefix caching, and `phrase_rules` compatibility.
-   - **Standalone Local DFlash Packer & ZH-TW Distillation Kit**: [`pack_dflash_rdna.py`](pack_dflash_rdna.py) (zero-`transformers` safetensors → `RDNA-Q4A` GGUF, native BF16 writer) and [`train_dflash_zhtw.py`](train_dflash_zhtw.py) (uses `rdna9070.exe --dflash-dump-seq` at `3,513 tok/s` + `< 7 GB VRAM` packed multi-anchor LoRA distillation on RX 9070).
-2. **Engine & Server Algorithmic Speedups (B1–B3, B6, B12)**:
-   - **Per-Page Copy-on-Write (CoW) Prefix Cache (`rdna_cow_kv.cuh`)**: shares immutable 16-token KV pages across all 8 Host-RAM prefix slots and skips redundant D2H/H2D transfers on cache hits (`~50–84%` page copies eliminated across multi-turn E2E workloads).
-   - **Incremental Rollback-Safe N-gram Index (`B6`)**: maintains O(1) truncatable trigram state across turns/rollbacks for zero-VRAM No-MTP `K=3` speculation.
-   - **Sampler Fast-Paths (`B1`–`B3`)**: expected `O(|P|+|Q|)` open-addressing residual lookup, `nth_element` partial top-k selection, and zero-overhead host compaction telemetry.
-3. **Carried Forward from `v2.15.0`**:
-   - `--cpu-embd` zero-copy Host-RAM `token_embd` offload (`-546` to `-985 MiB` VRAM, `0` bit diffs, `0%` decode loss) + `Q5_M-E8` / `Q6-E8` tiers.
-   - Pure-CPU native Zen 5 AVX-512 VNNI / AVX2 `Qwen3-Embedding` engine (`cpu_embed_engine/`, `0 MiB` GPU VRAM, concurrent OpenAI `/v1/embeddings`).
+   - **Hardware-limit RDNA 4 kernels**: single-barrier LDS FWHT-1024 + fused GDN Norm+Perm+FWHT-1024, 0-ULP `PTQ1_0`/`Q4_0` multi-token decode GEMVs + 65K FR-Spec draft LM head, and D1 fused INT8 WMMA prefill (`<SPLIT_K=1/2, N_MAT=1/2/3>`) hitting **`85.07 tok/s` K=1 / `172.50 tok/s` MTP3+FR65K / `2,073.0 tok/s` pp512** on RX 9070.
+5. **Carried Forward from `v2.16.0` & `v2.15.0`**:
+   - Native RDNA 4 HIP **DFlash** block-diffusion sidecar (`rdna_dflash.cuh`, `32M × 16N` 4-Wave Split-K INT8 WMMA, confidence-gated Adaptive-K + `--dflash-auto-k1` circuit breaker, [`pack_dflash_rdna.py`](pack_dflash_rdna.py), [`train_dflash_zhtw.py`](train_dflash_zhtw.py)).
+   - Per-Page CoW Prefix Cache (`rdna_cow_kv.cuh`), Incremental Rollback-Safe N-gram Index (`B6`), Sampler Fast-Paths (`B1`–`B3`), `--cpu-embd` zero-copy Host-RAM `token_embd` offload, and pure-CPU native AVX-512 VNNI / AVX2 `Qwen3-Embedding` engine (`cpu_embed_engine/`, `0 MiB` GPU VRAM).
 
 ---
 
 ## Core Features / 核心特色
 
-- **Native RDNA HIP Engine (`rdna9070.exe` v2.17.0)**:
-  - 10 custom 256w SoA **RDNA-GGUF v3** quantization formats (`150..159`, including `g=32` Pareto formats `Q6I`, `Q5A`, `Q4A`, `Q3A`, plus `Q8I`, `Q3G_PERM`, `S4_8B`) **plus native PrismML 1.58-bit `PTQ1_0` + embedded `Q4_0`/`Q8_0` MTP** (Ternary-Bonsai 2.5 27B).
-  - RDNA 4 fused INT8 / FP8 WMMA prefill (incl. `PTQ1_0` D1 `<SPLIT_K=1/2, N_MAT=1/2/3>`), 3-kernel Chunkwise WY GDN prefill, 0-ULP unified K1/K2/K3 split-KV FlashAttention.
+- **Native RDNA HIP Engine (`rdna9070.exe` v2.18.2)**:
+  - 10 custom 256w SoA **RDNA-GGUF v3** quantization formats (`150..159`, including `g=32` Pareto formats `Q6I`, `Q5A`, `Q4A`, `Q3A`, plus `Q8I`, `Q3G_PERM`, `S4_8B`), **native MiniCPM5-15B-A2.5B MoE (`Q4_K`/`Q6_K` + hybrid CPU/GPU dynamic expert cache)**, and **native PrismML 1.58-bit `PTQ1_0` + embedded `Q4_0`/`Q8_0` MTP** (Ternary-Bonsai 2.5 27B).
+  - RDNA 4 fused INT8 / FP8 WMMA prefill (incl. `PTQ1_0` D1 `<SPLIT_K=1/2, N_MAT=1/2/3>` and grouped MoE INT8 WMMA), 3-kernel Chunkwise WY GDN prefill, 0-ULP unified K1/K2/K3 split-KV FlashAttention.
+  - **Auto-dGPU Selection (`--device auto`)**: skips incompatible/2-CU iGPUs (`gfx1036`) without manual `HIP_VISIBLE_DEVICES`, with `--strict-device` and fail-fast diagnostics.
   - **Zero-VRAM No-MTP Lossless K=3 N-gram + Direct-FF** speculation, optional native **DFlash** block-diffusion sidecar, and lossless Leviathan **MTP3 + FR-Spec** for models with external or embedded MTP.
-  - **8-Slot Multi-Locale Host-RAM Full Prefix Cache** (CoW per-page snapshots of GDN + FA KV + MTP/DFlash KV into Host RAM with `+0.00 MiB` extra GPU VRAM).
+  - **8-Slot Multi-Locale Host-RAM Full Prefix Cache** (coalesced-pinned CoW per-page snapshots of GDN + FA KV + MTP/DFlash KV into Host RAM with `+0.00 MiB` extra GPU VRAM).
   - **`--cpu-embd`** zero-copy Host-RAM `token_embd` mapping (`D_CMD_INFO` `caps & 8`) and full-vocab logit readback (`D_CMD_GET_LOGITS = 18`).
-- **Resident OpenAI Server (`rdna_server.py` v2.17.0)**:
-  - OpenAI-compatible `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/embeddings/prefixes`, `/v1/models`, `/health`, and live `/v1/phrase-rules`.
+- **Resident OpenAI Server (`rdna_server.py` v2.18.2)**:
+  - OpenAI-compatible `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/embeddings/prefixes`, `/v1/models`, `/health`, `/v1/rdna-proof` (optional `RDNA_API_KEY` HMAC mutual auth), and live `/v1/phrase-rules`.
   - Real-time SSE streaming with UTF-8 multi-byte safety, `<think>` reasoning split, and native Qwen3.5/3.8 `<tool_call>` XML parsing into OpenAI `delta.tool_calls` (zero XML leak).
   - **`llguidance` Constrained Grammar**: `json_schema`, `json_object`, `gbnf`, `lark`, `regex`, native tool calling (`auto` / `required` / `named` / `none`), JSON whitespace-loop guard, and numeric `minimum`/`maximum` enforcement.
   - **Customizable Decoding-Time `phrase_rules` (Zero Recompile)**:
@@ -70,11 +69,11 @@
 - **GPU**: AMD Radeon RX 9070 (`gfx1201`) real-silicon verified. The prebuilt 13-arch fat binary also compiles with `0` VGPR/SGPR spills for RDNA 4 (`gfx1200`, `gfx1201`), RDNA 3.5 (`gfx1150–1152`), RDNA 3 (`gfx1100–1103`), and RDNA 2 (`gfx1030–1035`) *(non-`gfx1201` targets are ISA-audited only, not hardware-tested)*.
 - **CPU (for optional `/v1/embeddings`)**: Any x86-64 CPU with AVX2 (with automatic fast path for AVX-512 VNNI such as AMD Zen 4 / Zen 5).
 - **Python**: Python `3.10+` (`python` on `PATH`).
-- **AMD ROCm Runtime DLLs**: **Already bundled** in GitHub Release `v2.17.0` across two standard Windows ZIPs — `RDNA-QuantKit-v2.17.0-Windows-x64.zip` (`rdna9070.exe` + `rdna_embed_cpu.exe` + 6 core ROCm DLLs) and `RDNA-QuantKit-v2.17.0-ROCm7-Comgr-DLL.zip` (`amd_comgr.dll`, auto-downloaded by `.\quickstart.ps1`, or extract both ZIPs into the same folder for offline use). Zero external ROCm SDK installation required!
+- **AMD ROCm Runtime DLLs**: **Already bundled** in GitHub Release `v2.18.2` across two standard Windows ZIPs — `RDNA-QuantKit-v2.18.2-Windows-x64.zip` (`rdna9070.exe` + `rdna_embed_cpu.exe` + 6 core ROCm DLLs) and `RDNA-QuantKit-v2.18.2-ROCm7-Comgr-DLL.zip` (`amd_comgr.dll`, auto-downloaded by `.\quickstart.ps1`, or extract both ZIPs into the same folder for offline use). Zero external ROCm SDK installation required!
 
 ### Option A — One-Click Quickstart (Recommended / 推薦一鍵啟動)
 
-1. Download and extract [`RDNA-QuantKit-v2.17.0-Windows-x64.zip`](https://github.com/ruina37520198-a11y/RDNA-QuantKit/releases/tag/v2.17.0) *(or `git clone https://github.com/ruina37520198-a11y/RDNA-QuantKit.git`)*.
+1. Download and extract [`RDNA-QuantKit-v2.18.2-Windows-x64.zip`](https://github.com/ruina37520198-a11y/RDNA-QuantKit/releases/latest) *(or `git clone https://github.com/ruina37520198-a11y/RDNA-QuantKit.git`)*.
 2. Open PowerShell in the extracted folder and choose your precision tier:
 
 ```powershell
@@ -113,6 +112,11 @@ python -m venv server_venv
 .\start_rdna_server.ps1 `
   -Model ".\models_bonsai\Ternary-Bonsai-2.5-27B-Uncensored-PTQ1_0-mtp.gguf" `
   -Port 8090 -MaxCtx 16384 -CpuEmbd -MtpK 3 -FrSpec 1
+
+# Or run MiniCPM5-15B-A2.5B MoE directly (optional hybrid CPU+GPU offload with dynamic hot-expert cache)
+.\start_rdna_server.ps1 `
+  -Model ".\models_minicpm5\MiniCPM5-15B-A2.5B-Q4_K_M.gguf" `
+  -Port 8090 -MaxCtx 16384 -NoMtp -MoeCpuExperts auto
 ```
 
 ---
@@ -223,7 +227,7 @@ Invoke-RestMethod -Method Put -Uri http://127.0.0.1:8090/v1/phrase-rules `
 
 > **Migration Note**: Because `rdna_embed_cpu.exe` uses higher-precision per-token dynamic activation quantization (whereas ONNX `model_int8.onnx` uses per-sequence quantization), its embeddings lie closer to exact FP32 but in a distinct vector space (`~0.87` avg cosine vs ONNX; `~0.935` with `--per-seq-compat`). **Re-index existing ONNX vector databases** when switching to `rdna_embed_cpu.exe`.
 
-- **Automated Verification (`v2.17.0`)**: `32/32` server unit/property tests (incl. B6 incremental N-gram, B13 matcher cache, `maxLength=200/500` ban & `GrammarMatcherError` isolation) + `87/87` HIP kernel `--unit-test` (all 10 RDNA-GGUF v3 formats + `PTQ1_0` / `Q4_0` / `N137_gemm` / `N137_sk2` / `Fused N16 WMMA`) + `0` VGPR/SGPR spills across all **`7,904`** kernel instantiations (13 RDNA archs, audited across all 7 generations `gfx1010..gfx1201`) + `check_engine_health.py` ALL PASS + 9B DFlash `32/32` exact parity + Bonsai 27B `PP_VERIFY` (`N=24/128/556`) & live OpenAI E2E PASS.
+- **Automated Verification (`v2.18.2`)**: `42/42` server unit/property tests (incl. Auto-dGPU normalization, CoW KV, B6 incremental N-gram, B13 matcher cache, HMAC mutual auth, `strict_ban_bounds`, and zero-hardcoded-path deliverable guard) + `94/94` HIP kernel `--unit-test` (all 10 RDNA-GGUF v3 formats + MiniCPM5 `Q4_K`/`Q6_K`/MoE + `PTQ1_0`/`Q4_0` + Auto-dGPU selector) + `0` VGPR/SGPR spills across all **`9,438`** kernel instantiations (13 RDNA archs, audited `726` kernels × 7 generations `gfx1010..gfx1201`) + `check_engine_health.py` ALL PASS (with `HIP_VISIBLE_DEVICES` unset!) + `v2.18.1` CoW pinned DMA parity (`0/177` MiniCPM5 & `0/59` Ornith 9B diffs, extra overhead `453–534 ms → 4–60 ms`).
 
 ---
 
@@ -263,4 +267,4 @@ python check_engine_health.py --model .\models_9b\Ornith-1.5-9B-uncensored-RDNA-
 ## License / 授權
 
 - **Engine, CPU Embedding Engine, Server & Quantizer**: Apache License 2.0 (see [`LICENSE`](LICENSE)).
-- **Model Weights**: Hosted separately on Hugging Face ([`Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M`](https://huggingface.co/Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M)) preserving the upstream Apache-2.0 license.
+- **Model Weights**: Hosted separately on Hugging Face ([`Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M`](https://huggingface.co/Roland2531/Ornith-1.5-9B-uncensored-RDNA-Q4_M), [`Roland2531/Huihui-Qwen3.8-27B-abliterated-RDNA`](https://huggingface.co/Roland2531/Huihui-Qwen3.8-27B-abliterated-RDNA)) preserving the upstream Apache-2.0 license.
