@@ -9,6 +9,11 @@ param(
     [int]$Port           = 8090,
     [string]$Device      = "auto",
     [string]$PhraseRules    = "",
+    [double]$SystemPromptBoost      = 0.0,
+    [double]$SystemPromptBoostGamma = 0.0,
+    [double]$SystemPromptBoostRefLen = 1024.0,
+    [double]$SystemPromptBoostMax   = 2.5,
+    [string]$SystemPromptBoostLayers = "mid-late",
     [string]$RocmBin        = "",
     [string]$Python         = "",
     [string]$EmbedModel     = "",
@@ -67,6 +72,21 @@ $argsList = @(
 )
 if ($PhraseRules -ne "") {
     $argsList += @("--phrase-rules", $PhraseRules)
+}
+$hasAttnFocusArgs = ($SystemPromptBoost -ne 0.0) -or
+    $PSBoundParameters.ContainsKey("SystemPromptBoost") -or
+    $PSBoundParameters.ContainsKey("SystemPromptBoostGamma") -or
+    $PSBoundParameters.ContainsKey("SystemPromptBoostRefLen") -or
+    $PSBoundParameters.ContainsKey("SystemPromptBoostMax") -or
+    $PSBoundParameters.ContainsKey("SystemPromptBoostLayers")
+if ($hasAttnFocusArgs) {
+    $argsList += @(
+        "--system-prompt-boost", "$SystemPromptBoost",
+        "--system-prompt-boost-gamma", "$SystemPromptBoostGamma",
+        "--system-prompt-boost-ref-len", "$SystemPromptBoostRefLen",
+        "--system-prompt-boost-max", "$SystemPromptBoostMax",
+        "--system-prompt-boost-layers", $SystemPromptBoostLayers
+    )
 }
 if ($RocmBin -ne "") {
     $argsList += @("--rocm-bin", $RocmBin)

@@ -41,6 +41,7 @@ enum DaemonOp : uint32_t {
     D_CMD_GET_LOGITS        = 18,
     D_CMD_DFLASH_DRAFT      = 19,
     D_CMD_DFLASH_VERIFY     = 20,
+    D_CMD_SET_ATTN_FOCUS    = 21,
 };
 
 struct DaemonHdr {
@@ -318,29 +319,32 @@ static int run_daemon_loop(
         const uint8_t * p = req_buf.data();
 
         if (hdr.op == D_CMD_INFO) {
-            uint8_t resp[60];
+            uint8_t resp[64];
             int32_t vals[8] = {
                 model.n_vocab, model.n_embd, model.n_layer,
                 model.eos_token_id, model.eot_token_id,
                 mtp.loaded ? 1 : 0, (int32_t)st.kv_mode, effective_max_ctx
             };
             uint64_t gdn_b = (uint64_t)st.gdn_state_slab_bytes;
-            // Capability bits (v2.18.0): bit0=full_kv_ckpt, bit1=trunk_k3, bit2=ckpt_drop, bit3=cpu_embd, bit4=dflash, bit5=cpu_moe, bit6=moe_dyn_cache
+            // Capability bits (v2.19.0): bit0=full_kv_ckpt, bit1=trunk_k3, bit2=ckpt_drop, bit3=cpu_embd, bit4=dflash, bit5=cpu_moe, bit6=moe_dyn_cache, bit7=attn_focus
             uint32_t caps = 1u | (mw.trunk_k3_ready ? 2u : 0u) | 4u |
                             (model.token_embd_on_host ? 8u : 0u) | (df.loaded ? 16u : 0u) |
                             (model.has_cpu_moe_experts() ? 32u : 0u) |
-                            (st.has_dynamic_moe_cache() ? 64u : 0u);
+                            (st.has_dynamic_moe_cache() ? 64u : 0u) |
+                            128u;
             int32_t moe_vals[4] = {
                 model.moe_gpu_experts,
                 model.moe_cpu_experts,
                 st.cpu_moe ? st.cpu_moe->n_threads : 0,
                 st.cpu_moe ? (int32_t)st.cpu_moe->isa : 0
             };
+            int32_t n_fa = st.n_fa_layers;
             memcpy(resp, vals, 32);
             memcpy(resp + 32, &gdn_b, 8);
             memcpy(resp + 40, &caps, 4);
             memcpy(resp + 44, moe_vals, 16);
-            if (!daemon_write_frame(rpc_out, D_CMD_INFO, resp, 60)) break;
+            memcpy(resp + 60, &n_fa, 4);
+            if (!daemon_write_frame(rpc_out, D_CMD_INFO, resp, 64)) break;
 
         } else if (hdr.op == D_CMD_RESET) {
             st.reset(model);
@@ -1576,6 +1580,72 @@ static int run_daemon_loop(
             resp[0] = produced;
             for (int i = 0; i < produced; ++i) resp[1 + i] = emitted[i];
             if (!daemon_write_frame(rpc_out, D_CMD_DFLASH_VERIFY, resp.data(), (uint32_t)(resp.size() * sizeof(int32_t)))) break;
+
+        } else if (hdr.op == D_CMD_SET_ATTN_FOCUS) {
+            // Wire format:
+            //   empty (len==0) -> clear all focus spans
+            //   OR header 24B: <3I3f (n_spans, layer_mask_lo, layer_mask_hi, gamma_ln, ref_len, max_boost_ln)
+            //      + n_spans * 12B: <2if (start, end, boost_ln)
+            constexpr float LOG2E = 1.4426950408889634f;
+            int32_t ok = -2;
+            AttnFocusTable tbl{};
+            if (hdr.len == 0) {
+                st.set_attn_focus(tbl);
+                HIP_CHECK(hipStreamSynchronize(s));
+                ok = 0;
+            } else if (hdr.len >= 24) {
+                uint32_t n_sp = 0, m_lo = 0, m_hi = 0;
+                float gamma_ln = 0.0f, ref_len = 1024.0f, max_b_ln = 0.0f;
+                memcpy(&n_sp,     p + 0,  4);
+                memcpy(&m_lo,     p + 4,  4);
+                memcpy(&m_hi,     p + 8,  4);
+                memcpy(&gamma_ln, p + 12, 4);
+                memcpy(&ref_len,  p + 16, 4);
+                memcpy(&max_b_ln, p + 20, 4);
+                uint64_t full_mask = (uint64_t)m_lo | ((uint64_t)m_hi << 32);
+                uint64_t valid_layer_mask = (st.n_fa_layers >= 64) ? ~0ULL
+                    : ((st.n_fa_layers > 0) ? ((1ULL << st.n_fa_layers) - 1ULL) : 0ULL);
+                bool mask_ok = ((full_mask & ~valid_layer_mask) == 0ULL) &&
+                               (n_sp == 0u || full_mask != 0ULL);
+                bool hdr_ok = (n_sp <= (uint32_t)RDNA_MAX_FOCUS_SPANS) &&
+                              (hdr.len == 24u + n_sp * 12u) &&
+                              mask_ok &&
+                              std::isfinite(gamma_ln) && gamma_ln >= 0.0f && gamma_ln <= 2.0f &&
+                              std::isfinite(ref_len)  && ref_len  >= 1.0f && ref_len  <= 1e7f &&
+                              std::isfinite(max_b_ln) && max_b_ln >= 0.0f && max_b_ln <= 4.0f;
+                if (hdr_ok) {
+                    tbl.n_spans           = (int32_t)n_sp;
+                    tbl.layer_mask_lo     = m_lo;
+                    tbl.layer_mask_hi     = m_hi;
+                    tbl.len_comp_gamma_ln = gamma_ln;
+                    tbl.ref_len           = ref_len;
+                    tbl.max_boost_log2    = max_b_ln * LOG2E;
+                    bool spans_ok = true;
+                    for (uint32_t i = 0; i < n_sp; ++i) {
+                        int32_t st_pos = 0, en_pos = 0;
+                        float b_ln = 0.0f;
+                        const uint8_t * sp_p = p + 24u + i * 12u;
+                        memcpy(&st_pos, sp_p + 0, 4);
+                        memcpy(&en_pos, sp_p + 4, 4);
+                        memcpy(&b_ln,   sp_p + 8, 4);
+                        if (st_pos < 0 || en_pos <= st_pos || en_pos > effective_max_ctx ||
+                            !std::isfinite(b_ln) || b_ln <= 0.0f || b_ln > 4.0f || b_ln > max_b_ln) {
+                            spans_ok = false;
+                            break;
+                        }
+                        tbl.spans[i].start      = st_pos;
+                        tbl.spans[i].end        = en_pos;
+                        tbl.spans[i].boost_log2 = b_ln * LOG2E;
+                        tbl.spans[i]._pad       = 0.0f;
+                    }
+                    if (spans_ok) {
+                        st.set_attn_focus(tbl);
+                        HIP_CHECK(hipStreamSynchronize(s));
+                        ok = 0;
+                    }
+                }
+            }
+            if (!daemon_write_frame(rpc_out, D_CMD_SET_ATTN_FOCUS, &ok, 4)) break;
 
         } else if (hdr.op == D_CMD_GET_LOGITS) {
             std::vector<float> h_logits((size_t)model.n_vocab);

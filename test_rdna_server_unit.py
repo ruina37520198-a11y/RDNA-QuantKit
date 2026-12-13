@@ -1720,5 +1720,756 @@ class TestMiniCPM5Integration(unittest.TestCase):
                     rs._normalize_device_arg(bad)  # type: ignore[arg-type]
 
 
+class TestAttentionFocusSteering(unittest.TestCase):
+    def test_parse_attn_focus_layers_presets_and_bounds(self) -> None:
+        # 9B Qwen3.5: 8 FA layers -> mid-late skips earliest 25% (layers 0,1), activates 2..7
+        lo, hi, norm = rs.parse_attn_focus_layers("mid-late", 8)
+        self.assertEqual((lo, hi, norm), (0b11111100, 0, "mid-late"))
+        # 27B Qwen3.5: 16 FA layers -> mid-late activates 4..15
+        lo16, hi16, _ = rs.parse_attn_focus_layers("mid-late", 16)
+        self.assertEqual((lo16, hi16), (0xFFF0, 0))
+        # High-word test (>32 FA layers)
+        lo40, hi40, norm40 = rs.parse_attn_focus_layers([0, 31, 32, 39], 40)
+        self.assertEqual(lo40, (1 << 0) | (1 << 31))
+        self.assertEqual(hi40, (1 << 0) | (1 << 7))
+        self.assertEqual(norm40, "0,31,32,39")
+        # All / late / mid / none / explicit CSV
+        self.assertEqual(rs.parse_attn_focus_layers("all", 6), (0b111111, 0, "all"))
+        self.assertEqual(rs.parse_attn_focus_layers("late", 8), (0b11110000, 0, "late"))
+        self.assertEqual(rs.parse_attn_focus_layers("mid", 8), (0b00111100, 0, "mid"))
+        self.assertEqual(rs.parse_attn_focus_layers("none", 8), (0, 0, "none"))
+        self.assertEqual(rs.parse_attn_focus_layers("5, 2, 5", 8), ((1 << 2) | (1 << 5), 0, "2,5"))
+        for bad in ("9", "-1", "bogus", [True], [8], 123):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    rs.parse_attn_focus_layers(bad, 8)  # type: ignore[arg-type]
+
+    def test_normalize_attn_focus_config_and_request_spans_validation(self) -> None:
+        dflt = rs.normalize_attn_focus_config(None, n_fa_layers=8)
+        self.assertFalse(dflt["enabled"])
+        self.assertEqual(dflt["system_prompt_boost"], 0.0)
+        self.assertEqual(dflt["layers"], "mid-late")
+        self.assertEqual(dflt["layer_mask_lo"], 0b11111100)
+        self.assertEqual(dflt["skip_sink_tokens"], 4)
+
+        cfg = rs.normalize_attn_focus_config(
+            {"system_prompt_boost": 1.2, "gamma": 0.25, "ref_len": 2048, "max_boost": 2.0, "layers": "late"},
+            n_fa_layers=8,
+        )
+        self.assertTrue(cfg["enabled"])
+        self.assertAlmostEqual(cfg["system_prompt_boost"], 1.2)
+        self.assertAlmostEqual(cfg["gamma"], 0.25)
+        self.assertEqual(cfg["layer_mask_lo"], 0b11110000)
+
+        for bad_cfg in (
+            {"system_prompt_boost": -0.1},
+            {"system_prompt_boost": 5.0},
+            {"system_prompt_boost": 3.0},  # exceeds default hard cap max_boost=2.5
+            {"system_prompt_boost": 10**400},  # OverflowError must map to ValueError
+            {"system_prompt_boost": float("nan")},
+            {"system_prompt_boost": True},
+            {"system_prompt_boost": 2.0, "max_boost": 1.0},
+            {"system_prompt_boost": 1.0, "max_boost": 0.0},
+            {"gamma": 3.0},
+            {"ref_len": 0.0},
+            {"skip_sink_tokens": 99},
+            {"enabled": "yes"},
+        ):
+            with self.subTest(bad_cfg=bad_cfg):
+                with self.assertRaises(ValueError):
+                    rs.normalize_attn_focus_config(bad_cfg, n_fa_layers=8)
+
+        # Explicit max_boost raising allows >2.5 up to ATTN_FOCUS_MAX_BOOST (4.0)
+        cfg_hi = rs.normalize_attn_focus_config({"system_prompt_boost": 3.0, "max_boost": 3.5}, n_fa_layers=8)
+        self.assertTrue(cfg_hi["enabled"])
+        self.assertAlmostEqual(cfg_hi["system_prompt_boost"], 3.0)
+        self.assertAlmostEqual(cfg_hi["max_boost"], 3.5)
+
+        spans = rs.normalize_request_attn_focus_spans(
+            [{"text": "Rule A", "boost": 1.5}, {"start": 4, "end": 50, "boost": 0.8}], max_ctx=1024
+        )
+        self.assertEqual(len(spans), 2)
+        for bad_sp in (
+            [{"start": 10, "end": 10, "boost": 1.0}],
+            [{"start": 0, "end": 2048, "boost": 1.0}],
+            [{"text": "x", "start": 0, "end": 5, "boost": 1.0}],
+            [{"text": "", "boost": 1.0}],
+            [{"start": 0, "end": 5, "boost": 9.0}],
+            [{"start": 0, "end": 5, "boost": 10**400}],
+            [{"start": 0, "end": 5, "boost": 1.0}] * 17,
+        ):
+            with self.subTest(bad_sp=bad_sp):
+                with self.assertRaises(ValueError):
+                    rs.normalize_request_attn_focus_spans(bad_sp, max_ctx=1024)
+
+    def test_compute_system_prompt_focus_span_skips_sink_and_chatml_markers(self) -> None:
+        import re as _re
+        special = {"<s>": 1, "<|im_start|>": 2, "<|im_end|>": 3}
+        sp_re = _re.compile("(" + "|".join(_re.escape(k) for k in sorted(special, key=len, reverse=True)) + ")")
+
+        def enc(txt: str) -> List[int]:
+            out: List[int] = []
+            for seg in sp_re.split(txt):
+                if not seg:
+                    continue
+                if seg in special:
+                    out.append(special[seg])
+                else:
+                    out.extend(100 + b for b in seg.encode("utf-8"))
+            return out
+
+        for xml_style in ("qwen35", "minicpm5"):
+            msgs = [
+                {"role": "system", "content": "Always reply in concise Traditional Chinese."},
+                {"role": "user", "content": "Hello"},
+            ]
+            prompt, sys_end, _ = rs.RDNAInferenceEngine.format_chat_messages_with_cuts(msgs, xml_style=xml_style)
+            p_ids = enc(prompt)
+            sys_ids = enc(prompt[:sys_end])
+            span = rs.compute_system_prompt_focus_span(prompt, p_ids, sys_end, len(sys_ids), enc, skip_sink_tokens=4)
+            self.assertIsNotNone(span)
+            assert span is not None
+            s0, s1 = span
+            hdr = "<s><|im_start|>system\n" if xml_style == "minicpm5" else "<|im_start|>system\n"
+            ftr = "<|im_end|>\n"
+            self.assertGreaterEqual(s0, max(4, len(enc(hdr))))
+            self.assertEqual(s1, len(sys_ids) - len(enc(ftr)))
+            self.assertLess(s0, s1)
+
+    def test_cmd_info_64byte_and_cmd_set_attn_focus_wire_and_caching(self) -> None:
+        import struct
+        cli = object.__new__(rs.RDNADaemonClient)
+        # 64-byte v2.19.0 D_CMD_INFO frame with bit7=128 (attn_focus) and n_fa_layers=8
+        raw64 = struct.pack("<8iQI4ii", 248320, 4096, 32, 151645, 151645, 0, 0, 16384, 123456, 1 | 2 | 4 | 128, 0, 0, 0, 0, 8)
+        calls: List[Tuple[int, bytes]] = []
+        rpc_override: Dict[int, bytes] = {}
+
+        def fake_rpc(op: int, payload: bytes = b"") -> bytes:
+            calls.append((op, payload))
+            if op in rpc_override:
+                return rpc_override[op]
+            if op == rs.D_CMD_INFO:
+                return raw64
+            return struct.pack("<i", 0)
+
+        cli._rpc = fake_rpc
+        info = cli.cmd_info()
+        self.assertTrue(info["has_attn_focus"])
+        self.assertEqual(info["n_fa_layers"], 8)
+
+        # Malformed / truncated D_CMD_INFO frames must fail loudly (while 40-byte legacy frame remains valid)
+        raw40 = struct.pack("<8iQ", 248320, 4096, 32, 1, 1, 0, 0, 16384, 1024)
+        rpc_override[rs.D_CMD_INFO] = raw40
+        info40 = cli.cmd_info()
+        self.assertFalse(info40["has_attn_focus"])
+        self.assertEqual(info40["caps"], 0)
+        for bad_info in (
+            b"\x00" * 39,
+            raw40 + b"\x80",       # 41-byte partial caps word
+            raw40 + b"\x80\x00\x00",  # 43-byte partial caps word
+            struct.pack("<8iQI", 248320, 4096, 32, 1, 1, 0, 0, 16384, 0, 128),  # caps&128 but <64B
+            struct.pack("<8iQI", 248320, 4096, 32, 1, 1, 0, 0, 16384, 0, 32),   # caps&32 but <60B
+            struct.pack("<8iQI4ii", 248320, 4096, 32, 1, 1, 0, 0, 16384, 0, 128, 0, 0, 0, 0, 0),   # n_fa=0
+            struct.pack("<8iQI4ii", 248320, 4096, 32, 1, 1, 0, 0, 16384, 0, 128, 0, 0, 0, 0, 65),  # n_fa=65
+        ):
+            rpc_override[rs.D_CMD_INFO] = bad_info
+            with self.assertRaises(RuntimeError):
+                cli.cmd_info()
+        rpc_override.clear()
+
+        cli.has_attn_focus = True
+        cli.n_fa_layers = 8
+        cli.has_full_kv_ckpt = True
+        cli.has_ckpt_drop = False
+        cli.checkpoints = {}
+        cli.checkpoint_focus = {}
+        cli._slot_lru = rs.collections.OrderedDict()
+        cli._last_attn_focus_wire = None
+
+        calls.clear()
+        self.assertTrue(cli.cmd_set_attn_focus([(4, 60, 1.0)], 0xFC, 0, 0.2, 1024.0, 2.5))
+        self.assertEqual(len(calls), 1)
+        op, body = calls[0]
+        self.assertEqual(op, rs.D_CMD_SET_ATTN_FOCUS)
+        self.assertEqual(len(body), 24 + 12)
+        n_sp, m_lo, m_hi, gam, rlen, mxb = struct.unpack("<3I3f", body[:24])
+        st_p, en_p, bv = struct.unpack("<2if", body[24:36])
+        self.assertEqual((n_sp, m_lo, m_hi, st_p, en_p), (1, 0xFC, 0, 4, 60))
+        self.assertAlmostEqual(gam, 0.2, places=5)
+        self.assertAlmostEqual(rlen, 1024.0, places=3)
+        self.assertAlmostEqual(mxb, 2.5, places=5)
+        self.assertAlmostEqual(bv, 1.0, places=5)
+
+        # Identical second call must be deduplicated (0 RPCs!)
+        self.assertTrue(cli.cmd_set_attn_focus([(4, 60, 1.0)], 0xFC, 0, 0.2, 1024.0, 2.5))
+        self.assertEqual(len(calls), 1)
+
+        # Distinct float32 wire value (differs in 7th decimal digit, previously collided under round(..., 6)) MUST send RPC!
+        b_next = 1.00000024  # distinct IEEE-754 float32 from 1.0f
+        self.assertNotEqual(struct.pack("<f", 1.0), struct.pack("<f", b_next))
+        self.assertTrue(cli.cmd_set_attn_focus([(4, 60, b_next)], 0xFC, 0, 0.2, 1024.0, 2.5))
+        self.assertEqual(len(calls), 2)
+
+        # Invalid spans / oversized masks / malformed types / boost>max_boost must raise ValueError
+        for bad_args in (
+            ([(10, 10, 1.0)], 0xFC, 0, 0.0, 1024.0, 2.5),      # end <= start
+            ([(4, 10, 0.0)], 0xFC, 0, 0.0, 1024.0, 2.5),       # non-positive boost
+            ([(4, 10, 1.0)] * 17, 0xFC, 0, 0.0, 1024.0, 2.5),  # >16 spans
+            ([(4, 10, 1.0)], 1 << 8, 0, 0.0, 1024.0, 2.5),     # bit 8 >= n_fa_layers (8)
+            ([(4, 10, 1.0)], 1 << 32, 0, 0.0, 1024.0, 2.5),    # mask_lo > UINT32_MAX (no silent clear!)
+            ([(4, 10, 1.0)], 0xFC, -1, 0.0, 1024.0, 2.5),      # negative mask_hi
+            ([123], 0xFC, 0, 0.0, 1024.0, 2.5),                # malformed span entry (no TypeError)
+            ([(4, 1 << 31, 1.0)], 0xFC, 0, 0.0, 1024.0, 2.5),  # int32 overflow (no struct.error)
+            ([(4, 10, 1.0)], 0xFC, 0, True, 1024.0, 2.5),      # bool scalar rejected
+            ([(4, 10, 2.0)], 0xFC, 0, 0.0, 1024.0, 1.5),       # span boost > payload max_boost
+            ([(4, 10, 1e-50)], 0xFC, 0, 0.0, 1024.0, 2.5),     # float32 underflow to 0.0f rejected
+        ):
+            with self.subTest(bad_args=bad_args):
+                with self.assertRaises(ValueError):
+                    cli.cmd_set_attn_focus(*bad_args)  # type: ignore[arg-type]
+
+        # Rejected D_CMD_SET_ATTN_FOCUS / D_CMD_RESET status codes must raise RuntimeError
+        rpc_override[rs.D_CMD_SET_ATTN_FOCUS] = struct.pack("<i", -2)
+        with self.assertRaises(RuntimeError):
+            cli.cmd_set_attn_focus([(4, 60, 1.2)], 0xFC, 0, 0.2, 1024.0, 2.5)
+        rpc_override.clear()
+
+        rpc_override[rs.D_CMD_RESET] = struct.pack("<i", -1)
+        with self.assertRaises(RuntimeError):
+            cli.cmd_reset(clear_ckpts=False)
+        rpc_override.clear()
+
+        # Reset invalidates cache, so re-applying sends RPC again!
+        cli.cmd_reset(clear_ckpts=False)
+        self.assertIsNone(cli._last_attn_focus_wire)
+        self.assertTrue(cli.cmd_set_attn_focus([(4, 60, b_next)], 0xFC, 0, 0.2, 1024.0, 2.5))
+        self.assertEqual(calls[-1][0], rs.D_CMD_SET_ATTN_FOCUS)
+
+    def test_sys_prefix_checkpoint_prefilled_without_focus_for_boost_invariance(self) -> None:
+        # Invariant: System Prompt Host-RAM checkpoint [0..sys_prefix_len) MUST be prefilled with
+        # Attention Focus OFF, then Focus turns ON right before delta tokens [sys_prefix_len..N)!
+        trace: List[Tuple[str, Any]] = []
+
+        class _MockDaemon:
+            has_full_kv_ckpt = True
+            has_mtp = False
+            has_attn_focus = True
+            n_fa_layers = 8
+            _sys_slots = (0, 1, 2, 3)
+            _turn_slots = (4, 5, 6, 7)
+
+            def __init__(self) -> None:
+                self.active_tokens: List[int] = []
+                self.checkpoints: Dict[int, Tuple[int, ...]] = {}
+                self.checkpoint_focus: Dict[int, bytes] = {}
+                self._slot_lru: "rs.collections.OrderedDict[int, int]" = rs.collections.OrderedDict()
+
+            def _main_sys_slots(self) -> Tuple[int, ...]:
+                return (0, 1)
+
+            def _aux_sys_slots(self) -> Tuple[int, ...]:
+                return (2, 3)
+
+            def _pick_lru_slot(self, pool: Tuple[int, ...]) -> int:
+                for s in pool:
+                    if s not in self.checkpoints:
+                        return s
+                return pool[0]
+
+            def cmd_reset(self, clear_ckpts: bool = True) -> None:
+                trace.append(("reset", clear_ckpts))
+
+            def cmd_ckpt_restore(self, slot: int, pos: int) -> bool:
+                trace.append(("restore", (slot, pos)))
+                return True
+
+            def cmd_ckpt_save(self, slot: int, toks: List[int], allowed_victims: Any = None) -> bool:
+                self.checkpoints[slot] = tuple(toks)
+                self._slot_lru[slot] = len(toks)
+                self._slot_lru.move_to_end(slot)
+                trace.append(("save", (slot, len(toks))))
+                return True
+
+            def cmd_set_attn_focus(self, *args: Any) -> bool:
+                trace.append(("focus", "ON" if (args and args[0]) else "OFF"))
+                return True
+
+            def cmd_prefill(self, pos: int, toks: List[int], **kwargs: Any) -> float:
+                trace.append(("prefill", (pos, len(toks))))
+                return 1.0
+
+        eng = object.__new__(rs.RDNAInferenceEngine)
+        eng.daemon = _MockDaemon()  # type: ignore[assignment]
+        prompt_ids = list(range(10, 130))  # 120 tokens, sys_prefix_len = 80
+        payload_10 = ([(4, 78, 1.0)], 0xFC, 0, 0.0, 1024.0, 2.5)
+        payload_15 = ([(4, 78, 1.5)], 0xFC, 0, 0.0, 1024.0, 2.5)
+        wire_10 = rs._serialize_attn_focus_wire(*payload_10)
+
+        # Turn 1 (cache miss): reset -> focus OFF -> prefill [0..80) -> save ckpt -> focus ON -> prefill [80..120)
+        eng._prepare_prefix_and_prefill(prompt_ids, sys_prefix_len=80, hist_prefix_len=0, attn_focus_payload=payload_10, focus_enable_pos=80)
+        self.assertEqual(
+            trace,
+            [
+                ("reset", False),
+                ("focus", "OFF"),
+                ("prefill", (0, 80)),
+                ("save", (0, 80)),
+                ("focus", "ON"),
+                ("prefill", (80, 40)),
+            ],
+        )
+        # Save focus-dependent turn checkpoint at length 120 (slot 4)
+        eng._save_turn_checkpoint(prompt_ids, focus_wire=wire_10, focus_enable_pos=80)
+        self.assertEqual(eng.daemon.checkpoint_focus[0], (b"", 0))
+        self.assertEqual(eng.daemon.checkpoint_focus[4], (wire_10, 80))
+
+        # Turn 2 (same boost=1.0 extending turn 1 -> 150 toks): MUST restore slot 4 (120 toks)!
+        prompt_t2 = prompt_ids + list(range(500, 530))
+        trace.clear()
+        cached2, _ = eng._prepare_prefix_and_prefill(
+            prompt_t2, sys_prefix_len=80, hist_prefix_len=120, attn_focus_payload=payload_10, focus_enable_pos=80
+        )
+        self.assertEqual(cached2, 120)
+        self.assertEqual(trace[0], ("restore", (4, 120)))
+
+        # Turn 2b (IDENTICAL wire payload_10 but DIFFERENT focus_enable_pos=78 vs 80!):
+        # MUST NOT restore slot 4 (saved under enable_pos=80) NOR slot 0 (pos=80 > 78)!
+        trace.clear()
+        cached2b, _ = eng._prepare_prefix_and_prefill(
+            prompt_t2, sys_prefix_len=80, hist_prefix_len=120, attn_focus_payload=payload_10, focus_enable_pos=78
+        )
+        self.assertEqual(cached2b, 0)
+        self.assertEqual(trace[0], ("reset", False))
+
+        # Reset mock cleanly for Turns 3..5
+        eng.daemon.checkpoints = {0: tuple(prompt_ids[:80]), 4: tuple(prompt_ids)}
+        eng.daemon.checkpoint_focus = {0: (b"", 0), 4: (wire_10, 80)}
+
+        # Turn 3 (boost DISABLED on same 150-tok history): MUST NOT restore focus-contaminated slot 4!
+        # Must fall back to boost-invariant sys slot 0 (80 toks)!
+        trace.clear()
+        cached3, _ = eng._prepare_prefix_and_prefill(
+            prompt_t2, sys_prefix_len=80, hist_prefix_len=120, attn_focus_payload=None, focus_enable_pos=1 << 62
+        )
+        self.assertEqual(cached3, 80)
+        self.assertEqual(trace[0], ("restore", (0, 80)))
+        self.assertEqual(trace[1], ("focus", "OFF"))
+        # Turn 3 saved unboosted hist checkpoint at slot 5 (tag (b"", 0)) without colliding with slot 4 (tag (wire_10, 80))
+        self.assertIn(5, eng.daemon.checkpoints)
+        self.assertEqual(eng.daemon.checkpoint_focus[5], (b"", 0))
+
+        # Turn 4 (boost CHANGED to 1.5): MUST NOT restore slot 4 (1.0) or slot 5 (OFF)! Falls back to sys slot 0 (80)!
+        trace.clear()
+        cached4, _ = eng._prepare_prefix_and_prefill(
+            prompt_t2, sys_prefix_len=80, hist_prefix_len=120, attn_focus_payload=payload_15, focus_enable_pos=80
+        )
+        self.assertEqual(cached4, 80)
+        self.assertEqual(trace[0], ("restore", (0, 80)))
+        self.assertEqual(trace[1], ("focus", "ON"))
+
+        # Turn 5 (explicit inner span ending at 20 < sys_prefix_len=80): MUST NOT reuse unboosted slot 0 at 80!
+        payload_inner = ([(4, 20, 1.0)], 0xFC, 0, 0.0, 1024.0, 2.5)
+        trace.clear()
+        cached5, _ = eng._prepare_prefix_and_prefill(
+            prompt_ids, sys_prefix_len=80, hist_prefix_len=0, attn_focus_payload=payload_inner, focus_enable_pos=20
+        )
+        self.assertEqual(cached5, 0)
+        self.assertEqual(
+            trace,
+            [
+                ("reset", False),
+                ("focus", "OFF"),
+                ("prefill", (0, 20)),
+                ("focus", "ON"),
+                ("prefill", (20, 60)),
+                ("save", (1, 80)),
+                ("prefill", (80, 40)),
+            ],
+        )
+        self.assertEqual(eng.daemon.checkpoint_focus[1], (rs._serialize_attn_focus_wire(*payload_inner), 20))
+
+        # Legacy !has_full_kv_ckpt mode: identical wire with different focus_enable_pos (80 vs 78) MUST NOT reuse!
+        eng.daemon.has_full_kv_ckpt = False
+        eng.daemon.checkpoints = {1: tuple(prompt_ids)}
+        eng.daemon.checkpoint_focus = {1: (wire_10, 80)}
+        eng.daemon.active_tokens = list(prompt_ids)
+        eng.daemon.active_focus_wire = wire_10
+        eng.daemon.active_focus_enable_pos = 80
+        trace.clear()
+        cached_leg, _ = eng._prepare_prefix_and_prefill(
+            prompt_t2, sys_prefix_len=80, hist_prefix_len=0, attn_focus_payload=payload_10, focus_enable_pos=78
+        )
+        self.assertEqual(cached_leg, 0)
+        self.assertEqual(trace[0], ("reset", True))
+
+    def test_short_system_prompt_under_64_tokens_still_splits_for_prefix_invariance(self) -> None:
+        trace: List[Tuple[str, Any]] = []
+
+        class _MockDaemon:
+            has_full_kv_ckpt = True
+            has_mtp = False
+            has_attn_focus = True
+            n_fa_layers = 8
+            _sys_slots = (0, 1, 2, 3)
+            _turn_slots = (4, 5, 6, 7)
+
+            def __init__(self) -> None:
+                self.active_tokens: List[int] = []
+                self.checkpoints: Dict[int, Tuple[int, ...]] = {}
+                self.checkpoint_focus: Dict[int, bytes] = {}
+
+            def cmd_reset(self, clear_ckpts: bool = True) -> None:
+                trace.append(("reset", clear_ckpts))
+
+            def cmd_set_attn_focus(self, *args: Any) -> bool:
+                trace.append(("focus", "ON" if (args and args[0]) else "OFF"))
+                return True
+
+            def cmd_prefill(self, pos: int, toks: List[int], **kwargs: Any) -> float:
+                trace.append(("prefill", (pos, len(toks), bool(kwargs.get("compute_last_logits")))))
+                return 1.0
+
+        eng = object.__new__(rs.RDNAInferenceEngine)
+        eng.daemon = _MockDaemon()  # type: ignore[assignment]
+        prompt_ids = list(range(1, 61))  # 60 tokens total, short sys_prefix_len = 24 (< 64!)
+        payload = ([(4, 22, 1.0)], 0xFC, 0, 0.0, 1024.0, 2.5)
+        eng._prepare_prefix_and_prefill(prompt_ids, sys_prefix_len=24, hist_prefix_len=0, attn_focus_payload=payload, focus_enable_pos=24)
+        self.assertEqual(
+            trace,
+            [
+                ("reset", False),
+                ("focus", "OFF"),
+                ("prefill", (0, 24, False)),
+                ("focus", "ON"),
+                ("prefill", (24, 36, True)),
+            ],
+        )
+
+    def test_bpe_start_boundary_merge_kmp_fallback_and_combined_span_limits(self) -> None:
+        # Mock tokenizer where "ab" + "cd" merges "b"+"c" into a single token (999) when encoded together!
+        class _MergeTok:
+            def encode(self, text: str) -> List[int]:
+                out: List[int] = []
+                i = 0
+                while i < len(text):
+                    if text[i : i + 2] == "bc":
+                        out.append(999)
+                        i += 2
+                    else:
+                        out.append(ord(text[i]))
+                        i += 1
+                return out
+
+        class _StubD:
+            has_attn_focus = True
+            n_fa_layers = 8
+
+        eng = object.__new__(rs.RDNAInferenceEngine)
+        eng.daemon = _StubD()  # type: ignore[assignment]
+        eng.tok = _MergeTok()  # type: ignore[assignment]
+        eng.add_bos = False
+        eng.bos_id = None
+
+        # Verify KMP directly on overlapping patterns
+        self.assertEqual(rs._find_subsequence_kmp([1, 1, 2, 1, 1, 1, 2], [1, 1, 1, 2]), 3)
+        self.assertEqual(rs._find_subsequence_kmp([1, 2, 3], [4]), -1)
+
+        # "ab" -> [97, 98]; "abcd" -> [97, 999, 100]; "cd" alone -> [99, 100] (not present due to BPE merge!)
+        # "ab" ends at 2, "abcd" ends at 3 -> prompt_ids[:3] == p_until ([97, 999, 100]) WAS True,
+        # while prompt_ids[:2] ([97, 999]) != p_before ([97, 98])! Must NOT return bogus (2, 3)!
+        prompt = "abcd_cd"
+        p_ids = eng.tok.encode(prompt)  # [97, 999, 100, 95, 99, 100]
+        cfg_off = rs.normalize_attn_focus_config(None, n_fa_layers=8)
+        payload, en_pos = eng._resolve_attn_focus(
+            prompt_text=prompt,
+            prompt_ids=p_ids,
+            sys_end_char=0,
+            sys_prefix_len=0,
+            cfg=cfg_off,
+            extra_spans=[{"text": "cd", "boost": 1.0}],
+        )
+        self.assertIsNotNone(payload)
+        assert payload is not None
+        # KMP fallback must find the real unmerged [99, 100] at indices [4, 6), NOT shifted [2, 3)!
+        self.assertEqual(payload[0], [(4, 6, 1.0)])
+        self.assertEqual(en_pos, 6)
+
+        # Explicit numeric span with end > len(prompt_ids) must raise ValueError (never silently clip)
+        with self.assertRaises(ValueError):
+            eng._resolve_attn_focus(
+                prompt_text=prompt,
+                prompt_ids=p_ids,
+                sys_end_char=0,
+                sys_prefix_len=0,
+                cfg=cfg_off,
+                extra_spans=[{"start": 0, "end": len(p_ids) + 1, "boost": 1.0}],
+            )
+
+        # Combined capacity: 1 automatic system span + 16 explicit spans = 17 > 16 must raise ValueError
+        sys_prompt = "<|im_start|>system\n0123456789abcdef<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
+        sys_end = sys_prompt.index("<|im_start|>user")
+        sp_ids = eng.tok.encode(sys_prompt)
+        s_len = len(eng.tok.encode(sys_prompt[:sys_end]))
+        cfg_on = rs.normalize_attn_focus_config({"system_prompt_boost": 1.0}, n_fa_layers=8)
+        sixteen = [{"start": 0, "end": 2, "boost": 0.5}] * 16
+        with self.assertRaises(ValueError):
+            eng._resolve_attn_focus(
+                prompt_text=sys_prompt,
+                prompt_ids=sp_ids,
+                sys_end_char=sys_end,
+                sys_prefix_len=s_len,
+                cfg=cfg_on,
+                extra_spans=sixteen,
+            )
+
+    def test_concurrent_set_attn_focus_returns_committed_snapshot(self) -> None:
+        class _StubD:
+            has_attn_focus = True
+            n_fa_layers = 8
+
+        # Test BOTH steady-state concurrent writes AND concurrent first-initialization on bare instances!
+        for _ in range(15):
+            eng = object.__new__(rs.RDNAInferenceEngine)
+            eng.daemon = _StubD()  # type: ignore[assignment]
+            errors: List[str] = []
+            barrier = threading.Barrier(8)
+            valid_boosts = {round(0.1 * (i + 1), 3) for i in range(8)}
+
+            def worker(tid: int) -> None:
+                barrier.wait()
+                b_val = round(0.1 * (tid + 1), 3)
+                g_val = round(0.05 * (tid + 1), 3)
+                for _ in range(10):
+                    snap = eng.set_attn_focus({"system_prompt_boost": b_val, "gamma": g_val})
+                    if abs(snap["system_prompt_boost"] - b_val) > 1e-9 or abs(snap["gamma"] - g_val) > 1e-9:
+                        errors.append(f"tid={tid} expected ({b_val},{g_val}) got ({snap['system_prompt_boost']},{snap['gamma']})")
+                        break
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [])
+            # Final committed state must NEVER revert to default 0.0 due to lazy init race!
+            self.assertIn(round(eng.get_attn_focus()["system_prompt_boost"], 3), valid_boosts)
+
+    def test_rest_attention_focus_endpoints_and_400_validation(self) -> None:
+        from fastapi.testclient import TestClient
+
+        class _StubProc:
+            def poll(self) -> Optional[int]:
+                return None
+
+        class _StubDaemon:
+            proc = _StubProc()
+            has_mtp = False
+            has_dflash = False
+            has_cpu_embd = False
+            has_cpu_moe = False
+            has_full_kv_ckpt = True
+            has_trunk_k3 = True
+            has_attn_focus = True
+            n_fa_layers = 8
+            kv_mode = "q8_0"
+            pp_mode = "auto"
+            max_ctx_toks = 4096
+            n_vocab = 256
+            mtp_k = 1
+            use_fr_spec = False
+
+        captured_gen_kwargs: List[Dict[str, Any]] = []
+
+        class _StubTok:
+            def encode(self, text: str) -> List[int]:
+                return [10 + (b % 200) for b in text.encode("utf-8")]
+
+        eng = object.__new__(rs.RDNAInferenceEngine)
+        eng.daemon = _StubDaemon()  # type: ignore[assignment]
+        eng.tok = _StubTok()  # type: ignore[assignment]
+        eng.add_bos = False
+        eng.bos_id = None
+        eng.model_id = "test-model"
+        eng.xml_style = "qwen35"
+        eng.tool_call_start_id = None
+        eng.tool_call_end_id = None
+        eng.think_start_id = None
+        eng.think_end_id = None
+        eng._phrase_rules_lock = threading.Lock()
+        eng._phrase_rules_path = None
+        eng._phrase_rules = rs.normalize_phrase_rules(None)
+        eng._phrase_rules_last_error = None
+
+        def _fake_encode_with_cuts(prompt_text: str, s_cut: int, h_cut: int) -> Tuple[List[int], int, int]:
+            p = eng.tok.encode(prompt_text)
+            s_len = len(eng.tok.encode(prompt_text[:s_cut])) if s_cut > 0 else 0
+            h_len = len(eng.tok.encode(prompt_text[:h_cut])) if h_cut > 0 else 0
+            return p, s_len, h_len
+
+        def _fake_generate_stream(**kwargs: Any) -> Any:
+            captured_gen_kwargs.append(kwargs)
+            yield {"type": "delta", "text": "ok"}
+            yield {
+                "type": "done",
+                "finish_reason": "stop",
+                "usage": {"prompt_tokens": len(kwargs["prompt_ids"]), "cached_tokens": 0, "completion_tokens": 1, "total_tokens": len(kwargs["prompt_ids"]) + 1},
+                "timings": {},
+            }
+
+        eng._encode_prompt_with_cuts = _fake_encode_with_cuts  # type: ignore[method-assign]
+        eng.generate_stream = _fake_generate_stream  # type: ignore[method-assign]
+
+        app = rs.create_app(eng)
+        client = TestClient(app)
+
+        r0 = client.get("/v1/attention-focus")
+        self.assertEqual(r0.status_code, 200)
+        self.assertFalse(r0.json()["enabled"])
+        self.assertTrue(r0.json()["supported"])
+        self.assertEqual(r0.json()["n_fa_layers"], 8)
+
+        # Nested attention_focus override while server default is OFF must auto-derive enabled=True!
+        captured_gen_kwargs.clear()
+        r_nested = client.post(
+            "/v1/chat/completions",
+            json={
+                "messages": [
+                    {"role": "system", "content": "Follow all rules carefully."},
+                    {"role": "user", "content": "hi"},
+                ],
+                "attention_focus": {"system_prompt_boost": 1.0},
+            },
+        )
+        self.assertEqual(r_nested.status_code, 200)
+        self.assertEqual(len(captured_gen_kwargs), 1)
+        self.assertTrue(captured_gen_kwargs[0]["attn_focus_config"]["enabled"])
+        self.assertAlmostEqual(captured_gen_kwargs[0]["attn_focus_config"]["system_prompt_boost"], 1.0)
+        self.assertIsNotNone(captured_gen_kwargs[0]["resolved_attn_focus"][0])
+
+        # Nested max_boost: null MUST preserve inherited server cap (e.g. 0.5) instead of widening to 2.5!
+        r_low_cap = client.put("/v1/attention-focus", json={"system_prompt_boost": 0.4, "max_boost": 0.5})
+        self.assertEqual(r_low_cap.status_code, 200)
+        r_null_cap_bypass = client.post(
+            "/v1/chat/completions",
+            json={
+                "messages": [{"role": "user", "content": "hi"}],
+                "attention_focus": {"max_boost": None},
+                "system_prompt_boost": 1.0,
+            },
+        )
+        self.assertEqual(r_null_cap_bypass.status_code, 400)
+        # Reset server default cap back to 2.5 and verify max_boost: null still works cleanly without TypeError
+        self.assertEqual(client.put("/v1/attention-focus", json={"system_prompt_boost": 0.0, "max_boost": 2.5}).status_code, 200)
+        captured_gen_kwargs.clear()
+        r_null_cap = client.post(
+            "/v1/chat/completions",
+            json={
+                "messages": [{"role": "user", "content": "hi"}],
+                "attention_focus": {"max_boost": None},
+                "system_prompt_boost": 1.0,
+            },
+        )
+        self.assertEqual(r_null_cap.status_code, 200)
+        self.assertAlmostEqual(captured_gen_kwargs[0]["attn_focus_config"]["max_boost"], 2.5)
+        self.assertTrue(captured_gen_kwargs[0]["attn_focus_config"]["enabled"])
+
+        # Hard cap enforcement: top-level boost > max_boost must return HTTP 400 (never silently bump cap!)
+        r_over_cap = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], "system_prompt_boost": 3.0},
+        )
+        self.assertEqual(r_over_cap.status_code, 400)
+
+        r_nested_over_cap = client.post(
+            "/v1/chat/completions",
+            json={
+                "messages": [{"role": "user", "content": "hi"}],
+                "attention_focus": {"max_boost": 1.5},
+                "system_prompt_boost": 2.0,
+            },
+        )
+        self.assertEqual(r_nested_over_cap.status_code, 400)
+
+        # Overflowing integer must return HTTP 400 (not 500 OverflowError)
+        r_ovf = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], "system_prompt_boost": 10**400},
+        )
+        self.assertEqual(r_ovf.status_code, 400)
+
+        # Out-of-prompt-bounds explicit span must return HTTP 400 even for stream=True!
+        r_oob = client.post(
+            "/v1/chat/completions",
+            json={
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+                "attention_focus": [{"start": 0, "end": 999, "boost": 1.0}],
+            },
+        )
+        self.assertEqual(r_oob.status_code, 400)
+
+        r1 = client.put("/v1/attention-focus", json={"system_prompt_boost": 1.0, "gamma": 0.15, "layers": "mid-late"})
+        self.assertEqual(r1.status_code, 200)
+        self.assertTrue(r1.json()["enabled"])
+        self.assertAlmostEqual(r1.json()["system_prompt_boost"], 1.0)
+        self.assertAlmostEqual(r1.json()["gamma"], 0.15)
+
+        rh = client.get("/health")
+        self.assertEqual(rh.status_code, 200)
+        self.assertTrue(rh.json()["attention_focus"]["enabled"])
+
+        r_bad = client.put("/v1/attention-focus", json={"system_prompt_boost": 9.9})
+        self.assertEqual(r_bad.status_code, 400)
+
+        r_req_bad = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], "system_prompt_boost": -1.0},
+        )
+        self.assertEqual(r_req_bad.status_code, 400)
+
+    def test_generate_stream_resolves_attn_focus_before_daemon_lock(self) -> None:
+        events: List[str] = []
+
+        class _TrackLock:
+            def __enter__(self) -> "_TrackLock":
+                events.append("lock_enter")
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                events.append("lock_exit")
+
+        class _StopNow(RuntimeError):
+            pass
+
+        class _MockDaemon:
+            lock = _TrackLock()
+            max_ctx_toks = 4096
+            has_attn_focus = True
+            has_mtp = False
+            n_fa_layers = 8
+
+        eng = object.__new__(rs.RDNAInferenceEngine)
+        eng.daemon = _MockDaemon()  # type: ignore[assignment]
+        eng._fr_profiles = {}
+        eng.xml_style = "qwen35"
+
+        def _track_resolve(*args: Any, **kwargs: Any) -> Tuple[None, int]:
+            events.append("resolve_focus")
+            return None, 1 << 62
+
+        def _stop_prepare(*args: Any, **kwargs: Any) -> Tuple[int, float]:
+            events.append("prepare")
+            raise _StopNow()
+
+        eng._resolve_attn_focus = _track_resolve  # type: ignore[method-assign]
+        eng._prepare_prefix_and_prefill = _stop_prepare  # type: ignore[method-assign]
+        eng.id_to_bytes = [b"a"] * 16
+        eng.special_set = set()
+
+        with self.assertRaises(_StopNow):
+            list(eng.generate_stream("hello", prompt_ids=[1, 2, 3], sys_prefix_len=0, hist_prefix_len=0))
+        self.assertEqual(events, ["resolve_focus", "lock_enter", "prepare", "lock_exit"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

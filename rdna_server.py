@@ -32,7 +32,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 import llguidance
 import uvicorn
@@ -66,8 +66,337 @@ D_CMD_CKPT_DROP         = 17
 D_CMD_GET_LOGITS        = 18
 D_CMD_DFLASH_DRAFT      = 19
 D_CMD_DFLASH_VERIFY     = 20
+D_CMD_SET_ATTN_FOCUS    = 21
 DRAFT_SUB_TILES         = 2048
 MAX_HOST_CKPT_BYTES     = int(2.5 * 1024 * 1024 * 1024)  # 2.5 GiB soft Host-RAM prefix-cache cap
+ATTN_FOCUS_MAX_SPANS    = 16
+ATTN_FOCUS_MAX_BOOST    = 4.0
+ATTN_FOCUS_MAX_GAMMA    = 2.0
+_ATTN_FOCUS_INIT_LOCK   = threading.Lock()
+_CKPT_FOCUS_UNBOOSTED: Tuple[bytes, int] = (b"", 0)
+
+
+def parse_attn_focus_layers(
+    spec: Union[str, Sequence[int], None],
+    n_fa_layers: int,
+) -> Tuple[int, int, str]:
+    """Parse FA layer selection preset or explicit index list into (mask_lo, mask_hi, normalized_spec).
+
+    Presets (relative to the model's Full Attention layers 0..n_fa_layers-1):
+      - 'mid-late' (default): skip earliest 25% syntax FA layers ([n_fa // 4 .. n_fa - 1])
+      - 'all': all FA layers ([0 .. n_fa - 1])
+      - 'late': upper half ([n_fa // 2 .. n_fa - 1])
+      - 'mid': middle 50% ([n_fa // 4 .. max(n_fa // 4 + 1, 3*n_fa // 4) - 1])
+      - 'none': no layers (0, 0)
+      - '2,3,4,5' or [2, 3, 4, 5]: explicit FA layer indices
+    """
+    n_fa = max(1, min(64, int(n_fa_layers)))
+    if spec is None or (isinstance(spec, str) and not spec.strip()):
+        spec = "mid-late"
+
+    indices: List[int]
+    norm_spec: str
+    if isinstance(spec, str):
+        s = spec.strip().lower()
+        if s == "none":
+            return 0, 0, "none"
+        if s == "all":
+            indices = list(range(n_fa))
+            norm_spec = "all"
+        elif s == "mid-late":
+            start = (n_fa // 4) if n_fa >= 4 else 0
+            indices = list(range(start, n_fa))
+            norm_spec = "mid-late"
+        elif s == "late":
+            start = n_fa // 2
+            indices = list(range(start, n_fa))
+            norm_spec = "late"
+        elif s == "mid":
+            start = (n_fa // 4) if n_fa >= 4 else 0
+            end = max(start + 1, (3 * n_fa) // 4)
+            indices = list(range(start, min(n_fa, end)))
+            norm_spec = "mid"
+        else:
+            parts = [p.strip() for p in s.split(",") if p.strip()]
+            if not parts:
+                raise ValueError("Invalid attention focus layers: empty specification")
+            parsed: List[int] = []
+            for part in parts:
+                try:
+                    idx = int(part)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid attention focus layers '{spec}': expected preset "
+                        "(mid-late/all/late/mid/none) or comma-separated integers"
+                    ) from exc
+                if idx < 0 or idx >= n_fa:
+                    raise ValueError(f"Attention focus FA layer index {idx} out of range [0, {n_fa})")
+                parsed.append(idx)
+            indices = sorted(set(parsed))
+            norm_spec = ",".join(str(i) for i in indices)
+    elif isinstance(spec, (list, tuple)):
+        parsed = []
+        for x in spec:
+            if isinstance(x, bool) or not isinstance(x, int):
+                raise ValueError("Invalid attention focus layers: list elements must be integers")
+            if x < 0 or x >= n_fa:
+                raise ValueError(f"Attention focus FA layer index {x} out of range [0, {n_fa})")
+            parsed.append(x)
+        indices = sorted(set(parsed))
+        norm_spec = ",".join(str(i) for i in indices) if indices else "none"
+    else:
+        raise ValueError("Invalid attention focus layers: expected preset string or list of integers")
+
+    mask = 0
+    for idx in indices:
+        mask |= (1 << idx)
+    return mask & 0xFFFFFFFF, (mask >> 32) & 0xFFFFFFFF, norm_spec
+
+
+def _parse_strict_float_field(raw: Dict[str, Any], key: str, default: float, lo: float, hi: float) -> float:
+    val = raw.get(key, default)
+    if val is None:
+        val = default
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Invalid attention focus '{key}': expected number in [{lo}, {hi}]")
+    try:
+        fv = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"Invalid attention focus '{key}': numeric overflow") from exc
+    if not math.isfinite(fv) or fv < lo or fv > hi:
+        raise ValueError(f"Invalid attention focus '{key}': must be finite in [{lo}, {hi}], got {val!r}")
+    return fv
+
+
+def normalize_attn_focus_config(
+    raw: Optional[Dict[str, Any]],
+    n_fa_layers: int = 8,
+) -> Dict[str, Any]:
+    """Validate and normalize universal System Prompt Attention Focus configuration."""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid attention_focus config: expected JSON object or null")
+
+    boost = _parse_strict_float_field(raw, "system_prompt_boost", 0.0, 0.0, ATTN_FOCUS_MAX_BOOST)
+    gamma = _parse_strict_float_field(raw, "gamma", 0.0, 0.0, ATTN_FOCUS_MAX_GAMMA)
+    ref_len = _parse_strict_float_field(raw, "ref_len", 1024.0, 1.0, 1e7)
+    max_boost = _parse_strict_float_field(raw, "max_boost", 2.5, 0.0, ATTN_FOCUS_MAX_BOOST)
+    if boost > max_boost:
+        raise ValueError(
+            f"Invalid attention focus config: system_prompt_boost ({boost}) exceeds max_boost ({max_boost})"
+        )
+
+    skip_raw = raw.get("skip_sink_tokens", 4)
+    if skip_raw is None:
+        skip_raw = 4
+    if isinstance(skip_raw, bool) or not isinstance(skip_raw, int) or skip_raw < 0 or skip_raw > 32:
+        raise ValueError("Invalid attention focus 'skip_sink_tokens': expected integer in [0, 32]")
+
+    en_raw = raw.get("enabled")
+    if en_raw is None:
+        enabled = boost > 0.0
+    elif isinstance(en_raw, bool):
+        enabled = en_raw
+    else:
+        raise ValueError("Invalid attention focus 'enabled': expected boolean")
+
+    mask_lo, mask_hi, norm_layers = parse_attn_focus_layers(raw.get("layers", "mid-late"), n_fa_layers)
+    return {
+        "enabled": bool(enabled),
+        "system_prompt_boost": boost,
+        "gamma": gamma,
+        "ref_len": ref_len,
+        "max_boost": max_boost,
+        "layers": norm_layers,
+        "layer_mask_lo": mask_lo,
+        "layer_mask_hi": mask_hi,
+        "skip_sink_tokens": int(skip_raw),
+    }
+
+
+def _serialize_attn_focus_wire(
+    spans: Sequence[Tuple[int, int, float]] = (),
+    layer_mask_lo: int = 0,
+    layer_mask_hi: int = 0,
+    gamma_ln: float = 0.0,
+    ref_len: float = 1024.0,
+    max_boost_ln: float = 2.5,
+) -> bytes:
+    """Validate and serialize D_CMD_SET_ATTN_FOCUS wire payload (b'' when disabled)."""
+    if len(spans) > ATTN_FOCUS_MAX_SPANS:
+        raise ValueError(
+            f"Attention focus exceeds maximum {ATTN_FOCUS_MAX_SPANS} spans (got {len(spans)})"
+        )
+    valid_spans: List[Tuple[int, int, float]] = []
+    for idx, item in enumerate(spans):
+        if not isinstance(item, (tuple, list)) or len(item) != 3:
+            raise ValueError(f"Invalid attention focus span[{idx}]: expected 3-tuple (start, end, boost)")
+        s_raw, e_raw, b_raw = item
+        if isinstance(s_raw, bool) or not isinstance(s_raw, int) or isinstance(e_raw, bool) or not isinstance(e_raw, int):
+            raise ValueError(f"Invalid attention focus span[{idx}]: start/end must be integers")
+        if isinstance(b_raw, bool) or not isinstance(b_raw, (int, float)):
+            raise ValueError(f"Invalid attention focus span[{idx}]: boost must be a finite number")
+        try:
+            b_val = float(b_raw)
+        except OverflowError as exc:
+            raise ValueError(f"Invalid attention focus span[{idx}]: boost overflow") from exc
+        if s_raw < 0 or e_raw <= s_raw or e_raw > 0x7FFFFFFF:
+            raise ValueError(
+                f"Invalid attention focus span[{idx}]: require 0 <= start < end <= 2147483647, got [{s_raw}, {e_raw})"
+            )
+        if not math.isfinite(b_val) or b_val <= 0.0 or b_val > ATTN_FOCUS_MAX_BOOST:
+            raise ValueError(
+                f"Invalid attention focus span[{idx}]: boost must be finite in (0, {ATTN_FOCUS_MAX_BOOST}], got {b_raw!r}"
+            )
+        b_f32 = struct.unpack("<f", struct.pack("<f", b_val))[0]
+        if not math.isfinite(b_f32) or b_f32 <= 0.0:
+            raise ValueError(
+                f"Invalid attention focus span[{idx}]: boost {b_raw!r} underflows float32 to 0"
+            )
+        valid_spans.append((s_raw, e_raw, b_f32))
+
+    if isinstance(layer_mask_lo, bool) or not isinstance(layer_mask_lo, int) or isinstance(layer_mask_hi, bool) or not isinstance(layer_mask_hi, int):
+        raise ValueError("Invalid attention focus layer mask: expected integer bitmasks")
+    if layer_mask_lo < 0 or layer_mask_lo > 0xFFFFFFFF or layer_mask_hi < 0 or layer_mask_hi > 0xFFFFFFFF:
+        raise ValueError("Invalid attention focus layer mask: each 32-bit word must be in [0, 0xFFFFFFFF]")
+    m_lo = layer_mask_lo
+    m_hi = layer_mask_hi
+    if not valid_spans or (m_lo == 0 and m_hi == 0):
+        return b""
+
+    for s_name, s_val in (("gamma", gamma_ln), ("ref_len", ref_len), ("max_boost", max_boost_ln)):
+        if isinstance(s_val, bool) or not isinstance(s_val, (int, float)):
+            raise ValueError(f"Invalid attention focus '{s_name}': expected finite number")
+    try:
+        g_v = float(gamma_ln)
+        r_v = float(ref_len)
+        mx_v = float(max_boost_ln)
+    except OverflowError as exc:
+        raise ValueError("Invalid attention focus scalar: numeric overflow") from exc
+    if not math.isfinite(g_v) or g_v < 0.0 or g_v > ATTN_FOCUS_MAX_GAMMA:
+        raise ValueError(f"Invalid attention focus gamma: {gamma_ln!r}")
+    if not math.isfinite(r_v) or r_v < 1.0 or r_v > 1e7:
+        raise ValueError(f"Invalid attention focus ref_len: {ref_len!r}")
+    if not math.isfinite(mx_v) or mx_v < 0.0 or mx_v > ATTN_FOCUS_MAX_BOOST:
+        raise ValueError(f"Invalid attention focus max_boost: {max_boost_ln!r}")
+    mx_f32 = struct.unpack("<f", struct.pack("<f", mx_v))[0]
+    for idx, (_, _, b_val) in enumerate(valid_spans):
+        if b_val > mx_f32:
+            raise ValueError(
+                f"Invalid attention focus span[{idx}]: boost ({b_val}) exceeds max_boost ({mx_f32})"
+            )
+
+    hdr = struct.pack("<3I3f", len(valid_spans), m_lo, m_hi, g_v, r_v, mx_v)
+    span_bytes = b"".join(struct.pack("<2if", s, e, b) for s, e, b in valid_spans)
+    return hdr + span_bytes
+
+
+def _find_subsequence_kmp(haystack: Sequence[int], needle: Sequence[int]) -> int:
+    """Linear-time O(N + M) exact token subsequence search with zero slice allocations."""
+    n = len(haystack)
+    m = len(needle)
+    if m == 0 or m > n:
+        return -1
+    if m == 1:
+        target = needle[0]
+        for idx, tok in enumerate(haystack):
+            if tok == target:
+                return idx
+        return -1
+    lps = [0] * m
+    j = 0
+    for i in range(1, m):
+        while j > 0 and needle[i] != needle[j]:
+            j = lps[j - 1]
+        if needle[i] == needle[j]:
+            j += 1
+            lps[i] = j
+    j = 0
+    for i in range(n):
+        while j > 0 and haystack[i] != needle[j]:
+            j = lps[j - 1]
+        if haystack[i] == needle[j]:
+            j += 1
+            if j == m:
+                return i - m + 1
+    return -1
+
+
+def _get_ckpt_focus_map(daemon: Any) -> Dict[int, Tuple[bytes, int]]:
+    fmap = getattr(daemon, "checkpoint_focus", None)
+    if fmap is None:
+        fmap = {}
+        setattr(daemon, "checkpoint_focus", fmap)
+    return fmap
+
+
+def normalize_request_attn_focus_spans(raw: Any, max_ctx: int) -> List[Dict[str, Any]]:
+    """Validate optional per-request explicit attention_focus span entries."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("Invalid 'attention_focus': expected list of span objects or config object")
+    if len(raw) > ATTN_FOCUS_MAX_SPANS:
+        raise ValueError(f"Invalid 'attention_focus': at most {ATTN_FOCUS_MAX_SPANS} spans supported")
+    out: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"Invalid 'attention_focus[{idx}]': expected object")
+        boost = _parse_strict_float_field(item, "boost", 1.0, 0.0, ATTN_FOCUS_MAX_BOOST)
+        has_text = "text" in item and item["text"] is not None
+        has_pos = ("start" in item and item["start"] is not None) or ("end" in item and item["end"] is not None)
+        if has_text and has_pos:
+            raise ValueError(f"Invalid 'attention_focus[{idx}]': specify either 'text' or ('start','end'), not both")
+        if has_text:
+            txt = item["text"]
+            if not isinstance(txt, str) or not txt:
+                raise ValueError(f"Invalid 'attention_focus[{idx}].text': expected non-empty string")
+            out.append({"text": txt, "boost": boost})
+        elif has_pos:
+            st = item.get("start")
+            en = item.get("end")
+            if isinstance(st, bool) or not isinstance(st, int) or isinstance(en, bool) or not isinstance(en, int):
+                raise ValueError(f"Invalid 'attention_focus[{idx}]': 'start' and 'end' must be integers")
+            if st < 0 or en <= st or en > max_ctx:
+                raise ValueError(
+                    f"Invalid 'attention_focus[{idx}]': require 0 <= start < end <= {max_ctx}, got [{st}, {en})"
+                )
+            out.append({"start": st, "end": en, "boost": boost})
+        else:
+            raise ValueError(f"Invalid 'attention_focus[{idx}]': require 'text' or ('start','end')")
+    return out
+
+
+def compute_system_prompt_focus_span(
+    prompt_text: str,
+    prompt_ids: Sequence[int],
+    sys_end_char: int,
+    sys_prefix_len: int,
+    encode_fn: Callable[[str], List[int]],
+    skip_sink_tokens: int = 4,
+) -> Optional[Tuple[int, int]]:
+    """Compute semantic [start_tok, end_tok) covering the System Prompt while skipping Attention Sinks & ChatML markers."""
+    if sys_prefix_len <= 0 or sys_prefix_len > len(prompt_ids):
+        return None
+    header_len = 0
+    for hdr in ("<s><|im_start|>system\n", "<|im_start|>system\n"):
+        if prompt_text.startswith(hdr):
+            h_ids = encode_fn(hdr)
+            if h_ids and len(h_ids) <= sys_prefix_len and list(prompt_ids[: len(h_ids)]) == h_ids:
+                header_len = len(h_ids)
+            break
+    start_tok = max(int(skip_sink_tokens), header_len)
+
+    footer_len = 0
+    if 0 < sys_end_char <= len(prompt_text) and prompt_text[:sys_end_char].endswith("<|im_end|>\n"):
+        f_ids = encode_fn("<|im_end|>\n")
+        if f_ids and len(f_ids) < sys_prefix_len and list(prompt_ids[sys_prefix_len - len(f_ids) : sys_prefix_len]) == f_ids:
+            footer_len = len(f_ids)
+    end_tok = sys_prefix_len - footer_len
+    if start_tok >= end_tok:
+        return None
+    return (start_tok, end_tok)
 
 
 def _pack_sampler(
@@ -2038,12 +2367,18 @@ class RDNADaemonClient:
         self.moe_cpu_experts = int(info.get("moe_cpu_experts", 0))
         self.moe_cpu_threads = int(info.get("moe_cpu_threads", 0))
         self.moe_cpu_isa = str(info.get("moe_cpu_isa", ""))
+        self.has_attn_focus = bool(info.get("has_attn_focus", False))
+        self.n_fa_layers = int(info.get("n_fa_layers", self.n_layer if self.gdn_snap_bytes == 0 else max(1, self.n_layer // 4)))
+        self._last_attn_focus_wire: Optional[bytes] = None
+        self.active_focus_wire: bytes = b""
+        self.active_focus_enable_pos: int = 1 << 62
 
         # Prefix Cache bookkeeping:
         #   slots 0..3 = 4-slot LRU system-prompt cache (multi-locale zh/en/ja/custom!)
         #   slots 4..7 = 4-slot LRU multi-turn history cache (8 independent slots total!)
         self.active_tokens: List[int] = []
         self.checkpoints: Dict[int, Tuple[int, ...]] = {}
+        self.checkpoint_focus: Dict[int, Tuple[bytes, int]] = {}
         self._sys_slots: Tuple[int, ...] = (0, 1, 2, 3)
         self._turn_slots: Tuple[int, ...] = (4, 5, 6, 7)
         self._slot_lru: "collections.OrderedDict[int, int]" = collections.OrderedDict()  # slot -> est_bytes
@@ -2096,12 +2431,27 @@ class RDNADaemonClient:
 
     def cmd_info(self) -> Dict[str, Any]:
         raw = self._rpc(D_CMD_INFO)
+        if len(raw) < 40:
+            raise RuntimeError(f"Daemon D_CMD_INFO frame truncated ({len(raw)} bytes < 40)")
+        if 40 < len(raw) < 44:
+            raise RuntimeError(f"Daemon D_CMD_INFO frame has partial caps field ({len(raw)} bytes; expected 40 or >=44)")
         vals = struct.unpack("<8iQ", raw[:40])
         caps = struct.unpack("<I", raw[40:44])[0] if len(raw) >= 44 else 0
+        has_cpu_moe = bool(caps & 32)
+        has_attn_focus = bool(caps & 128)
+        if has_cpu_moe and len(raw) < 60:
+            raise RuntimeError(f"Daemon D_CMD_INFO advertised cpu_moe (caps&32) but truncated ({len(raw)} bytes < 60)")
+        if has_attn_focus and len(raw) < 64:
+            raise RuntimeError(f"Daemon D_CMD_INFO advertised attn_focus (caps&128) but truncated ({len(raw)} bytes < 64)")
         moe_gpu_exp, moe_cpu_exp, moe_cpu_th, moe_cpu_isa_id = (
             struct.unpack("<4i", raw[44:60]) if len(raw) >= 60 else (0, 0, 0, 0)
         )
-        has_cpu_moe = bool(caps & 32)
+        if len(raw) >= 64:
+            n_fa_layers = struct.unpack("<i", raw[60:64])[0]
+            if has_attn_focus and (n_fa_layers < 1 or n_fa_layers > 64):
+                raise RuntimeError(f"Daemon D_CMD_INFO reported invalid n_fa_layers={n_fa_layers} (expected 1..64)")
+        else:
+            n_fa_layers = vals[2] if vals[8] == 0 else max(1, vals[2] // 4)
         return {
             "n_vocab": vals[0], "n_embd": vals[1], "n_layer": vals[2],
             "eos_id": vals[3], "eot_id": vals[4], "has_mtp": vals[5],
@@ -2114,6 +2464,8 @@ class RDNADaemonClient:
             "has_dflash": bool(caps & 16),
             "has_cpu_moe": has_cpu_moe,
             "moe_dynamic_cache": bool(caps & 64),
+            "has_attn_focus": has_attn_focus,
+            "n_fa_layers": int(n_fa_layers),
             "moe_gpu_experts": int(moe_gpu_exp),
             "moe_cpu_experts": int(moe_cpu_exp),
             "moe_cpu_threads": int(moe_cpu_th),
@@ -2138,19 +2490,29 @@ class RDNADaemonClient:
         return int(self.gdn_snap_bytes) + kv_bytes + df_bytes + self.n_embd * 4
 
     def cmd_reset(self, clear_ckpts: bool = True) -> None:
-        self._rpc(D_CMD_RESET)
+        raw = self._rpc(D_CMD_RESET)
+        if len(raw) < 4:
+            raise RuntimeError(f"Daemon D_CMD_RESET response truncated ({len(raw)} bytes < 4)")
+        ok = struct.unpack("<i", raw[:4])[0]
+        if ok != 0:
+            raise RuntimeError(f"Daemon D_CMD_RESET rejected (code={ok})")
         self.active_tokens = []
+        self._last_attn_focus_wire = None
+        self.active_focus_wire = b""
+        self.active_focus_enable_pos = 1 << 62
         if clear_ckpts or not self.has_full_kv_ckpt:
             if self.has_ckpt_drop:
                 for sl in list(self.checkpoints.keys()):
                     self._rpc(D_CMD_CKPT_DROP, struct.pack("<I", sl))
             self.checkpoints.clear()
+            _get_ckpt_focus_map(self).clear()
             self._slot_lru.clear()
 
     def cmd_ckpt_drop(self, slot: int) -> None:
         if self.has_ckpt_drop:
             self._rpc(D_CMD_CKPT_DROP, struct.pack("<I", slot))
         self.checkpoints.pop(slot, None)
+        _get_ckpt_focus_map(self).pop(slot, None)
         self._slot_lru.pop(slot, None)
 
     def _main_sys_slots(self) -> Tuple[int, ...]:
@@ -2497,6 +2859,47 @@ class RDNADaemonClient:
         if produced < 1:
             raise RuntimeError(f"Daemon D_CMD_DFLASH_VERIFY rejected (code={produced}, pos={pos}, K={k_verify})")
         return list(struct.unpack(f"<{produced}i", raw[4 : 4 + 4 * produced]))
+
+    def cmd_set_attn_focus(
+        self,
+        spans: Sequence[Tuple[int, int, float]] = (),
+        layer_mask_lo: int = 0,
+        layer_mask_hi: int = 0,
+        gamma_ln: float = 0.0,
+        ref_len: float = 1024.0,
+        max_boost_ln: float = 2.5,
+    ) -> bool:
+        """Update device-resident AttnFocusTable (HIP-Graph safe, 0 recapture, byte-exact RPC dedup)."""
+        if not getattr(self, "has_attn_focus", False):
+            return False
+        wire = _serialize_attn_focus_wire(
+            spans=spans,
+            layer_mask_lo=layer_mask_lo,
+            layer_mask_hi=layer_mask_hi,
+            gamma_ln=gamma_ln,
+            ref_len=ref_len,
+            max_boost_ln=max_boost_ln,
+        )
+        if wire:
+            n_fa = int(getattr(self, "n_fa_layers", 0))
+            if 0 < n_fa < 64:
+                full_mask = layer_mask_lo | (layer_mask_hi << 32)
+                valid_mask = (1 << n_fa) - 1
+                if (full_mask & ~valid_mask) != 0:
+                    raise ValueError(
+                        f"Attention focus layer mask 0x{full_mask:x} sets bit >= n_fa_layers ({n_fa})"
+                    )
+        if getattr(self, "_last_attn_focus_wire", None) == wire:
+            return True
+        raw = self._rpc(D_CMD_SET_ATTN_FOCUS, wire)
+        if len(raw) < 4:
+            raise RuntimeError(f"Daemon D_CMD_SET_ATTN_FOCUS response truncated ({len(raw)} bytes < 4)")
+        ok = struct.unpack("<i", raw[:4])[0]
+        if ok != 0:
+            kind = "clear" if not wire else f"n_spans={len(spans)}"
+            raise RuntimeError(f"Daemon D_CMD_SET_ATTN_FOCUS({kind}) rejected (code={ok})")
+        self._last_attn_focus_wire = wire
+        return True
 
     def shutdown(self) -> None:
         acquired = self.lock.acquire(timeout=3.0)
@@ -3081,6 +3484,7 @@ class RDNAInferenceEngine:
         model_id: str,
         vocab_fallback: Optional[Path] = None,
         phrase_rules_path: Optional[Path] = None,
+        attn_focus_config: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.daemon = daemon
         self.model_id = model_id
@@ -3172,6 +3576,10 @@ class RDNAInferenceEngine:
                     lst.append(tid)
         if phrase_rules_path is not None:
             self._reload_phrase_rules_if_changed(force=True)
+        self._attn_focus_lock = threading.Lock()
+        self._attn_focus: Dict[str, Any] = normalize_attn_focus_config(
+            attn_focus_config, n_fa_layers=max(1, int(getattr(daemon, "n_fa_layers", 8)))
+        )
         self.default_stop_ids = {x for x in (self.tok.eos_id, self.tok.eot_id, daemon.eos_id, daemon.eot_id) if x >= 0}
         self._ngram_index = IncrementalNgramIndex()
         self._fr_profiles: Dict[str, List[int]] = {}
@@ -3335,6 +3743,176 @@ class RDNAInferenceEngine:
             self._phrase_rules = norm
             self._phrase_rules_last_error = None
             return self._copy_phrase_rules(self._phrase_rules)
+
+    def _ensure_attn_focus_state(self) -> None:
+        if getattr(self, "_attn_focus_lock", None) is not None and getattr(self, "_attn_focus", None) is not None:
+            return
+        with _ATTN_FOCUS_INIT_LOCK:
+            if getattr(self, "_attn_focus_lock", None) is None:
+                self._attn_focus_lock = threading.Lock()
+            if getattr(self, "_attn_focus", None) is None:
+                n_fa = max(1, int(getattr(getattr(self, "daemon", None), "n_fa_layers", 8)))
+                self._attn_focus = normalize_attn_focus_config(None, n_fa_layers=n_fa)
+
+    def get_attn_focus(self) -> Dict[str, Any]:
+        self._ensure_attn_focus_state()
+        with self._attn_focus_lock:
+            cfg = dict(self._attn_focus)
+        cfg["supported"] = bool(getattr(getattr(self, "daemon", None), "has_attn_focus", False))
+        cfg["n_fa_layers"] = int(getattr(getattr(self, "daemon", None), "n_fa_layers", 8))
+        return cfg
+
+    def set_attn_focus(self, raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        self._ensure_attn_focus_state()
+        n_fa = max(1, int(getattr(getattr(self, "daemon", None), "n_fa_layers", 8)))
+        norm = normalize_attn_focus_config(raw, n_fa_layers=n_fa)
+        with self._attn_focus_lock:
+            self._attn_focus = norm
+            cfg = dict(self._attn_focus)
+        cfg["supported"] = bool(getattr(getattr(self, "daemon", None), "has_attn_focus", False))
+        cfg["n_fa_layers"] = int(getattr(getattr(self, "daemon", None), "n_fa_layers", 8))
+        return cfg
+
+    def _resolve_attn_focus(
+        self,
+        prompt_text: str,
+        prompt_ids: Sequence[int],
+        sys_end_char: int,
+        sys_prefix_len: int,
+        cfg: Optional[Dict[str, Any]] = None,
+        extra_spans: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Tuple[Optional[Tuple[List[Tuple[int, int, float]], int, int, float, float, float]], int]:
+        """Resolve server/request Attention Focus config into (payload, focus_enable_pos) outside daemon.lock."""
+        if not getattr(self.daemon, "has_attn_focus", False):
+            return None, 1 << 62
+        eff_cfg = cfg if cfg is not None else self.get_attn_focus()
+        sys_boost_on = bool(eff_cfg.get("enabled")) and float(eff_cfg.get("system_prompt_boost", 0.0)) > 0.0
+        if not sys_boost_on and not extra_spans:
+            return None, 1 << 62
+
+        spans: List[Tuple[int, int, float]] = []
+        p_list = list(prompt_ids)
+        n_toks = len(p_list)
+        max_boost = float(eff_cfg.get("max_boost", 2.5))
+        focus_enable_pos = 1 << 62
+
+        if sys_boost_on:
+            sys_boost = float(eff_cfg["system_prompt_boost"])
+            if sys_boost > max_boost:
+                raise ValueError(
+                    f"Invalid attention focus config: system_prompt_boost ({sys_boost}) exceeds max_boost ({max_boost})"
+                )
+            sys_span = compute_system_prompt_focus_span(
+                prompt_text=prompt_text,
+                prompt_ids=p_list,
+                sys_end_char=sys_end_char,
+                sys_prefix_len=sys_prefix_len,
+                encode_fn=self.tok.encode,
+                skip_sink_tokens=int(eff_cfg.get("skip_sink_tokens", 4)),
+            )
+            if sys_span is not None:
+                spans.append((sys_span[0], sys_span[1], sys_boost))
+                focus_enable_pos = min(focus_enable_pos, int(sys_prefix_len))
+
+        if extra_spans:
+            enc_fn = self._tok_encode if hasattr(self, "_tok_encode") else (lambda s, add_bos=True: self.tok.encode(s))
+            has_bos_prefix = (
+                getattr(self, "add_bos", False)
+                and getattr(self, "bos_id", None) is not None
+                and bool(p_list)
+                and p_list[0] == self.bos_id
+            )
+            for idx, item in enumerate(extra_spans):
+                b_val = float(item.get("boost", 0.0))
+                if b_val <= 0.0:
+                    continue
+                if b_val > max_boost:
+                    raise ValueError(
+                        f"Invalid 'attention_focus[{idx}]': boost ({b_val}) exceeds max_boost ({max_boost})"
+                    )
+                if "text" in item:
+                    sub = item["text"]
+                    c_pos = prompt_text.find(sub)
+                    if c_pos < 0:
+                        continue
+                    p_before = (
+                        enc_fn(prompt_text[:c_pos], add_bos=True)
+                        if c_pos > 0
+                        else ([int(self.bos_id)] if has_bos_prefix else [])
+                    )
+                    p_until = enc_fn(prompt_text[: c_pos + len(sub)], add_bos=True)
+                    s_i = len(p_before)
+                    e_i = len(p_until)
+                    if (
+                        0 <= s_i < e_i <= n_toks
+                        and p_list[:s_i] == p_before
+                        and p_list[:e_i] == p_until
+                    ):
+                        if len(spans) >= ATTN_FOCUS_MAX_SPANS:
+                            raise ValueError(
+                                f"Invalid 'attention_focus': combined active spans exceed maximum {ATTN_FOCUS_MAX_SPANS}"
+                            )
+                        spans.append((s_i, e_i, b_val))
+                        focus_enable_pos = min(focus_enable_pos, e_i)
+                    else:
+                        # BPE boundary merge shifted start or end -> O(N+M) KMP exact sub-token match fallback
+                        sub_ids = self._gtok(sub) if hasattr(self, "_gtok") else self.tok.encode(sub)
+                        hit = _find_subsequence_kmp(p_list, sub_ids)
+                        if hit >= 0:
+                            if len(spans) >= ATTN_FOCUS_MAX_SPANS:
+                                raise ValueError(
+                                    f"Invalid 'attention_focus': combined active spans exceed maximum {ATTN_FOCUS_MAX_SPANS}"
+                                )
+                            spans.append((hit, hit + len(sub_ids), b_val))
+                            focus_enable_pos = min(focus_enable_pos, hit + len(sub_ids))
+                else:
+                    s_i = int(item["start"])
+                    e_i = int(item["end"])
+                    if s_i < 0 or e_i <= s_i or e_i > n_toks:
+                        raise ValueError(
+                            f"Invalid 'attention_focus[{idx}]': span [{s_i}, {e_i}) out of prompt bounds [0, {n_toks}]"
+                        )
+                    if len(spans) >= ATTN_FOCUS_MAX_SPANS:
+                        raise ValueError(
+                            f"Invalid 'attention_focus': combined active spans exceed maximum {ATTN_FOCUS_MAX_SPANS}"
+                        )
+                    spans.append((s_i, e_i, b_val))
+                    focus_enable_pos = min(focus_enable_pos, e_i)
+
+        if not spans:
+            return None, 1 << 62
+        m_lo = int(eff_cfg.get("layer_mask_lo", 0))
+        m_hi = int(eff_cfg.get("layer_mask_hi", 0))
+        if m_lo == 0 and m_hi == 0:
+            return None, 1 << 62
+        payload = (
+            spans,
+            m_lo,
+            m_hi,
+            float(eff_cfg.get("gamma", 0.0)),
+            float(eff_cfg.get("ref_len", 1024.0)),
+            max_boost,
+        )
+        return payload, focus_enable_pos
+
+    def _resolve_attn_focus_payload(
+        self,
+        prompt_text: str,
+        prompt_ids: Sequence[int],
+        sys_end_char: int,
+        sys_prefix_len: int,
+        cfg: Optional[Dict[str, Any]] = None,
+        extra_spans: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Optional[Tuple[List[Tuple[int, int, float]], int, int, float, float, float]]:
+        payload, _ = self._resolve_attn_focus(
+            prompt_text=prompt_text,
+            prompt_ids=prompt_ids,
+            sys_end_char=sys_end_char,
+            sys_prefix_len=sys_prefix_len,
+            cfg=cfg,
+            extra_spans=extra_spans,
+        )
+        return payload
 
     def _build_fr_spec_profiles(self) -> None:
         """Precompute 2048-tile (65,536-token) script-aware FR-Spec profiles once at startup (<80 ms)."""
@@ -3801,30 +4379,62 @@ class RDNAInferenceEngine:
         hist_prefix_len: int = 0,
         *,
         auxiliary: bool = False,
+        attn_focus_payload: Optional[Tuple[List[Tuple[int, int, float]], int, int, float, float, float]] = None,
+        focus_enable_pos: Optional[int] = None,
     ) -> Tuple[int, float]:
         """Reuse longest valid Host-RAM checkpoint (8-slot LRU with full FA+MTP KV!), prefill ONLY delta tokens!"""
         d = self.daemon
+        ckpt_focus = _get_ckpt_focus_map(d)
+        req_focus_wire = (
+            _serialize_attn_focus_wire(*attn_focus_payload)
+            if attn_focus_payload is not None
+            else b""
+        )
+        if not req_focus_wire:
+            attn_focus_payload = None
+            eff_enable_pos = 1 << 62
+        elif focus_enable_pos is not None:
+            eff_enable_pos = max(0, int(focus_enable_pos))
+        else:
+            min_end = min(e for _, e, _ in attn_focus_payload[0])
+            if 0 < sys_prefix_len < len(prompt_ids) and min_end >= max(0, sys_prefix_len - 4):
+                eff_enable_pos = sys_prefix_len
+            else:
+                eff_enable_pos = min_end
+
+        def _needed_focus_tag(pos: int) -> Tuple[bytes, int]:
+            if not req_focus_wire or pos <= eff_enable_pos:
+                return _CKPT_FOCUS_UNBOOSTED
+            return (req_focus_wire, eff_enable_pos)
+
         best_slot = -1
         best_pos = 0
         if d.has_full_kv_ckpt:
             # Self-contained Host-RAM checkpoints (GDN + FA KV + MTP KV): match across ALL 8 slots
-            # regardless of currently live active_tokens (multi-locale zh/en/ja switching hits ~100%!)
+            # ONLY when token prefix, exact wire payload, AND activation position match!
             for slot, ck_toks in d.checkpoints.items():
                 pos = len(ck_toks)
                 if 0 < pos < len(prompt_ids) and pos > best_pos:
-                    if tuple(prompt_ids[:pos]) == ck_toks:
+                    if ckpt_focus.get(slot, _CKPT_FOCUS_UNBOOSTED) == _needed_focus_tag(pos) and tuple(prompt_ids[:pos]) == ck_toks:
                         best_slot = slot
                         best_pos = pos
         else:
             # Legacy v2.11 fallback: checkpoints share live GPU FA KV -> require pos <= LCP(active_tokens)
+            # AND focus-compatible live KV state (same wire + activation position, or both unboosted <= pos).
             lcp = 0
             max_cmp = min(len(prompt_ids), len(d.active_tokens))
             while lcp < max_cmp and prompt_ids[lcp] == d.active_tokens[lcp]:
                 lcp += 1
+            act_wire = getattr(d, "active_focus_wire", b"")
+            act_en = int(getattr(d, "active_focus_enable_pos", 1 << 62))
             for slot, ck_toks in d.checkpoints.items():
                 pos = len(ck_toks)
                 if 0 < pos <= lcp and pos < len(prompt_ids) and pos > best_pos:
-                    if tuple(prompt_ids[:pos]) == ck_toks:
+                    live_ok = (
+                        (act_wire == req_focus_wire and act_en == eff_enable_pos)
+                        or (pos <= act_en and pos <= eff_enable_pos)
+                    )
+                    if live_ok and ckpt_focus.get(slot, _CKPT_FOCUS_UNBOOSTED) == _needed_focus_tag(pos) and tuple(prompt_ids[:pos]) == ck_toks:
                         best_slot = slot
                         best_pos = pos
 
@@ -3840,38 +4450,71 @@ class RDNAInferenceEngine:
             if not d.has_full_kv_ckpt:
                 for s_id in [k for k, v in d.checkpoints.items() if len(v) > best_pos]:
                     del d.checkpoints[s_id]
+                    ckpt_focus.pop(s_id, None)
         else:
             d.cmd_reset(clear_ckpts=not d.has_full_kv_ckpt)
 
         cur_pos = best_pos if restored else 0
         has_prev_h = restored
-        cuts: List[Tuple[int, Tuple[int, ...], Optional[Tuple[int, ...]]]] = []
-        existing_ckpts = set(d.checkpoints.values()) if d.has_full_kv_ckpt else set()
+        # Each cut entry: (cut_pos, slot_pool, allowed_victims, save_ckpt)
+        cuts: List[Tuple[int, Tuple[int, ...], Optional[Tuple[int, ...]], bool]] = []
+        existing_ckpt_keys = (
+            {(ck_toks, ckpt_focus.get(sl, _CKPT_FOCUS_UNBOOSTED)) for sl, ck_toks in d.checkpoints.items()}
+            if d.has_full_kv_ckpt
+            else set()
+        )
 
         if d.has_full_kv_ckpt:
             if 64 <= sys_prefix_len < len(prompt_ids) and sys_prefix_len > cur_pos:
-                if tuple(prompt_ids[:sys_prefix_len]) not in existing_ckpts:
+                sys_key = (tuple(prompt_ids[:sys_prefix_len]), _needed_focus_tag(sys_prefix_len))
+                if sys_key not in existing_ckpt_keys:
                     # Strictly disjoint pools: main chat owns _main_sys_slots() (0, 1) and
                     # _turn_slots (4..7); explicit auxiliary jobs own _aux_sys_slots() (2, 3)
                     # with budget eviction confined strictly to that pool.
                     if auxiliary:
                         aux_pool = d._aux_sys_slots()
                         if aux_pool:
-                            cuts.append((sys_prefix_len, aux_pool, aux_pool))
+                            cuts.append((sys_prefix_len, aux_pool, aux_pool, True))
                     else:
-                        cuts.append((sys_prefix_len, d._main_sys_slots(), None))
+                        cuts.append((sys_prefix_len, d._main_sys_slots(), None, True))
             if (
                 not auxiliary
                 and hist_prefix_len >= max(sys_prefix_len + 32, 64)
                 and hist_prefix_len < len(prompt_ids)
                 and hist_prefix_len > cur_pos
             ):
-                if tuple(prompt_ids[:hist_prefix_len]) not in existing_ckpts:
-                    cuts.append((hist_prefix_len, d._turn_slots, None))
+                hist_key = (tuple(prompt_ids[:hist_prefix_len]), _needed_focus_tag(hist_prefix_len))
+                if hist_key not in existing_ckpt_keys:
+                    cuts.append((hist_prefix_len, d._turn_slots, None, True))
         elif not restored and not auxiliary and 64 <= sys_prefix_len < len(prompt_ids):
-            cuts.append((sys_prefix_len, (0,), None))
+            cuts.append((sys_prefix_len, (0,), None, True))
 
-        for cut_pos, pool, allowed_victims in cuts:
+        # Prefix invariance guarantee (independent of >=64-token checkpoint eligibility):
+        # Always split prefill at eff_enable_pos (e.g. short System Prompts <64 tokens) so
+        # [0..eff_enable_pos) ALWAYS prefills with Attention Focus OFF and [eff_enable_pos..N) with ON.
+        if (
+            req_focus_wire
+            and cur_pos < eff_enable_pos < len(prompt_ids)
+            and not any(c[0] == eff_enable_pos for c in cuts)
+        ):
+            cuts.append((eff_enable_pos, (), None, False))
+            cuts.sort(key=lambda c: c[0])
+
+        can_set_focus = bool(getattr(d, "has_attn_focus", False)) and callable(getattr(d, "cmd_set_attn_focus", None))
+        focus_applied = False
+        if not req_focus_wire:
+            if can_set_focus:
+                d.cmd_set_attn_focus()
+            focus_applied = True
+
+        for cut_pos, pool, allowed_victims, save_ckpt in cuts:
+            if req_focus_wire and can_set_focus:
+                if cut_pos <= eff_enable_pos:
+                    d.cmd_set_attn_focus()
+                elif not focus_applied:
+                    assert attn_focus_payload is not None
+                    d.cmd_set_attn_focus(*attn_focus_payload)
+                    focus_applied = True
             total_pp_ms += d.cmd_prefill(
                 cur_pos,
                 prompt_ids[cur_pos:cut_pos],
@@ -3879,11 +4522,21 @@ class RDNAInferenceEngine:
                 warm_mtp=d.has_mtp,
                 has_prev_h=has_prev_h,
             )
-            slot = d._pick_lru_slot(pool) if d.has_full_kv_ckpt else 0
-            d.cmd_ckpt_save(slot, prompt_ids[:cut_pos], allowed_victims=allowed_victims)
+            if save_ckpt:
+                slot = d._pick_lru_slot(pool) if d.has_full_kv_ckpt else 0
+                saved = d.cmd_ckpt_save(slot, prompt_ids[:cut_pos], allowed_victims=allowed_victims)
+                if saved is not False:
+                    ckpt_focus[slot] = _needed_focus_tag(cut_pos)
             cur_pos = cut_pos
             has_prev_h = True
 
+        if req_focus_wire and not focus_applied and can_set_focus:
+            if len(prompt_ids) <= eff_enable_pos:
+                d.cmd_set_attn_focus()
+            else:
+                assert attn_focus_payload is not None
+                d.cmd_set_attn_focus(*attn_focus_payload)
+                focus_applied = True
         total_pp_ms += d.cmd_prefill(
             cur_pos,
             prompt_ids[cur_pos:],
@@ -3891,16 +4544,32 @@ class RDNAInferenceEngine:
             warm_mtp=d.has_mtp,
             has_prev_h=has_prev_h,
         )
+        if req_focus_wire and not focus_applied and can_set_focus:
+            assert attn_focus_payload is not None
+            d.cmd_set_attn_focus(*attn_focus_payload)
+            focus_applied = True
         d.active_tokens = list(prompt_ids)
+        d.active_focus_wire = req_focus_wire
+        d.active_focus_enable_pos = eff_enable_pos
         return cached_toks, total_pp_ms
 
-    def _save_turn_checkpoint(self, tokens: List[int]) -> None:
+    def _save_turn_checkpoint(
+        self,
+        tokens: List[int],
+        *,
+        focus_wire: bytes = b"",
+        focus_enable_pos: int = 1 << 62,
+    ) -> None:
         d = self.daemon
         if len(tokens) < 16:
             return
+        ckpt_focus = _get_ckpt_focus_map(d)
+        turn_tag: Tuple[bytes, int] = (
+            _CKPT_FOCUS_UNBOOSTED if (not focus_wire or len(tokens) <= focus_enable_pos) else (focus_wire, int(focus_enable_pos))
+        )
         tok_tup = tuple(tokens)
         for existing_slot, existing_toks in d.checkpoints.items():
-            if existing_toks == tok_tup:
+            if existing_toks == tok_tup and ckpt_focus.get(existing_slot, _CKPT_FOCUS_UNBOOSTED) == turn_tag:
                 if existing_slot in d._slot_lru:
                     d._slot_lru.move_to_end(existing_slot)
                 return
@@ -3909,7 +4578,9 @@ class RDNAInferenceEngine:
         else:
             slot = d._next_turn_slot
             d._next_turn_slot = 1 + (slot % 5)  # legacy slots 1..5
-        d.cmd_ckpt_save(slot, tokens)
+        saved = d.cmd_ckpt_save(slot, tokens)
+        if saved is not False:
+            ckpt_focus[slot] = turn_tag
 
     def generate_stream(
         self,
@@ -3943,6 +4614,11 @@ class RDNAInferenceEngine:
         allow_plain_outside_tool_call: bool = False,
         root_json_mode: bool = False,
         auxiliary_cache: bool = False,
+        attn_focus_config: Optional[Dict[str, Any]] = None,
+        attn_focus_spans: Optional[List[Dict[str, Any]]] = None,
+        resolved_attn_focus: Optional[
+            Tuple[Optional[Tuple[List[Tuple[int, int, float]], int, int, float, float, float]], int]
+        ] = None,
     ) -> Iterator[Dict[str, Any]]:
         """Yields incremental dicts: {'type':'delta','text':...} and final {'type':'done', ...}."""
         if cancel_ev is not None and cancel_ev.is_set():
@@ -3985,6 +4661,21 @@ class RDNAInferenceEngine:
         matcher: Optional[llguidance.LLMatcher] = precompiled_matcher
         if matcher is None and grammar_kind and grammar_spec:
             matcher = self.compile_grammar(grammar_kind, grammar_spec)
+
+        # Resolve Attention Focus spans BEFORE acquiring self.daemon.lock so tokenization/matching
+        # never starves concurrent GPU inference!
+        if resolved_attn_focus is not None:
+            focus_payload, focus_enable_pos = resolved_attn_focus
+        else:
+            focus_payload, focus_enable_pos = self._resolve_attn_focus(
+                prompt_text=prompt_text,
+                prompt_ids=prompt_ids,
+                sys_end_char=sys_end_char,
+                sys_prefix_len=sys_prefix_len,
+                cfg=attn_focus_config,
+                extra_spans=attn_focus_spans,
+            )
+        focus_wire = _serialize_attn_focus_wire(*focus_payload) if focus_payload is not None else b""
 
         use_seed = int(seed) if seed is not None else int(time.time_ns() & 0x7FFFFFFF)
         sp = _pack_sampler(temperature, top_p, min_p, top_k, rep_penalty, freq_penalty, pres_penalty, use_seed)
@@ -4107,7 +4798,12 @@ class RDNAInferenceEngine:
             if d.has_mtp and use_mtp and self._fr_profiles:
                 self._sync_draft_tiles_for_request(prompt_text, prompt_ids, grammar_spec)
             cached_toks, pp_ms = self._prepare_prefix_and_prefill(
-                prompt_ids, sys_prefix_len, hist_prefix_len, auxiliary=auxiliary_cache
+                prompt_ids,
+                sys_prefix_len,
+                hist_prefix_len,
+                auxiliary=auxiliary_cache,
+                attn_focus_payload=focus_payload,
+                focus_enable_pos=focus_enable_pos,
             )
             trunk_pos = len(prompt_ids)
             committed_tokens = list(prompt_ids)
@@ -5539,17 +6235,27 @@ class RDNAInferenceEngine:
                 if daemon_failed:
                     d.active_tokens.clear()
                     d.checkpoints.clear()
+                    _get_ckpt_focus_map(d).clear()
                     d._slot_lru.clear()
+                    d._last_attn_focus_wire = None
+                    d.active_focus_wire = b""
+                    d.active_focus_enable_pos = 1 << 62
                 else:
                     d.active_tokens = list(committed_tokens)
                     if not d.has_full_kv_ckpt:
+                        ckpt_fmap = _get_ckpt_focus_map(d)
                         for s_id in [k for k, v in list(d.checkpoints.items()) if len(v) > len(committed_tokens) or tuple(committed_tokens[:len(v)]) != v]:
                             del d.checkpoints[s_id]
+                            ckpt_fmap.pop(s_id, None)
 
             gen_ms = (time.perf_counter() - t_gen0) * 1000.0
             if not cancelled:
                 if ((not d.has_mtp) or active_mtp) and (not auxiliary_cache) and (not dflash_truncated_stop):
-                    self._save_turn_checkpoint(committed_tokens)
+                    self._save_turn_checkpoint(
+                        committed_tokens,
+                        focus_wire=focus_wire,
+                        focus_enable_pos=focus_enable_pos,
+                    )
             else:
                 return
 
@@ -5888,8 +6594,21 @@ def create_app(
             "max_ctx": engine.daemon.max_ctx_toks,
             "vocab_size": engine.daemon.n_vocab,
             "phrase_rules": pr_info,
+            "attention_focus": engine.get_attn_focus(),
             "embedding": embed_info,
         }
+
+    @app.get("/v1/attention-focus")
+    async def get_attention_focus_ep() -> Dict[str, Any]:
+        return engine.get_attn_focus()
+
+    @app.put("/v1/attention-focus")
+    async def put_attention_focus_ep(req: Request) -> Dict[str, Any]:
+        body = await _parse_json_body(req)
+        try:
+            return engine.set_attn_focus(body)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
     @app.get("/v1/phrase-rules")
     async def get_phrase_rules_ep() -> Dict[str, Any]:
@@ -5995,6 +6714,77 @@ def create_app(
                 raise HTTPException(status_code=400, detail=str(e))
         else:
             eff_phrase_rules = engine.get_phrase_rules()
+
+        # Resolve universal System Prompt Attention Focus (per-request overrides server defaults)
+        eff_attn_focus = engine.get_attn_focus()
+        eff_attn_spans: Optional[List[Dict[str, Any]]] = None
+        has_af_override = any(
+            k in body
+            for k in (
+                "system_prompt_boost",
+                "system_prompt_boost_gamma",
+                "system_prompt_boost_max",
+                "system_prompt_boost_ref_len",
+                "system_prompt_boost_layers",
+                "attention_focus",
+            )
+        )
+        if has_af_override:
+            try:
+                af_n_fa = max(1, int(getattr(engine.daemon, "n_fa_layers", 8)))
+                merged_af: Dict[str, Any] = {
+                    "enabled": eff_attn_focus["enabled"],
+                    "system_prompt_boost": eff_attn_focus["system_prompt_boost"],
+                    "gamma": eff_attn_focus["gamma"],
+                    "ref_len": eff_attn_focus["ref_len"],
+                    "max_boost": eff_attn_focus["max_boost"],
+                    "layers": eff_attn_focus["layers"],
+                    "skip_sink_tokens": eff_attn_focus["skip_sink_tokens"],
+                }
+                explicit_enabled = False
+                if "attention_focus" in body and body["attention_focus"] is not None:
+                    af_raw = body["attention_focus"]
+                    if isinstance(af_raw, dict):
+                        explicit_enabled = ("enabled" in af_raw) and (af_raw["enabled"] is not None)
+                        for k_af, v_af in af_raw.items():
+                            if k_af == "spans":
+                                continue
+                            if v_af is None and k_af in ("gamma", "ref_len", "max_boost", "layers", "skip_sink_tokens"):
+                                continue
+                            merged_af[k_af] = v_af
+                        if "system_prompt_boost" in af_raw:
+                            if af_raw["system_prompt_boost"] is None:
+                                merged_af["system_prompt_boost"] = 0.0
+                                if not explicit_enabled:
+                                    merged_af["enabled"] = False
+                            elif not explicit_enabled:
+                                merged_af["enabled"] = None
+                        if "spans" in af_raw and af_raw["spans"] is not None:
+                            eff_attn_spans = normalize_request_attn_focus_spans(
+                                af_raw["spans"], engine.daemon.max_ctx_toks
+                            )
+                    else:
+                        eff_attn_spans = normalize_request_attn_focus_spans(af_raw, engine.daemon.max_ctx_toks)
+                if "system_prompt_boost" in body:
+                    b_raw = body["system_prompt_boost"]
+                    if b_raw is None:
+                        merged_af["system_prompt_boost"] = 0.0
+                        merged_af["enabled"] = False
+                    else:
+                        merged_af["system_prompt_boost"] = b_raw
+                        if not explicit_enabled:
+                            merged_af["enabled"] = None
+                if "system_prompt_boost_gamma" in body and body["system_prompt_boost_gamma"] is not None:
+                    merged_af["gamma"] = body["system_prompt_boost_gamma"]
+                if "system_prompt_boost_max" in body and body["system_prompt_boost_max"] is not None:
+                    merged_af["max_boost"] = body["system_prompt_boost_max"]
+                if "system_prompt_boost_ref_len" in body and body["system_prompt_boost_ref_len"] is not None:
+                    merged_af["ref_len"] = body["system_prompt_boost_ref_len"]
+                if "system_prompt_boost_layers" in body and body["system_prompt_boost_layers"] is not None:
+                    merged_af["layers"] = body["system_prompt_boost_layers"]
+                eff_attn_focus = normalize_attn_focus_config(merged_af, n_fa_layers=af_n_fa)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
 
         eff_ban = eff_phrase_rules["ban"] if eff_phrase_rules["enabled"] else []
         eff_fields = eff_phrase_rules["fields"] if eff_phrase_rules["enabled"] else []
@@ -6102,14 +6892,31 @@ def create_app(
         else:
             raise HTTPException(status_code=400, detail="Invalid parameter 'stop': expected string, array of strings, or null")
 
-        # Tokenize prompt ONCE off the event loop and validate token budget (matches 16-token KV/MTP headroom)
-        def _prep_prompt_and_grammar() -> Tuple[List[int], int, int, Optional[llguidance.LLMatcher]]:
+        # Tokenize prompt ONCE off the event loop, resolve Attention Focus spans (outside daemon.lock),
+        # and validate token budget (matches 16-token KV/MTP headroom)
+        def _prep_prompt_and_grammar() -> Tuple[
+            List[int],
+            int,
+            int,
+            Optional[llguidance.LLMatcher],
+            Tuple[Optional[Tuple[List[Tuple[int, int, float]], int, int, float, float, float]], int],
+        ]:
             p_ids, s_len, h_len = engine._encode_prompt_with_cuts(prompt_text, sys_end, hist_end)
             m_obj = engine.compile_grammar(g_kind, g_spec) if (g_kind and g_spec) else None
-            return p_ids, s_len, h_len, m_obj
+            res_af = engine._resolve_attn_focus(
+                prompt_text=prompt_text,
+                prompt_ids=p_ids,
+                sys_end_char=sys_end,
+                sys_prefix_len=s_len,
+                cfg=eff_attn_focus,
+                extra_spans=eff_attn_spans,
+            )
+            return p_ids, s_len, h_len, m_obj, res_af
 
         try:
-            prompt_ids, sys_prefix_len, hist_prefix_len, precompiled_matcher = await asyncio.to_thread(_prep_prompt_and_grammar)
+            prompt_ids, sys_prefix_len, hist_prefix_len, precompiled_matcher, resolved_af = await asyncio.to_thread(
+                _prep_prompt_and_grammar
+            )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -6205,6 +7012,9 @@ def create_app(
             allow_plain_outside_tool_call=allow_plain_outside_tc,
             root_json_mode=(not tools_active and is_json_rf),
             auxiliary_cache=auxiliary_cache,
+            attn_focus_config=eff_attn_focus,
+            attn_focus_spans=eff_attn_spans,
+            resolved_attn_focus=resolved_af,
         )
 
         req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}" if is_chat else f"cmpl-{uuid.uuid4().hex[:16]}"
@@ -6524,6 +7334,11 @@ def main() -> int:
     ap.add_argument("--model-id", default="", help="Model ID exposed in /v1/models (default: filename stem)")
     ap.add_argument("--vocab-gguf", default="", help="Optional fallback GGUF for tokenizer metadata (not needed for RDNA-GGUF v3 models)")
     ap.add_argument("--phrase-rules", default="", help="Optional hot-reloaded JSON file for custom decoding-time phrase ban & TTS tag replacement rules")
+    ap.add_argument("--system-prompt-boost", type=float, default=0.0, help="Universal System Prompt PASTA read-time attention logit boost in natural-log units (default: 0.0 = OFF; try 0.5-1.2)")
+    ap.add_argument("--system-prompt-boost-gamma", type=float, default=0.0, help="Optional length-dilution compensation slope gamma*ln(L/L0) for System Prompt boost (default: 0.0)")
+    ap.add_argument("--system-prompt-boost-ref-len", type=float, default=1024.0, help="Reference sequence length L0 for length-dilution compensation (default: 1024)")
+    ap.add_argument("--system-prompt-boost-max", type=float, default=2.5, help="Hard upper clamp for effective System Prompt logit boost (default: 2.5)")
+    ap.add_argument("--system-prompt-boost-layers", default="mid-late", help="FA layers for System Prompt boost: mid-late (default), all, late, mid, none, or comma-separated indices")
     ap.add_argument("--rocm-bin", action="append", default=[], help="Optional ROCm DLL directory (repeatable or PATH-separated; also reads RDNA_ROCM_BIN)")
     ap.add_argument("--embed-model", default="", help="Optional pure-CPU .remb embedding model for independent /v1/embeddings (0 MiB GPU VRAM)")
     ap.add_argument("--embed-exe", default=str(default_embed_exe), help="Path to rdna_embed_cpu.exe")
@@ -6554,6 +7369,16 @@ def main() -> int:
     )
     try:
         device_spec = _normalize_device_arg(args.device)
+        startup_attn_focus_raw = {
+            "enabled": float(args.system_prompt_boost) > 0.0,
+            "system_prompt_boost": float(args.system_prompt_boost),
+            "gamma": float(args.system_prompt_boost_gamma),
+            "ref_len": float(args.system_prompt_boost_ref_len),
+            "max_boost": float(args.system_prompt_boost_max),
+            "layers": str(args.system_prompt_boost_layers),
+        }
+        # Pre-validate scalar bounds/cap conflicts before spawning GPU daemon (re-validated against actual n_fa_layers below).
+        normalize_attn_focus_config({**startup_attn_focus_raw, "layers": "mid-late"}, n_fa_layers=64)
     except ValueError as exc:
         print(f"[RDNA-SERVER] ERROR: {exc}", file=sys.stderr, flush=True)
         return 2
@@ -6600,7 +7425,18 @@ def main() -> int:
                 f"d={einfo['d_model']} isa={einfo['isa']} threads={einfo['threads']} prefixes={einfo['prefix_slots']}",
                 file=sys.stderr, flush=True,
             )
-        engine = RDNAInferenceEngine(daemon, model_path, model_id=model_id, vocab_fallback=vocab_fb, phrase_rules_path=phrase_rules_path)
+        try:
+            startup_attn_focus = normalize_attn_focus_config(
+                startup_attn_focus_raw,
+                n_fa_layers=max(1, int(getattr(daemon, "n_fa_layers", 8))),
+            )
+        except ValueError as exc:
+            print(f"[RDNA-SERVER] ERROR: {exc}", file=sys.stderr, flush=True)
+            return 2
+        engine = RDNAInferenceEngine(
+            daemon, model_path, model_id=model_id, vocab_fallback=vocab_fb,
+            phrase_rules_path=phrase_rules_path, attn_focus_config=startup_attn_focus,
+        )
         app = create_app(engine, embed_engine=embed_engine, embed_model_id=args.embed_model_id)
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     finally:

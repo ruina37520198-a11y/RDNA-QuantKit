@@ -590,6 +590,8 @@ struct InferenceState {
     int32_t * d_pos = nullptr;
     int32_t * d_step = nullptr;
     int32_t * d_out_toks = nullptr;
+    AttnFocusTable * d_attn_focus = nullptr; // Fixed 288B device table in scratch slab -> 100% HIP-Graph safe!
+    AttnFocusTable   h_attn_focus{};         // Persistent host mirror for async DMA safety
     int max_out_toks = 2048;
 
     // Optional Hybrid Concurrent CPU+GPU MoE Execution Engine + Dynamic Hot-Expert Promotion Ring
@@ -763,6 +765,7 @@ struct InferenceState {
         size_t o_pos        = sc_resv(4);
         size_t o_step       = sc_resv(4);
         size_t o_otoks      = sc_resv((size_t)max_out_toks * 4);
+        size_t o_afocus     = sc_resv(sizeof(AttnFocusTable));
         std::vector<size_t> o_pt(n_fa_layers);
         for (int i = 0; i < n_fa_layers; ++i) o_pt[i] = sc_resv((size_t)max_pages * sizeof(uint8_t *));
         size_t o_cptr       = sc_resv((size_t)std::max(1, n_gdn_layers) * sizeof(float *));
@@ -810,6 +813,7 @@ struct InferenceState {
         d_pos          = (int32_t *)sp(o_pos);
         d_step         = (int32_t *)sp(o_step);
         d_out_toks     = (int32_t *)sp(o_otoks);
+        d_attn_focus   = (AttnFocusTable *)sp(o_afocus);
 
         // WDDM-safe <=32 MiB GDN state slabs (e.g., 6 x 24.94 MiB on 27B instead of 1 x 149.6 MiB -> 0 shared spill!)
         size_t conv_b = a256((size_t)m.gdn_conv_channels * 3 * 4);
@@ -932,6 +936,16 @@ struct InferenceState {
             HIP_CHECK(hipMemsetAsync(gdn_state_slabs[i], 0, gdn_state_slab_sizes[i], stream));
         HIP_CHECK(hipMemsetAsync(d_pos, 0, 4, stream));
         HIP_CHECK(hipMemsetAsync(d_step, 0, 4, stream));
+        if (d_attn_focus) {
+            h_attn_focus = AttnFocusTable{};
+            HIP_CHECK(hipMemsetAsync(d_attn_focus, 0, sizeof(AttnFocusTable), stream));
+        }
+    }
+
+    void set_attn_focus(const AttnFocusTable & tbl) {
+        h_attn_focus = tbl;
+        if (!d_attn_focus) return;
+        HIP_CHECK(hipMemcpyAsync(d_attn_focus, &h_attn_focus, sizeof(AttnFocusTable), hipMemcpyHostToDevice, stream));
     }
 
     // Reusable Pinned Staging Buffer for Coalesced CoW KV & GDN Checkpoint DMA (+0.00 MiB GPU VRAM!)
@@ -1214,7 +1228,8 @@ static void dispatch_minicpm5_forward_pass(
         auto launch_fa128 = [&]<int G>() {
             fa_decode_splitkv_q8_128_multi_kernel<1, G, 2><<<dim3(m.n_head / G, FA_SPLIT_KV), dim3(32, 2), 0, s>>>(
                 st.d_fa_q_rot, (KVQ8HeadTok128 * const *)st.d_page_tables[il], st.d_pos,
-                st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, m.n_head, m.n_head_kv);
+                st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, m.n_head, m.n_head_kv,
+                st.d_attn_focus, il);
         };
         if      (gt128 == 4) launch_fa128.template operator()<4>();
         else if (gt128 == 2) launch_fa128.template operator()<2>();
@@ -1428,62 +1443,80 @@ static void dispatch_forward_pass(
             tic();
             int gqa = m.n_head / m.n_head_kv;
             int gt  = choose_gqa_tile(gqa, arch.max_kv_gqa_tile);
+            bool fused_fwht512  = (m.hadamard_block == 512  && (m.n_head % 2) == 0);
+            bool fused_fwht1024 = (m.hadamard_block == 1024 && (m.n_head % 4) == 0);
+            auto launch_reduce = [&]<bool ROT_V>() {
+                if (fused_fwht512) {
+                    fa_splitkv_reduce_fwht512_q8_multi_kernel<ROT_V, 1><<<dim3(m.n_head / 2, 1), dim3(32, 4), 0, s>>>(
+                        st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, st.d_fa_q, m.signs_gdn,
+                        st.d_pos, st.d_q8_gdn, m.n_head);
+                } else if (fused_fwht1024) {
+                    fa_splitkv_reduce_fwht1024_q8_multi_kernel<ROT_V, 1><<<dim3(m.n_head / 4, 1), dim3(32, 4), 0, s>>>(
+                        st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, st.d_fa_q, m.signs_gdn,
+                        st.d_pos, st.d_q8_gdn, m.n_head);
+                } else {
+                    fa_splitkv_reduce_multi_kernel<ROT_V, 1><<<dim3(m.n_head, 1), 32, 0, s>>>(
+                        st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, st.d_fa_q, st.d_pos, st.d_fa_out, m.n_head);
+                }
+            };
             if (st.kv_mode == KV_Q8_0) {
-                fa_qknorm_rope_kvstore_generic_kernel<<<m.n_head + m.n_head_kv, 256, 0, s>>>(
+                fa_qknorm_rope_kvstore_batch_kernel<0><<<dim3(m.n_head + m.n_head_kv, 1), 32, 0, s>>>(
                     st.d_fa_q, st.d_fa_k, st.d_fa_v, lw.attn_q_norm, lw.attn_k_norm, st.d_pos, st.d_fa_q_rot,
-                    (KVQ8HeadTok * const *)st.d_page_tables[fa_idx], m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
+                    st.d_page_tables[fa_idx], m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
                 auto launch_q8 = [&]<int G>() {
                     fa_decode_splitkv_q8_multi_kernel<1, G><<<dim3(m.n_head / G, FA_SPLIT_KV), dim3(32, 1), 0, s>>>(
                         st.d_fa_q_rot, (KVQ8HeadTok * const *)st.d_page_tables[fa_idx], st.d_pos,
-                        st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, m.n_head, m.n_head_kv);
+                        st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, m.n_head, m.n_head_kv,
+                        st.d_attn_focus, fa_idx);
                 };
                 if      (gt == 6) launch_q8.template operator()<6>();
                 else if (gt == 4) launch_q8.template operator()<4>();
                 else if (gt == 3) launch_q8.template operator()<3>();
                 else if (gt == 2) launch_q8.template operator()<2>();
                 else              launch_q8.template operator()<1>();
-                fa_splitkv_reduce_multi_kernel<false, 1><<<dim3(m.n_head, 1), 32, 0, s>>>(
-                    st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, st.d_fa_q, st.d_pos, st.d_fa_out, m.n_head);
+                launch_reduce.template operator()<false>();
             } else if (st.kv_mode == KV_RDNA2_K4) {
-                fa_qknorm_rope_kvstore_rdna_kernel<true><<<m.n_head + m.n_head_kv, 32, 0, s>>>(
+                fa_qknorm_rope_kvstore_batch_kernel<2><<<dim3(m.n_head + m.n_head_kv, 1), 32, 0, s>>>(
                     st.d_fa_q, st.d_fa_k, st.d_fa_v, lw.attn_q_norm, lw.attn_k_norm, st.d_pos, st.d_fa_q_rot,
                     st.d_page_tables[fa_idx], m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
                 auto launch_k4 = [&]<int G>() {
                     fa_decode_splitkv_rdna_multi_kernel<true, 1, G><<<dim3(m.n_head / G, FA_SPLIT_KV), dim3(32, 1), 0, s>>>(
                         st.d_fa_q_rot, st.d_page_tables[fa_idx], st.d_pos,
-                        st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, m.n_head, m.n_head_kv);
+                        st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, m.n_head, m.n_head_kv,
+                        st.d_attn_focus, fa_idx);
                 };
                 if      (gt == 6) launch_k4.template operator()<6>();
                 else if (gt == 4) launch_k4.template operator()<4>();
                 else if (gt == 3) launch_k4.template operator()<3>();
                 else if (gt == 2) launch_k4.template operator()<2>();
                 else              launch_k4.template operator()<1>();
-                fa_splitkv_reduce_multi_kernel<true, 1><<<dim3(m.n_head, 1), 32, 0, s>>>(
-                    st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, st.d_fa_q, st.d_pos, st.d_fa_out, m.n_head);
+                launch_reduce.template operator()<true>();
             } else {
-                fa_qknorm_rope_kvstore_rdna_kernel<false><<<m.n_head + m.n_head_kv, 32, 0, s>>>(
+                fa_qknorm_rope_kvstore_batch_kernel<1><<<dim3(m.n_head + m.n_head_kv, 1), 32, 0, s>>>(
                     st.d_fa_q, st.d_fa_k, st.d_fa_v, lw.attn_q_norm, lw.attn_k_norm, st.d_pos, st.d_fa_q_rot,
                     st.d_page_tables[fa_idx], m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
                 auto launch_k2 = [&]<int G>() {
                     fa_decode_splitkv_rdna_multi_kernel<false, 1, G><<<dim3(m.n_head / G, FA_SPLIT_KV), dim3(32, 1), 0, s>>>(
                         st.d_fa_q_rot, st.d_page_tables[fa_idx], st.d_pos,
-                        st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, m.n_head, m.n_head_kv);
+                        st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, m.n_head, m.n_head_kv,
+                        st.d_attn_focus, fa_idx);
                 };
                 if      (gt == 6) launch_k2.template operator()<6>();
                 else if (gt == 4) launch_k2.template operator()<4>();
                 else if (gt == 3) launch_k2.template operator()<3>();
                 else if (gt == 2) launch_k2.template operator()<2>();
                 else              launch_k2.template operator()<1>();
-                fa_splitkv_reduce_multi_kernel<true, 1><<<dim3(m.n_head, 1), 32, 0, s>>>(
-                    st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, st.d_fa_q, st.d_pos, st.d_fa_out, m.n_head);
+                launch_reduce.template operator()<true>();
             }
             toc(prof ? &prof->fa_us : nullptr);
             fa_idx++;
 
-            int fa_out_dim = m.n_head * m.head_dim;
-            tic();
-            dispatch_fwht_q8<true>(m, st.d_fa_out, nullptr, m.signs_gdn, nullptr, st.d_q8_gdn, fa_out_dim, 1, s);
-            toc(prof ? &prof->norm_fwht_us : nullptr);
+            if (!fused_fwht512 && !fused_fwht1024) {
+                int fa_out_dim = m.n_head * m.head_dim;
+                tic();
+                dispatch_fwht_q8<true>(m, st.d_fa_out, nullptr, m.signs_gdn, nullptr, st.d_q8_gdn, fa_out_dim, 1, s);
+                toc(prof ? &prof->norm_fwht_us : nullptr);
+            }
 
             tic();
             dispatch_rdna_gemv<GEMV_ADD_RESIDUAL>(lw.attn_output, st.d_q8_gdn, m, st.d_x, st.d_splitk_part, cu, s);
@@ -1609,16 +1642,18 @@ static void dispatch_minicpm5_prefill_chunk(
         if (arch.has_hw_fp8 && N >= 16) {
             if ((gqa % 4) == 0) {
                 batched_fa_causal_prefill_128_wmma_rdna4_kernel<4, 2><<<dim3(m.n_head / 4, (N + 31) / 32), 256, 0, s>>>(
-                    pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N);
+                    pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N,
+                    st.d_attn_focus, il);
             } else {
                 batched_fa_causal_prefill_128_wmma_rdna4_kernel<1, 4><<<dim3(m.n_head, (N + 63) / 64), 128, 0, s>>>(
-                    pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N);
+                    pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N,
+                    st.d_attn_focus, il);
             }
         } else {
-            if      (gt128 == 8) batched_fa_causal_prefill_128_gqa_kernel<8><<<dim3(m.n_head / 8, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv);
-            else if (gt128 == 4) batched_fa_causal_prefill_128_gqa_kernel<4><<<dim3(m.n_head / 4, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv);
-            else if (gt128 == 2) batched_fa_causal_prefill_128_gqa_kernel<2><<<dim3(m.n_head / 2, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv);
-            else                 batched_fa_causal_prefill_128_gqa_kernel<1><<<dim3(m.n_head,     N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv);
+            if      (gt128 == 8) batched_fa_causal_prefill_128_gqa_kernel<8><<<dim3(m.n_head / 8, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, st.d_attn_focus, il);
+            else if (gt128 == 4) batched_fa_causal_prefill_128_gqa_kernel<4><<<dim3(m.n_head / 4, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, st.d_attn_focus, il);
+            else if (gt128 == 2) batched_fa_causal_prefill_128_gqa_kernel<2><<<dim3(m.n_head / 2, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, st.d_attn_focus, il);
+            else                 batched_fa_causal_prefill_128_gqa_kernel<1><<<dim3(m.n_head,     N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_gate, (KVQ8HeadTok128 * const *)st.d_page_tables[il], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, st.d_attn_focus, il);
         }
         toc(pprof ? &pprof->fa_attn_ms : nullptr);
 
@@ -1935,20 +1970,27 @@ static void dispatch_prefill_chunk(
                 if (arch.has_hw_fp8 && N >= 16 && !df_hook) {
                     if ((gqa % 6) == 0) {
                         batched_fa_causal_prefill_wmma_rdna4_kernel<KVK, 6, 2><<<dim3(m.n_head / 6, (N + 31) / 32), 384, 0, s>>>(
-                            pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N);
+                            pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N,
+                            st.d_attn_focus, fa_idx);
+                    } else if ((gqa % 4) == 0) {
+                        batched_fa_causal_prefill_wmma_rdna4_kernel<KVK, 4, 2><<<dim3(m.n_head / 4, (N + 31) / 32), 256, 0, s>>>(
+                            pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N,
+                            st.d_attn_focus, fa_idx);
                     } else if ((gqa % 2) == 0) {
                         batched_fa_causal_prefill_wmma_rdna4_kernel<KVK, 2, 4><<<dim3(m.n_head / 2, (N + 63) / 64), 256, 0, s>>>(
-                            pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N);
+                            pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N,
+                            st.d_attn_focus, fa_idx);
                     } else {
                         batched_fa_causal_prefill_wmma_rdna4_kernel<KVK, 1, 4><<<dim3(m.n_head,     (N + 63) / 64), 128, 0, s>>>(
-                            pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N);
+                            pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, N,
+                            st.d_attn_focus, fa_idx);
                     }
                 } else {
-                    if      (gt == 6) batched_fa_causal_prefill_gqa_kernel<KVK, 6><<<dim3(m.n_head / 6, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv);
-                    else if (gt == 4) batched_fa_causal_prefill_gqa_kernel<KVK, 4><<<dim3(m.n_head / 4, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv);
-                    else if (gt == 3) batched_fa_causal_prefill_gqa_kernel<KVK, 3><<<dim3(m.n_head / 3, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv);
-                    else if (gt == 2) batched_fa_causal_prefill_gqa_kernel<KVK, 2><<<dim3(m.n_head / 2, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv);
-                    else              batched_fa_causal_prefill_gqa_kernel<KVK, 1><<<dim3(m.n_head,     N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv);
+                    if      (gt == 6) batched_fa_causal_prefill_gqa_kernel<KVK, 6><<<dim3(m.n_head / 6, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, st.d_attn_focus, fa_idx);
+                    else if (gt == 4) batched_fa_causal_prefill_gqa_kernel<KVK, 4><<<dim3(m.n_head / 4, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, st.d_attn_focus, fa_idx);
+                    else if (gt == 3) batched_fa_causal_prefill_gqa_kernel<KVK, 3><<<dim3(m.n_head / 3, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, st.d_attn_focus, fa_idx);
+                    else if (gt == 2) batched_fa_causal_prefill_gqa_kernel<KVK, 2><<<dim3(m.n_head / 2, N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, st.d_attn_focus, fa_idx);
+                    else              batched_fa_causal_prefill_gqa_kernel<KVK, 1><<<dim3(m.n_head,     N), 32, 0, s>>>(pw.d_fa_q_rot, pw.d_fa_q, st.d_page_tables[fa_idx], pos0, pw.d_fa_out, m.n_head, m.n_head_kv, st.d_attn_focus, fa_idx);
                 }
             };
             if      (st.kv_mode == KV_Q8_0)     launch_fa_pp.template operator()<0>();
@@ -2363,6 +2405,9 @@ static void capture_decode_graph(const RDNAModel & m, InferenceState & st, const
 // ============================================================================
 // Lossless MTP2 Speculative Decoding: Fused K=2 Trunk Verify + MTP Draft Step
 // ============================================================================
+// Exclusively used by the MTP speculative draft head (whose proposed tokens are
+// losslessly verified by the full trunk with st.d_attn_focus), so omitting
+// AttnFocusTable here is intentional and cannot alter sampled output distribution.
 static inline void dispatch_fa_single_tok(
         const float * d_q, const float * d_k, const float * d_v,
         const float * q_norm_w, const float * k_norm_w,
@@ -2372,9 +2417,9 @@ static inline void dispatch_fa_single_tok(
     int gqa = m.n_head / m.n_head_kv;
     int gt  = choose_gqa_tile(gqa, arch.max_kv_gqa_tile);
     if (st.kv_mode == KV_Q8_0) {
-        fa_qknorm_rope_kvstore_generic_kernel<<<m.n_head + m.n_head_kv, 256, 0, s>>>(
+        fa_qknorm_rope_kvstore_batch_kernel<0><<<dim3(m.n_head + m.n_head_kv, 1), 32, 0, s>>>(
             d_q, d_k, d_v, q_norm_w, k_norm_w, d_pos_ptr, d_q_rot,
-            (KVQ8HeadTok * const *)d_page_table, m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
+            d_page_table, m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
         auto launch_q8 = [&]<int G>() {
             fa_decode_splitkv_q8_multi_kernel<1, G><<<dim3(m.n_head / G, FA_SPLIT_KV), dim3(32, 1), 0, s>>>(
                 d_q_rot, (KVQ8HeadTok * const *)d_page_table, d_pos_ptr,
@@ -2388,7 +2433,7 @@ static inline void dispatch_fa_single_tok(
         fa_splitkv_reduce_multi_kernel<false, 1><<<dim3(m.n_head, 1), 32, 0, s>>>(
             st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, d_q, d_pos_ptr, d_out, m.n_head);
     } else if (st.kv_mode == KV_RDNA2_K4) {
-        fa_qknorm_rope_kvstore_rdna_kernel<true><<<m.n_head + m.n_head_kv, 32, 0, s>>>(
+        fa_qknorm_rope_kvstore_batch_kernel<2><<<dim3(m.n_head + m.n_head_kv, 1), 32, 0, s>>>(
             d_q, d_k, d_v, q_norm_w, k_norm_w, d_pos_ptr, d_q_rot,
             d_page_table, m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
         auto launch_k4 = [&]<int G>() {
@@ -2404,7 +2449,7 @@ static inline void dispatch_fa_single_tok(
         fa_splitkv_reduce_multi_kernel<true, 1><<<dim3(m.n_head, 1), 32, 0, s>>>(
             st.d_fa_part_m, st.d_fa_part_l, st.d_fa_part_o, d_q, d_pos_ptr, d_out, m.n_head);
     } else {
-        fa_qknorm_rope_kvstore_rdna_kernel<false><<<m.n_head + m.n_head_kv, 32, 0, s>>>(
+        fa_qknorm_rope_kvstore_batch_kernel<1><<<dim3(m.n_head + m.n_head_kv, 1), 32, 0, s>>>(
             d_q, d_k, d_v, q_norm_w, k_norm_w, d_pos_ptr, d_q_rot,
             d_page_table, m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
         auto launch_k2 = [&]<int G>() {
@@ -2423,73 +2468,81 @@ static inline void dispatch_fa_single_tok(
 }
 
 template <int K_TOK>
-static inline void dispatch_fa_multi_tok(
+static inline bool dispatch_fa_multi_tok(
         const float * d_q, const float * d_k, const float * d_v,
         const float * q_norm_w, const float * k_norm_w,
         const int32_t * d_pos0, float * d_q_rot, float * d_out,
+        Q8Blk128 * d_q8_out, int fa_idx,
         uint8_t ** d_page_table, InferenceState & st, MTPWorkspace & mw,
         const RDNAModel & m, const RDNAArchInfo & arch, hipStream_t s) {
-    int q_dim = m.n_head * 512, kv_dim = m.n_head_kv * 256, fa_out_dim = m.n_head * 256;
     int gqa = m.n_head / m.n_head_kv;
     int gt  = choose_gqa_tile(gqa, arch.max_kv_gqa_tile);
-    if (st.kv_mode == KV_Q8_0) {
-        for (int b = 0; b < K_TOK; ++b) {
-            fa_qknorm_rope_kvstore_generic_kernel<<<m.n_head + m.n_head_kv, 256, 0, s>>>(
-                d_q + (size_t)b * q_dim, d_k + (size_t)b * kv_dim, d_v + (size_t)b * kv_dim,
-                q_norm_w, k_norm_w, d_pos0 + b, d_q_rot + (size_t)b * fa_out_dim,
-                (KVQ8HeadTok * const *)d_page_table, m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
+    bool fused_fwht512  = (d_q8_out != nullptr && m.hadamard_block == 512  && (m.n_head % 2) == 0);
+    bool fused_fwht1024 = (d_q8_out != nullptr && m.hadamard_block == 1024 && (m.n_head % 4) == 0);
+    auto launch_reduce = [&]<bool ROT_V>() {
+        if (fused_fwht512) {
+            fa_splitkv_reduce_fwht512_q8_multi_kernel<ROT_V, K_TOK><<<dim3(m.n_head / 2, K_TOK), dim3(32, 4), 0, s>>>(
+                mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, d_q, m.signs_gdn,
+                d_pos0, d_q8_out, m.n_head);
+        } else if (fused_fwht1024) {
+            fa_splitkv_reduce_fwht1024_q8_multi_kernel<ROT_V, K_TOK><<<dim3(m.n_head / 4, K_TOK), dim3(32, 4), 0, s>>>(
+                mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, d_q, m.signs_gdn,
+                d_pos0, d_q8_out, m.n_head);
+        } else {
+            fa_splitkv_reduce_multi_kernel<ROT_V, K_TOK><<<dim3(m.n_head, K_TOK), 32, 0, s>>>(
+                mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, d_q, d_pos0, d_out, m.n_head);
         }
+    };
+    if (st.kv_mode == KV_Q8_0) {
+        fa_qknorm_rope_kvstore_batch_kernel<0><<<dim3(m.n_head + m.n_head_kv, K_TOK), 32, 0, s>>>(
+            d_q, d_k, d_v, q_norm_w, k_norm_w, d_pos0, d_q_rot,
+            d_page_table, m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
         auto launch_q8 = [&]<int G>() {
             fa_decode_splitkv_q8_multi_kernel<K_TOK, G><<<dim3(m.n_head / G, FA_SPLIT_KV), dim3(32, K_TOK), 0, s>>>(
                 d_q_rot, (KVQ8HeadTok * const *)d_page_table, d_pos0,
-                mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, m.n_head, m.n_head_kv);
+                mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, m.n_head, m.n_head_kv,
+                st.d_attn_focus, fa_idx);
         };
         if      (gt == 6) launch_q8.template operator()<6>();
         else if (gt == 4) launch_q8.template operator()<4>();
         else if (gt == 3) launch_q8.template operator()<3>();
         else if (gt == 2) launch_q8.template operator()<2>();
         else              launch_q8.template operator()<1>();
-        fa_splitkv_reduce_multi_kernel<false, K_TOK><<<dim3(m.n_head, K_TOK), 32, 0, s>>>(
-            mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, d_q, d_pos0, d_out, m.n_head);
+        launch_reduce.template operator()<false>();
     } else if (st.kv_mode == KV_RDNA2_K4) {
-        for (int b = 0; b < K_TOK; ++b) {
-            fa_qknorm_rope_kvstore_rdna_kernel<true><<<m.n_head + m.n_head_kv, 32, 0, s>>>(
-                d_q + (size_t)b * q_dim, d_k + (size_t)b * kv_dim, d_v + (size_t)b * kv_dim,
-                q_norm_w, k_norm_w, d_pos0 + b, d_q_rot + (size_t)b * fa_out_dim,
-                d_page_table, m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
-        }
+        fa_qknorm_rope_kvstore_batch_kernel<2><<<dim3(m.n_head + m.n_head_kv, K_TOK), 32, 0, s>>>(
+            d_q, d_k, d_v, q_norm_w, k_norm_w, d_pos0, d_q_rot,
+            d_page_table, m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
         auto launch_k4 = [&]<int G>() {
             fa_decode_splitkv_rdna_multi_kernel<true, K_TOK, G><<<dim3(m.n_head / G, FA_SPLIT_KV), dim3(32, K_TOK), 0, s>>>(
                 d_q_rot, d_page_table, d_pos0,
-                mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, m.n_head, m.n_head_kv);
+                mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, m.n_head, m.n_head_kv,
+                st.d_attn_focus, fa_idx);
         };
         if      (gt == 6) launch_k4.template operator()<6>();
         else if (gt == 4) launch_k4.template operator()<4>();
         else if (gt == 3) launch_k4.template operator()<3>();
         else if (gt == 2) launch_k4.template operator()<2>();
         else              launch_k4.template operator()<1>();
-        fa_splitkv_reduce_multi_kernel<true, K_TOK><<<dim3(m.n_head, K_TOK), 32, 0, s>>>(
-            mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, d_q, d_pos0, d_out, m.n_head);
+        launch_reduce.template operator()<true>();
     } else {
-        for (int b = 0; b < K_TOK; ++b) {
-            fa_qknorm_rope_kvstore_rdna_kernel<false><<<m.n_head + m.n_head_kv, 32, 0, s>>>(
-                d_q + (size_t)b * q_dim, d_k + (size_t)b * kv_dim, d_v + (size_t)b * kv_dim,
-                q_norm_w, k_norm_w, d_pos0 + b, d_q_rot + (size_t)b * fa_out_dim,
-                d_page_table, m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
-        }
+        fa_qknorm_rope_kvstore_batch_kernel<1><<<dim3(m.n_head + m.n_head_kv, K_TOK), 32, 0, s>>>(
+            d_q, d_k, d_v, q_norm_w, k_norm_w, d_pos0, d_q_rot,
+            d_page_table, m.n_head, m.n_head_kv, m.rope_freq_base, m.rms_eps);
         auto launch_k2 = [&]<int G>() {
             fa_decode_splitkv_rdna_multi_kernel<false, K_TOK, G><<<dim3(m.n_head / G, FA_SPLIT_KV), dim3(32, K_TOK), 0, s>>>(
                 d_q_rot, d_page_table, d_pos0,
-                mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, m.n_head, m.n_head_kv);
+                mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, m.n_head, m.n_head_kv,
+                st.d_attn_focus, fa_idx);
         };
         if      (gt == 6) launch_k2.template operator()<6>();
         else if (gt == 4) launch_k2.template operator()<4>();
         else if (gt == 3) launch_k2.template operator()<3>();
         else if (gt == 2) launch_k2.template operator()<2>();
         else              launch_k2.template operator()<1>();
-        fa_splitkv_reduce_multi_kernel<true, K_TOK><<<dim3(m.n_head, K_TOK), 32, 0, s>>>(
-            mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, d_q, d_pos0, d_out, m.n_head);
+        launch_reduce.template operator()<true>();
     }
+    return fused_fwht512 || fused_fwht1024;
 }
 
 static void dispatch_trunk_k2_verify(
@@ -2564,12 +2617,15 @@ static void dispatch_trunk_k2_verify(
                                                   mw.d_fa_v2, mw.d_fa_v2 + kv_dim, mw.d_splitk0, mw.d_splitk1, cu, s);
             }
 
-            dispatch_fa_multi_tok<2>(mw.d_fa_q2, mw.d_fa_k2, mw.d_fa_v2, lw.attn_q_norm, lw.attn_k_norm,
-                                     mw.d_pos2, mw.d_fa_q_rot2, mw.d_fa_out2,
-                                     st.d_page_tables[fa_idx], st, mw, m, arch, s);
+            bool fa_fused = dispatch_fa_multi_tok<2>(mw.d_fa_q2, mw.d_fa_k2, mw.d_fa_v2, lw.attn_q_norm, lw.attn_k_norm,
+                                                     mw.d_pos2, mw.d_fa_q_rot2, mw.d_fa_out2,
+                                                     mw.d_q8_gdn2, fa_idx,
+                                                     st.d_page_tables[fa_idx], st, mw, m, arch, s);
             fa_idx++;
 
-            dispatch_fwht_q8<true>(m, mw.d_fa_out2, nullptr, m.signs_gdn, nullptr, mw.d_q8_gdn2, fa_out_dim, 2, s);
+            if (!fa_fused) {
+                dispatch_fwht_q8<true>(m, mw.d_fa_out2, nullptr, m.signs_gdn, nullptr, mw.d_q8_gdn2, fa_out_dim, 2, s);
+            }
             dispatch_rdna_gemv_k2<GEMV_ADD_RESIDUAL>(lw.attn_output, mw.d_q8_gdn2, mw.d_q8_gdn2 + q8g_stride, m,
                                                      mw.d_x2, mw.d_x2 + m.n_embd, mw.d_splitk0, mw.d_splitk1, cu, s);
         }
@@ -2781,7 +2837,8 @@ static void dispatch_minicpm5_trunk_k3_verify(
         auto launch_fa128_k3 = [&]<int G>() {
             fa_decode_splitkv_q8_128_multi_kernel<3, G, 2><<<dim3(m.n_head / G, FA_SPLIT_KV), dim3(32, 6), 0, s>>>(
                 mw.d_fa_q_rot2, (KVQ8HeadTok128 * const *)st.d_page_tables[il], mw.d_pos2,
-                mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, m.n_head, m.n_head_kv);
+                mw.d_fa_part_m3, mw.d_fa_part_l3, mw.d_fa_part_o3, m.n_head, m.n_head_kv,
+                st.d_attn_focus, il);
         };
         if      (gt128 == 4) launch_fa128_k3.template operator()<4>();
         else if (gt128 == 2) launch_fa128_k3.template operator()<2>();
@@ -2957,12 +3014,15 @@ static void dispatch_trunk_k3_verify(
                     mw.d_fa_v2, mw.d_fa_v2 + kv_dim, mw.d_fa_v2 + 2 * kv_dim, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
             }
 
-            dispatch_fa_multi_tok<3>(mw.d_fa_q2, mw.d_fa_k2, mw.d_fa_v2, lw.attn_q_norm, lw.attn_k_norm,
-                                     mw.d_pos2, mw.d_fa_q_rot2, mw.d_fa_out2,
-                                     st.d_page_tables[fa_idx], st, mw, m, arch, s);
+            bool fa_fused = dispatch_fa_multi_tok<3>(mw.d_fa_q2, mw.d_fa_k2, mw.d_fa_v2, lw.attn_q_norm, lw.attn_k_norm,
+                                                     mw.d_pos2, mw.d_fa_q_rot2, mw.d_fa_out2,
+                                                     mw.d_q8_gdn2, fa_idx,
+                                                     st.d_page_tables[fa_idx], st, mw, m, arch, s);
             fa_idx++;
 
-            dispatch_fwht_q8<true>(m, mw.d_fa_out2, nullptr, m.signs_gdn, nullptr, mw.d_q8_gdn2, fa_out_dim, 3, s);
+            if (!fa_fused) {
+                dispatch_fwht_q8<true>(m, mw.d_fa_out2, nullptr, m.signs_gdn, nullptr, mw.d_q8_gdn2, fa_out_dim, 3, s);
+            }
             dispatch_rdna_gemv_k3<GEMV_ADD_RESIDUAL>(lw.attn_output, mw.d_q8_gdn2, mw.d_q8_gdn2 + q8g_stride, mw.d_q8_gdn2 + 2 * q8g_stride, m,
                 mw.d_x2, mw.d_x2 + m.n_embd, mw.d_x2 + 2 * m.n_embd, mw.d_splitk0, mw.d_splitk1, mw.d_splitk2, cu, s);
         }
@@ -6045,6 +6105,279 @@ static bool run_unit_tests(const RDNAArchInfo & arch) {
         printf("  [G1 Auto-dGPU vs iGPU/APU/Dual-dGPU/Strict/NoBin] policy=%s  %s\n",
                ok_g1 ? "OK" : "FAIL", ok_g1 ? "PASS" : "FAIL");
         if (!ok_g1) return false;
+    }
+
+    // ---- Test H1: Attention Optimizations (Fused Reduce+FWHT512/1024->Q8, 32-thr Q8 KVStore, 9B GQA=4 INT8 WMMA) + PASTA AttnFocusTable ----
+    {
+        printf("\n=== Attention Opts (Fused Reduce+FWHT, 9B GQA=4 INT8 WMMA) + PASTA AttnFocusTable Unit Test ===\n");
+        const int nh = 8, nkv = 2, gqa = 4, D = 256;
+        const int q_dim = nh * 2 * D, kv_dim = nkv * D, out_dim = nh * D;
+        const int N_SEQ = 96;
+        const int n_pages = (N_SEQ + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+        const size_t pg_bytes = (size_t)2 * nkv * KV_PAGE_SIZE * sizeof(KVQ8HeadTok);
+        const float freq_b = 10000000.0f, eps_t = 1e-6f;
+        srand(20261213);
+        auto rff = []() { return ((float)(rand() % 2001) / 1000.0f - 1.0f) * 0.35f; };
+
+        std::vector<float> h_qn(D), h_kn(D), h_signs(out_dim);
+        for (int i = 0; i < D; ++i) { h_qn[i] = 0.9f + 0.2f * fabsf(rff()); h_kn[i] = 0.9f + 0.2f * fabsf(rff()); }
+        for (int i = 0; i < out_dim; ++i) h_signs[i] = (rand() & 1) ? 1.0f : -1.0f;
+
+        std::vector<float> h_q((size_t)N_SEQ * q_dim), h_k((size_t)N_SEQ * kv_dim), h_v((size_t)N_SEQ * kv_dim);
+        for (int t = 0; t < N_SEQ; ++t) {
+            for (int h = 0; h < nh; ++h) {
+                for (int d = 0; d < D; ++d) {
+                    h_q[((size_t)t * nh + h) * 512 + d]       = rff();
+                    h_q[((size_t)t * nh + h) * 512 + D + d]   = 1.5f; // positive gate so sigmoid(~0.82) preserves sign
+                }
+            }
+            for (int h = 0; h < nkv; ++h) {
+                for (int d = 0; d < D; ++d) {
+                    h_k[((size_t)t * nkv + h) * D + d] = rff();
+                    // Span [4, 20) carries +0.5 mean V; later tokens [20, 96) carry -0.5 mean V -> clean focus signal!
+                    float v_bias = (t >= 4 && t < 20) ? 0.5f : -0.5f;
+                    h_v[((size_t)t * nkv + h) * D + d] = v_bias + 0.1f * rff();
+                }
+            }
+        }
+
+        float *d_qn, *d_kn, *d_signs, *d_q, *d_k, *d_v, *d_qrot_a, *d_qrot_b;
+        float *d_out_pp0, *d_out_pp_dis, *d_out_pp_inact, *d_out_pp_foc, *d_out_gqa_foc, *d_out_dec0, *d_out_dec_foc;
+        float *d_pm, *d_pl, *d_po;
+        Q8Blk128 *d_q8_ref, *d_q8_f1, *d_q8_f3;
+        int32_t *d_pos;
+        uint8_t *d_pg_a, *d_pg_b;
+        uint8_t **d_pt_a, **d_pt_b;
+        AttnFocusTable *d_foc;
+
+        HIP_CHECK(hipMalloc(&d_qn, D * 4)); HIP_CHECK(hipMalloc(&d_kn, D * 4)); HIP_CHECK(hipMalloc(&d_signs, out_dim * 4));
+        HIP_CHECK(hipMalloc(&d_q, (size_t)N_SEQ * q_dim * 4));
+        HIP_CHECK(hipMalloc(&d_k, (size_t)N_SEQ * kv_dim * 4));
+        HIP_CHECK(hipMalloc(&d_v, (size_t)N_SEQ * kv_dim * 4));
+        HIP_CHECK(hipMalloc(&d_qrot_a, (size_t)N_SEQ * out_dim * 4));
+        HIP_CHECK(hipMalloc(&d_qrot_b, (size_t)N_SEQ * out_dim * 4));
+        HIP_CHECK(hipMalloc(&d_out_pp0,      (size_t)N_SEQ * out_dim * 4));
+        HIP_CHECK(hipMalloc(&d_out_pp_dis,   (size_t)N_SEQ * out_dim * 4));
+        HIP_CHECK(hipMalloc(&d_out_pp_inact, (size_t)N_SEQ * out_dim * 4));
+        HIP_CHECK(hipMalloc(&d_out_pp_foc,   (size_t)N_SEQ * out_dim * 4));
+        HIP_CHECK(hipMalloc(&d_out_gqa_foc,  (size_t)N_SEQ * out_dim * 4));
+        HIP_CHECK(hipMalloc(&d_out_dec0,     3 * (size_t)out_dim * 4));
+        HIP_CHECK(hipMalloc(&d_out_dec_foc,  3 * (size_t)out_dim * 4));
+        HIP_CHECK(hipMalloc(&d_pm, 3 * (size_t)nh * FA_SPLIT_KV * 4));
+        HIP_CHECK(hipMalloc(&d_pl, 3 * (size_t)nh * FA_SPLIT_KV * 4));
+        HIP_CHECK(hipMalloc(&d_po, 3 * (size_t)nh * FA_SPLIT_KV * D * 4));
+        HIP_CHECK(hipMalloc(&d_q8_ref, 3 * (size_t)(out_dim / 128) * sizeof(Q8Blk128)));
+        HIP_CHECK(hipMalloc(&d_q8_f1,  3 * (size_t)(out_dim / 128) * sizeof(Q8Blk128)));
+        HIP_CHECK(hipMalloc(&d_q8_f3,  3 * (size_t)(out_dim / 128) * sizeof(Q8Blk128)));
+        HIP_CHECK(hipMalloc(&d_pos, 4 * sizeof(int32_t)));
+        HIP_CHECK(hipMalloc(&d_pg_a, (size_t)n_pages * pg_bytes));
+        HIP_CHECK(hipMalloc(&d_pg_b, (size_t)n_pages * pg_bytes));
+        HIP_CHECK(hipMemset(d_pg_a, 0, (size_t)n_pages * pg_bytes));
+        HIP_CHECK(hipMemset(d_pg_b, 0, (size_t)n_pages * pg_bytes));
+        std::vector<uint8_t *> h_pta(n_pages), h_ptb(n_pages);
+        for (int p = 0; p < n_pages; ++p) { h_pta[p] = d_pg_a + (size_t)p * pg_bytes; h_ptb[p] = d_pg_b + (size_t)p * pg_bytes; }
+        HIP_CHECK(hipMalloc(&d_pt_a, (size_t)n_pages * sizeof(uint8_t *)));
+        HIP_CHECK(hipMalloc(&d_pt_b, (size_t)n_pages * sizeof(uint8_t *)));
+        HIP_CHECK(hipMemcpy(d_pt_a, h_pta.data(), (size_t)n_pages * sizeof(uint8_t *), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_pt_b, h_ptb.data(), (size_t)n_pages * sizeof(uint8_t *), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMalloc(&d_foc, sizeof(AttnFocusTable)));
+
+        HIP_CHECK(hipMemcpy(d_qn, h_qn.data(), D * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_kn, h_kn.data(), D * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_signs, h_signs.data(), out_dim * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_q, h_q.data(), h_q.size() * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_k, h_k.data(), h_k.size() * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_v, h_v.data(), h_v.size() * 4, hipMemcpyHostToDevice));
+
+        // 1. 0-ULP parity: fa_qknorm_rope_kvstore_batch_kernel<0> vs batched_fa_qknorm_rope_kvstore_kernel<0>
+        batched_fa_qknorm_rope_kvstore_kernel<0><<<dim3(nh + nkv, N_SEQ), 32>>>(
+            d_q, d_k, d_v, d_qn, d_kn, 0, d_qrot_a, d_pt_a, nh, nkv, freq_b, eps_t);
+        int32_t zero_i = 0;
+        HIP_CHECK(hipMemcpy(d_pos, &zero_i, 4, hipMemcpyHostToDevice));
+        fa_qknorm_rope_kvstore_batch_kernel<0><<<dim3(nh + nkv, N_SEQ), 32>>>(
+            d_q, d_k, d_v, d_qn, d_kn, d_pos, d_qrot_b, d_pt_b, nh, nkv, freq_b, eps_t);
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<uint8_t> h_pga((size_t)n_pages * pg_bytes), h_pgb((size_t)n_pages * pg_bytes);
+        std::vector<float> h_qra((size_t)N_SEQ * out_dim), h_qrb((size_t)N_SEQ * out_dim);
+        HIP_CHECK(hipMemcpy(h_pga.data(), d_pg_a, h_pga.size(), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_pgb.data(), d_pg_b, h_pgb.size(), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_qra.data(), d_qrot_a, h_qra.size() * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_qrb.data(), d_qrot_b, h_qrb.size() * 4, hipMemcpyDeviceToHost));
+        size_t kvstore_diffs = (memcmp(h_pga.data(), h_pgb.data(), h_pga.size()) != 0) +
+                               (memcmp(h_qra.data(), h_qrb.data(), h_qra.size() * 4) != 0);
+        printf("  [H1a 32-thr Q8 KVStore Batch vs Prefill] diffs=%zu  %s\n", kvstore_diffs, kvstore_diffs == 0 ? "PASS" : "FAIL");
+        if (kvstore_diffs != 0) return false;
+
+        // 2. Fused 4-Warp Reduce + FWHT-512/1024 -> Q8Blk128 parity & 0-ULP K1==K3 (both n_sp==1 & n_sp>1)
+        auto dequant_q8 = [](const std::vector<Q8Blk128> & q8, std::vector<float> & out_f) {
+            out_f.resize(q8.size() * 128);
+            for (size_t b = 0; b < q8.size(); ++b) {
+                for (int sb = 0; sb < 4; ++sb) {
+                    __half d_h = __low2half(q8[b].ds[sb]);
+                    float d = __half2float(d_h);
+                    for (int w = 0; w < 8; ++w) {
+                        int32_t qw = q8[b].q[sb * 8 + w];
+                        for (int k = 0; k < 4; ++k) {
+                            int8_t v = (int8_t)((qw >> (8 * k)) & 0xFF);
+                            out_f[b * 128 + sb * 32 + w * 4 + k] = (float)v * d;
+                        }
+                    }
+                }
+            }
+        };
+        const int test_p0[2] = { 7, 92 };
+        int q8_per_tok = out_dim / 128;
+        for (int ti = 0; ti < 2; ++ti) {
+            int p0 = test_p0[ti];
+            int32_t pv3[3] = { p0, p0 + 1, p0 + 2 };
+            HIP_CHECK(hipMemcpy(d_pos, pv3, 12, hipMemcpyHostToDevice));
+            fa_decode_splitkv_q8_multi_kernel<3, gqa><<<dim3(nh / gqa, FA_SPLIT_KV), dim3(32, 3)>>>(
+                d_qrot_a + (size_t)p0 * out_dim, (KVQ8HeadTok * const *)d_pt_a, d_pos, d_pm, d_pl, d_po, nh, nkv);
+            // Reference: separate reduce + fwht512
+            fa_splitkv_reduce_multi_kernel<false, 3><<<dim3(nh, 3), 32>>>(
+                d_pm, d_pl, d_po, d_q + (size_t)p0 * q_dim, d_pos, d_out_dec0, nh);
+            rmsnorm_fwht512_q8_batched_kernel<true><<<dim3(out_dim / 512, 3), 128>>>(
+                d_out_dec0, nullptr, d_signs, nullptr, d_q8_ref, out_dim);
+            // Fused K=3 FWHT-512
+            fa_splitkv_reduce_fwht512_q8_multi_kernel<false, 3><<<dim3(nh / 2, 3), dim3(32, 4)>>>(
+                d_pm, d_pl, d_po, d_q + (size_t)p0 * q_dim, d_signs, d_pos, d_q8_f3, nh);
+            // Fused K=1 x 3 sequential (must be 0-ULP bit-identical to K=3!)
+            for (int b = 0; b < 3; ++b) {
+                fa_decode_splitkv_q8_multi_kernel<1, gqa><<<dim3(nh / gqa, FA_SPLIT_KV), dim3(32, 1)>>>(
+                    d_qrot_a + (size_t)(p0 + b) * out_dim, (KVQ8HeadTok * const *)d_pt_a, d_pos + b, d_pm, d_pl, d_po, nh, nkv);
+                fa_splitkv_reduce_fwht512_q8_multi_kernel<false, 1><<<dim3(nh / 2, 1), dim3(32, 4)>>>(
+                    d_pm, d_pl, d_po, d_q + (size_t)(p0 + b) * q_dim, d_signs, d_pos + b, d_q8_f1 + (size_t)b * q8_per_tok, nh);
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+            std::vector<Q8Blk128> h_qr(3 * q8_per_tok), h_q1(3 * q8_per_tok), h_q3(3 * q8_per_tok);
+            HIP_CHECK(hipMemcpy(h_qr.data(), d_q8_ref, h_qr.size() * sizeof(Q8Blk128), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_q1.data(), d_q8_f1,  h_q1.size() * sizeof(Q8Blk128), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_q3.data(), d_q8_f3,  h_q3.size() * sizeof(Q8Blk128), hipMemcpyDeviceToHost));
+            size_t k13_bdiff = (memcmp(h_q1.data(), h_q3.data(), h_q1.size() * sizeof(Q8Blk128)) != 0) ? 1 : 0;
+            std::vector<float> fr, f3;
+            dequant_q8(h_qr, fr); dequant_q8(h_q3, f3);
+            double nd = 0, nr = 0;
+            for (size_t i = 0; i < fr.size(); ++i) { double d = (double)f3[i] - (double)fr[i]; nd += d * d; nr += (double)fr[i] * (double)fr[i]; }
+            double rel512 = sqrt(nd / (nr + 1e-12));
+
+            // Also test FWHT-1024 fused path (K=3 vs separate + K1==K3)
+            fa_decode_splitkv_q8_multi_kernel<3, gqa><<<dim3(nh / gqa, FA_SPLIT_KV), dim3(32, 3)>>>(
+                d_qrot_a + (size_t)p0 * out_dim, (KVQ8HeadTok * const *)d_pt_a, d_pos, d_pm, d_pl, d_po, nh, nkv);
+            rmsnorm_fwht1024_q8_batched_kernel<true><<<dim3(out_dim / 1024, 3), 128>>>(
+                d_out_dec0, nullptr, d_signs, nullptr, d_q8_ref, out_dim);
+            fa_splitkv_reduce_fwht1024_q8_multi_kernel<false, 3><<<dim3(nh / 4, 3), dim3(32, 4)>>>(
+                d_pm, d_pl, d_po, d_q + (size_t)p0 * q_dim, d_signs, d_pos, d_q8_f3, nh);
+            for (int b = 0; b < 3; ++b) {
+                fa_decode_splitkv_q8_multi_kernel<1, gqa><<<dim3(nh / gqa, FA_SPLIT_KV), dim3(32, 1)>>>(
+                    d_qrot_a + (size_t)(p0 + b) * out_dim, (KVQ8HeadTok * const *)d_pt_a, d_pos + b, d_pm, d_pl, d_po, nh, nkv);
+                fa_splitkv_reduce_fwht1024_q8_multi_kernel<false, 1><<<dim3(nh / 4, 1), dim3(32, 4)>>>(
+                    d_pm, d_pl, d_po, d_q + (size_t)(p0 + b) * q_dim, d_signs, d_pos + b, d_q8_f1 + (size_t)b * q8_per_tok, nh);
+            }
+            HIP_CHECK(hipDeviceSynchronize());
+            HIP_CHECK(hipMemcpy(h_qr.data(), d_q8_ref, h_qr.size() * sizeof(Q8Blk128), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_q1.data(), d_q8_f1,  h_q1.size() * sizeof(Q8Blk128), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_q3.data(), d_q8_f3,  h_q3.size() * sizeof(Q8Blk128), hipMemcpyDeviceToHost));
+            size_t k13_1024 = (memcmp(h_q1.data(), h_q3.data(), h_q1.size() * sizeof(Q8Blk128)) != 0) ? 1 : 0;
+            dequant_q8(h_qr, fr); dequant_q8(h_q3, f3);
+            nd = 0; nr = 0;
+            for (size_t i = 0; i < fr.size(); ++i) { double d = (double)f3[i] - (double)fr[i]; nd += d * d; nr += (double)fr[i] * (double)fr[i]; }
+            double rel1024 = sqrt(nd / (nr + 1e-12));
+            bool ok_rf = (k13_bdiff == 0 && k13_1024 == 0 && rel512 < 1e-3 && rel1024 < 1e-3);
+            printf("  [H1b Fused Reduce+FWHT512/1024 pos0=%2d] rel512=%.2e (K1==K3:%zu) | rel1024=%.2e (K1==K3:%zu)  %s\n",
+                   p0, rel512, k13_bdiff, rel1024, k13_1024, ok_rf ? "PASS" : "FAIL");
+            if (!ok_rf) return false;
+        }
+
+        // 3. PASTA AttnFocusTable GPU Invariants (9B GQA=4 INT8 WMMA Prefill + GQA Prefill + Decode K1/K3)
+        AttnFocusTable tbl_dis{};
+        AttnFocusTable tbl_act{};
+        constexpr float LOG2E = 1.4426950408889634f;
+        tbl_act.n_spans = 1;
+        tbl_act.layer_mask_lo = 0b11111100u; // active on fa_idx 2..7, inactive on fa_idx 0,1
+        tbl_act.layer_mask_hi = 0u;
+        tbl_act.len_comp_gamma_ln = 0.25f;
+        tbl_act.ref_len = 32.0f;
+        tbl_act.max_boost_log2 = 3.0f * LOG2E;
+        tbl_act.spans[0] = { 4, 20, 2.0f * LOG2E, 0.0f };
+
+        auto run_pp = [&](float * dst, const AttnFocusTable * fp, int lidx) {
+            if (arch.has_hw_fp8) {
+                batched_fa_causal_prefill_wmma_rdna4_kernel<0, 4, 2><<<dim3(nh / 4, (N_SEQ + 31) / 32), 256>>>(
+                    d_qrot_a, d_q, d_pt_a, 0, dst, nh, nkv, N_SEQ, fp, lidx);
+            } else {
+                batched_fa_causal_prefill_gqa_kernel<0, 4><<<dim3(nh / 4, N_SEQ), 32>>>(
+                    d_qrot_a, d_q, d_pt_a, 0, dst, nh, nkv, fp, lidx);
+            }
+        };
+        run_pp(d_out_pp0, nullptr, 2);
+        HIP_CHECK(hipMemcpy(d_foc, &tbl_dis, sizeof(AttnFocusTable), hipMemcpyHostToDevice));
+        run_pp(d_out_pp_dis, d_foc, 2);
+        HIP_CHECK(hipMemcpy(d_foc, &tbl_act, sizeof(AttnFocusTable), hipMemcpyHostToDevice));
+        run_pp(d_out_pp_inact, d_foc, 0); // fa_idx=0 is masked OFF!
+        run_pp(d_out_pp_foc,   d_foc, 2); // fa_idx=2 is ACTIVE!
+        batched_fa_causal_prefill_gqa_kernel<0, 4><<<dim3(nh / 4, N_SEQ), 32>>>(
+            d_qrot_a, d_q, d_pt_a, 0, d_out_gqa_foc, nh, nkv, d_foc, 2);
+
+        // Decode at pos0 = 93 (K=3 -> positions 93, 94, 95): baseline vs active focus!
+        int32_t dec_p[3] = { 93, 94, 95 };
+        HIP_CHECK(hipMemcpy(d_pos, dec_p, 12, hipMemcpyHostToDevice));
+        fa_decode_splitkv_q8_multi_kernel<3, gqa><<<dim3(nh / gqa, FA_SPLIT_KV), dim3(32, 3)>>>(
+            d_qrot_a + 93ULL * out_dim, (KVQ8HeadTok * const *)d_pt_a, d_pos, d_pm, d_pl, d_po, nh, nkv, nullptr, 2);
+        fa_splitkv_reduce_multi_kernel<false, 3><<<dim3(nh, 3), 32>>>(
+            d_pm, d_pl, d_po, d_q + 93ULL * q_dim, d_pos, d_out_dec0, nh);
+        fa_decode_splitkv_q8_multi_kernel<3, gqa><<<dim3(nh / gqa, FA_SPLIT_KV), dim3(32, 3)>>>(
+            d_qrot_a + 93ULL * out_dim, (KVQ8HeadTok * const *)d_pt_a, d_pos, d_pm, d_pl, d_po, nh, nkv, d_foc, 2);
+        fa_splitkv_reduce_multi_kernel<false, 3><<<dim3(nh, 3), 32>>>(
+            d_pm, d_pl, d_po, d_q + 93ULL * q_dim, d_pos, d_out_dec_foc, nh);
+        HIP_CHECK(hipDeviceSynchronize());
+
+        std::vector<float> h_pp0((size_t)N_SEQ * out_dim), h_pp_dis((size_t)N_SEQ * out_dim),
+                           h_pp_inact((size_t)N_SEQ * out_dim), h_pp_foc((size_t)N_SEQ * out_dim),
+                           h_gqa_foc((size_t)N_SEQ * out_dim), h_d0(3 * out_dim), h_df(3 * out_dim);
+        HIP_CHECK(hipMemcpy(h_pp0.data(),      d_out_pp0,      h_pp0.size() * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_pp_dis.data(),   d_out_pp_dis,   h_pp_dis.size() * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_pp_inact.data(), d_out_pp_inact, h_pp_inact.size() * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_pp_foc.data(),   d_out_pp_foc,   h_pp_foc.size() * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_gqa_foc.data(),  d_out_gqa_foc,  h_gqa_foc.size() * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_d0.data(),       d_out_dec0,     h_d0.size() * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_df.data(),       d_out_dec_foc,  h_df.size() * 4, hipMemcpyDeviceToHost));
+
+        size_t dis_diff   = (memcmp(h_pp0.data(), h_pp_dis.data(),   h_pp0.size() * 4) != 0) ? 1 : 0;
+        size_t inact_diff = (memcmp(h_pp0.data(), h_pp_inact.data(), h_pp0.size() * 4) != 0) ? 1 : 0;
+        // System Prompt prefix [0..19] (q_pos < span.end=20) MUST be 0-ULP bit-identical!
+        size_t sys_prefix_diff = (memcmp(h_pp0.data(), h_pp_foc.data(), 20ULL * out_dim * 4) != 0) ? 1 : 0;
+        // Post-system tokens [93..95] must shift strongly positive toward +0.5 span V!
+        double m0 = 0, mf = 0;
+        for (size_t i = 0; i < h_d0.size(); ++i) { m0 += h_d0[i]; mf += h_df[i]; }
+        m0 /= (double)h_d0.size(); mf /= (double)h_df.size();
+        // Prefill WMMA (with active focus+gamma) vs Decode K=3 (with active focus+gamma) at [93..95]!
+        double nd_f = 0, nr_f = 0, nd_gqa = 0;
+        for (size_t i = 0; i < h_df.size(); ++i) {
+            double pf = h_pp_foc[93ULL * out_dim + i];
+            double pg = h_gqa_foc[93ULL * out_dim + i];
+            double dfv = h_df[i];
+            nd_f += (pf - dfv) * (pf - dfv);
+            nd_gqa += (pg - dfv) * (pg - dfv);
+            nr_f += dfv * dfv;
+        }
+        double rel_pp_dec_foc = sqrt(nd_f / (nr_f + 1e-12));
+        double rel_gqa_dec_foc = sqrt(nd_gqa / (nr_f + 1e-12));
+        bool ok_h1c = (dis_diff == 0 && inact_diff == 0 && sys_prefix_diff == 0 &&
+                       (mf - m0) > 0.15 && rel_pp_dec_foc < 0.005 && rel_gqa_dec_foc < 1e-4);
+        printf("  [H1c PASTA Focus+9B-GQA4] dis=%zu inact=%zu sys_invar=%zu | shift=%+.3f (%.3f->%.3f) | pp_vs_dec=%.5f gqa_vs_dec=%.2e  %s\n",
+               dis_diff, inact_diff, sys_prefix_diff, mf - m0, m0, mf, rel_pp_dec_foc, rel_gqa_dec_foc, ok_h1c ? "PASS" : "FAIL");
+        if (!ok_h1c) return false;
+
+        HIP_CHECK(hipFree(d_qn)); HIP_CHECK(hipFree(d_kn)); HIP_CHECK(hipFree(d_signs));
+        HIP_CHECK(hipFree(d_q)); HIP_CHECK(hipFree(d_k)); HIP_CHECK(hipFree(d_v));
+        HIP_CHECK(hipFree(d_qrot_a)); HIP_CHECK(hipFree(d_qrot_b));
+        HIP_CHECK(hipFree(d_out_pp0)); HIP_CHECK(hipFree(d_out_pp_dis)); HIP_CHECK(hipFree(d_out_pp_inact));
+        HIP_CHECK(hipFree(d_out_pp_foc)); HIP_CHECK(hipFree(d_out_gqa_foc));
+        HIP_CHECK(hipFree(d_out_dec0)); HIP_CHECK(hipFree(d_out_dec_foc));
+        HIP_CHECK(hipFree(d_pm)); HIP_CHECK(hipFree(d_pl)); HIP_CHECK(hipFree(d_po));
+        HIP_CHECK(hipFree(d_q8_ref)); HIP_CHECK(hipFree(d_q8_f1)); HIP_CHECK(hipFree(d_q8_f3));
+        HIP_CHECK(hipFree(d_pos)); HIP_CHECK(hipFree(d_pg_a)); HIP_CHECK(hipFree(d_pg_b));
+        HIP_CHECK(hipFree(d_pt_a)); HIP_CHECK(hipFree(d_pt_b)); HIP_CHECK(hipFree(d_foc));
     }
 
     printf("\nALL RDNA9070 ENGINE + ROTATED KV UNIT TESTS PASSED!\n");

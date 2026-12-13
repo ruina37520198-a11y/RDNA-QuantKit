@@ -1416,7 +1416,8 @@ void fa_decode_splitkv_q8_128_multi_kernel(
         KVQ8HeadTok128 * const * __restrict__ page_table,
         const int32_t * __restrict__ d_pos0,
         float * __restrict__ part_m, float * __restrict__ part_l, float * __restrict__ part_o,
-        int n_head, int n_kv) {
+        int n_head, int n_kv,
+        const AttnFocusTable * __restrict__ focus = nullptr, int fa_layer_idx = -1) {
     int grp  = blockIdx.x, sp = blockIdx.y;
     int lane = threadIdx.x;
     int wy   = threadIdx.y;
@@ -1425,7 +1426,8 @@ void fa_decode_splitkv_q8_128_multi_kernel(
     int qh_base = grp * GQA;
     int kv_h = qh_base / (n_head / n_kv);
     int pos0 = *d_pos0;
-    int seq_b = pos0 + b + 1;
+    int q_pos_b = pos0 + b;
+    int seq_b = q_pos_b + 1;
     int seq_max = pos0 + K_TOK;
     int n_pages_max = (seq_max + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
 
@@ -1440,6 +1442,7 @@ void fa_decode_splitkv_q8_128_multi_kernel(
         return;
     }
 
+    bool layer_focus = attn_focus_layer_active(focus, fa_layer_idx);
     int32_t q_i8[GQA];
     float dq[GQA], ov[GQA][4], m_run[GQA], l_run[GQA];
 #pragma unroll
@@ -1455,8 +1458,10 @@ void fa_decode_splitkv_q8_128_multi_kernel(
     int q8_bi = lane >> 3;
     int pg_stride = FA_SPLIT_KV * S_WARPS;
     for (int pg_i = sp + sw * FA_SPLIT_KV; pg_i < n_pages_max; pg_i += pg_stride) {
-        int t_end = min(KV_PAGE_SIZE, seq_b - pg_i * KV_PAGE_SIZE);
+        int pg_pos0 = pg_i * KV_PAGE_SIZE;
+        int t_end = min(KV_PAGE_SIZE, seq_b - pg_pos0);
         if (t_end <= 0) break;
+        bool pg_focus = layer_focus && attn_focus_page_active(focus, pg_pos0, pg_pos0 + t_end, q_pos_b);
         const KVQ8HeadTok128 * pg   = page_table[pg_i];
         const KVQ8HeadTok128 * pg_k = pg + (0 * n_kv + kv_h) * KV_PAGE_SIZE;
         const KVQ8HeadTok128 * pg_v = pg + (1 * n_kv + kv_h) * KV_PAGE_SIZE;
@@ -1464,12 +1469,14 @@ void fa_decode_splitkv_q8_128_multi_kernel(
             const KVQ8HeadTok128 & kh = pg_k[t];
             float dk = __half2float(kh.d[q8_bi]);
             int32_t ki = *(const int32_t *)(kh.qs + lane * 4);
+            float f_bias = pg_focus ? attn_focus_bias_log2(focus, pg_pos0 + t, q_pos_b) : 0.0f;
 
             float al_g[GQA], p_g[GQA];
 #pragma unroll
             for (int g = 0; g < GQA; ++g) {
                 int idot = dp4a_ss(ki, q_i8[g], 0);
                 float sc = warp_reduce_sum32((float)idot * (dk * dq[g]));
+                if (f_bias != 0.0f) sc += f_bias;
                 bool upd = (sc > m_run[g]);
                 float mn = upd ? sc : m_run[g];
                 float ev = exp2f(upd ? (m_run[g] - sc) : (sc - m_run[g]));
@@ -1665,13 +1672,16 @@ __global__ __launch_bounds__(32, RDNA_KV_LAUNCH_MIN_BLOCKS * 2)
 void batched_fa_causal_prefill_128_gqa_kernel(
         const float * __restrict__ q_rot, const float * __restrict__ gate_buf,
         KVQ8HeadTok128 * const * __restrict__ page_table, int pos0,
-        float * __restrict__ out, int n_head, int n_kv) {
+        float * __restrict__ out, int n_head, int n_kv,
+        const AttnFocusTable * __restrict__ focus = nullptr, int fa_layer_idx = -1) {
     int grp = blockIdx.x, t = blockIdx.y, lane = threadIdx.x;
     int qh_base = grp * GQA;
     int kv_h = qh_base / (n_head / n_kv);
-    int seq_len = pos0 + t + 1;
+    int q_pos = pos0 + t;
+    int seq_len = q_pos + 1;
     int n_pages = (seq_len + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
     int q8_bi = lane >> 3;
+    bool layer_focus = attn_focus_layer_active(focus, fa_layer_idx);
 
     int32_t q_i8[GQA];
     float dq[GQA], ov[GQA][4], m_run[GQA], l_run[GQA];
@@ -1686,7 +1696,9 @@ void batched_fa_causal_prefill_128_gqa_kernel(
     }
 
     for (int pg_i = 0; pg_i < n_pages; ++pg_i) {
-        int t_end = min(KV_PAGE_SIZE, seq_len - pg_i * KV_PAGE_SIZE);
+        int pg_pos0 = pg_i * KV_PAGE_SIZE;
+        int t_end = min(KV_PAGE_SIZE, seq_len - pg_pos0);
+        bool pg_focus = layer_focus && attn_focus_page_active(focus, pg_pos0, pg_pos0 + t_end, q_pos);
         const KVQ8HeadTok128 * pg   = page_table[pg_i];
         const KVQ8HeadTok128 * pg_k = pg + (0 * n_kv + kv_h) * KV_PAGE_SIZE;
         const KVQ8HeadTok128 * pg_v = pg + (1 * n_kv + kv_h) * KV_PAGE_SIZE;
@@ -1694,14 +1706,18 @@ void batched_fa_causal_prefill_128_gqa_kernel(
             const KVQ8HeadTok128 & kh = pg_k[ti];
             float dk = __half2float(kh.d[q8_bi]);
             int32_t ki = *(const int32_t *)(kh.qs + lane * 4);
+            float f_bias = pg_focus ? attn_focus_bias_log2(focus, pg_pos0 + ti, q_pos) : 0.0f;
             float al_g[GQA], p_g[GQA];
 #pragma unroll
             for (int g = 0; g < GQA; ++g) {
                 int idot = dp4a_ss(ki, q_i8[g], 0);
                 float sc = warp_reduce_sum32((float)idot * (dk * dq[g]));
-                float mn = fmaxf(m_run[g], sc);
-                al_g[g]  = exp2f(m_run[g] - mn);
-                p_g[g]   = exp2f(sc - mn);
+                if (f_bias != 0.0f) sc += f_bias;
+                bool upd = (sc > m_run[g]);
+                float mn = upd ? sc : m_run[g];
+                float ev = exp2f(upd ? (m_run[g] - sc) : (sc - m_run[g]));
+                al_g[g]  = upd ? ev : 1.0f;
+                p_g[g]   = upd ? 1.0f : ev;
                 l_run[g] = __fmaf_rn(l_run[g], al_g[g], p_g[g]);
                 m_run[g] = mn;
             }
@@ -1735,9 +1751,9 @@ void batched_fa_causal_prefill_128_gqa_kernel(
     }
 }
 
-// RDNA 4 (gfx12xx) Conflict-Free FlashAttention-2/4 FP16 WMMA Prefill (head_dim=128)
-// Conflict-free FA4 LDS strides: sK[32][136] (D+8), sV_T[128][40] (BLOCK_N+8) = 18.5 KB!
-// Lazy O-rescaling (__ballot(m_new > m_run)), 8 dt tiles (half VGPRs of D=256 -> 0 spills!)
+// RDNA 4 (gfx12xx) Native INT8 QK + FP16 PV FlashAttention-2 WMMA Prefill (head_dim=128)
+// - Native INT8 WMMA for Q*K^T (0 K dequant, 4.6 KB sK_i8, 2x WMMA throughput, exact g=32 Decode parity!)
+// - Unified BN=32 Softmax (1x O_acc rescale per 32 KV tokens) + 8-bank rotated sV_T stores + AttnFocusTable!
 // grid = dim3(n_head / GQA_W, (N + TOK_WAVES*16 - 1) / (TOK_WAVES*16)), block = 32 * GQA_W * TOK_WAVES
 template <int GQA_W, int TOK_WAVES>
 __global__ __launch_bounds__(32 * GQA_W * TOK_WAVES, 2)
@@ -1747,7 +1763,8 @@ void batched_fa_causal_prefill_128_wmma_rdna4_kernel(
         KVQ8HeadTok128 * const * __restrict__ page_table,
         int pos0,
         float * __restrict__ out,
-        int n_head, int n_kv, int N) {
+        int n_head, int n_kv, int N,
+        const AttnFocusTable * __restrict__ focus = nullptr, int fa_layer_idx = -1) {
 #if defined(__HIP_DEVICE_COMPILE__) && RDNA_HAS_HW_FP8
     typedef float    v8f __attribute__((ext_vector_type(8)));
     typedef _Float16 v8h __attribute__((ext_vector_type(8)));
@@ -1766,25 +1783,49 @@ void batched_fa_causal_prefill_128_wmma_rdna4_kernel(
 
     int t_q_wave0    = q_blk * BQ_TOK + tw_local * 16;
     int t_q          = t_q_wave0 + ln_r;
+    bool q_valid     = (t_q < N);
     int g_pos_q      = pos0 + t_q;
     int max_pos_cta  = pos0 + min(N - 1, q_blk * BQ_TOK + BQ_TOK - 1);
     int max_pos_wave = pos0 + min(N - 1, t_q_wave0 + 15);
     int n_pages_cta  = (max_pos_cta / KV_PAGE_SIZE) + 1;
+    bool layer_focus = attn_focus_layer_active(focus, fa_layer_idx);
 
-    v8h Q_reg[8];
-    if (t_q < N) {
-        const float * q_ptr = q_rot + ((size_t)t_q * n_head + qh) * 128;
+    rdna_v2i Q_i8[8];
+    float    Q_sc[4];
+    {
+        const float * q_ptr = (t_q < N) ? (q_rot + ((size_t)t_q * n_head + qh) * 128) : nullptr;
+        auto pack4_i8 = [](float x0, float x1, float x2, float x3, float inv) -> int {
+            int q0 = max(-127, min(127, (int)rintf(x0 * inv)));
+            int q1 = max(-127, min(127, (int)rintf(x1 * inv)));
+            int q2 = max(-127, min(127, (int)rintf(x2 * inv)));
+            int q3 = max(-127, min(127, (int)rintf(x3 * inv)));
+            return (int)((uint32_t)(uint8_t)(int8_t)q0 | ((uint32_t)(uint8_t)(int8_t)q1 << 8) |
+                         ((uint32_t)(uint8_t)(int8_t)q2 << 16) | ((uint32_t)(uint8_t)(int8_t)q3 << 24));
+        };
 #pragma unroll
-        for (int dt = 0; dt < 8; ++dt) {
-            const float4 * p4 = (const float4 *)(q_ptr + dt * 16 + ln_h * 8);
-            float4 a = p4[0], b = p4[1];
-            Q_reg[dt] = { (_Float16)a.x, (_Float16)a.y, (_Float16)a.z, (_Float16)a.w,
-                          (_Float16)b.x, (_Float16)b.y, (_Float16)b.z, (_Float16)b.w };
+        for (int g = 0; g < 4; ++g) {
+            float4 a0 = make_float4(0,0,0,0), b0 = make_float4(0,0,0,0);
+            float4 a1 = make_float4(0,0,0,0), b1 = make_float4(0,0,0,0);
+            if (q_ptr) {
+                const float4 * p0 = (const float4 *)(q_ptr + (g * 32 +  0 + ln_h * 8));
+                const float4 * p1 = (const float4 *)(q_ptr + (g * 32 + 16 + ln_h * 8));
+                a0 = p0[0]; b0 = p0[1];
+                a1 = p1[0]; b1 = p1[1];
+            }
+            float am = fmaxf(
+                fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a0.z), fabsf(a0.w))),
+                fmaxf(fmaxf(fabsf(b0.x), fabsf(b0.y)), fmaxf(fabsf(b0.z), fabsf(b0.w))));
+            float am1 = fmaxf(
+                fmaxf(fmaxf(fabsf(a1.x), fabsf(a1.y)), fmaxf(fabsf(a1.z), fabsf(a1.w))),
+                fmaxf(fmaxf(fabsf(b1.x), fabsf(b1.y)), fmaxf(fabsf(b1.z), fabsf(b1.w))));
+            am = fmaxf(am, am1);
+            am = fmaxf(am, __shfl_xor(am, 16, 32));
+            float d_q = (am > 1e-12f) ? (am * (1.0f / 127.0f)) : 0.0f;
+            float inv = (am > 1e-12f) ? (127.0f / am) : 0.0f;
+            Q_sc[g] = d_q * MCPM_LOG2E_OVER_SQRT128;
+            Q_i8[g * 2 + 0] = { pack4_i8(a0.x, a0.y, a0.z, a0.w, inv), pack4_i8(b0.x, b0.y, b0.z, b0.w, inv) };
+            Q_i8[g * 2 + 1] = { pack4_i8(a1.x, a1.y, a1.z, a1.w, inv), pack4_i8(b1.x, b1.y, b1.z, b1.w, inv) };
         }
-    } else {
-        v8h z = {0,0,0,0,0,0,0,0};
-#pragma unroll
-        for (int dt = 0; dt < 8; ++dt) Q_reg[dt] = z;
     }
 
     v8f O_acc[8];
@@ -1795,14 +1836,17 @@ void batched_fa_causal_prefill_128_wmma_rdna4_kernel(
 
     alignas(16) __shared__ union {
         struct {
-            __half sK[32][136];    // 8.7 KB (D+8 -> 0 bank conflict ds_load_b128!)
-            __half sV_T[128][40];  // 10.2 KB (BLOCK_N+8 -> 0 bank conflict ds_load_b128!)
-        } kv;                      // 18.9 KB total -> 3 CTAs/WGP!
-        float s_out[NWAVES][128];  // <= 4 KB
+            uint4  sK_i8[32][9];    // 4.6 KB: [t32][g*2 + ln_h], 0 bank conflict!
+            float  sK_d[4][36];     // 0.58 KB: [g][t32], 16B aligned broadcast!
+            __half sV_T[128][40];   // 10.2 KB (BLOCK_N+8) -> 15.4 KB total!
+        } kv;
+        float s_out[NWAVES][128];   // <= 4 KB
     } smem;
 
     int q8_bi  = lane >> 3;
     int base_d = lane * 4;
+    int col_u4 = q8_bi * 2 + ((lane >> 1) & 1);
+    int word_i = ((lane >> 1) & 2) | (lane & 1);
 
     for (int pg0 = 0; pg0 < n_pages_cta; pg0 += 2) {
 #pragma unroll 1
@@ -1810,90 +1854,137 @@ void batched_fa_causal_prefill_128_wmma_rdna4_kernel(
             int pg_i = pg0 + (t32 >> 4);
             int t_pg = t32 & 15;
             int g_pos_k = pg_i * KV_PAGE_SIZE + t_pg;
-            __half kh4[4], vh4[4];
+            int32_t ki = 0, vi = 0;
+            float dk = 0.0f, dv = 0.0f;
             if (pg_i < n_pages_cta && g_pos_k <= max_pos_cta) {
                 const KVQ8HeadTok128 * pg8 = page_table[pg_i];
                 const KVQ8HeadTok128 & kh = pg8[(0 * n_kv + kv_h) * KV_PAGE_SIZE + t_pg];
                 const KVQ8HeadTok128 & vh = pg8[(1 * n_kv + kv_h) * KV_PAGE_SIZE + t_pg];
-                float dk = __half2float(kh.d[q8_bi]);
-                float dv = __half2float(vh.d[q8_bi]);
-                int32_t ki = *(const int32_t *)(kh.qs + base_d);
-                int32_t vi = *(const int32_t *)(vh.qs + base_d);
-                const int8_t * ks = reinterpret_cast<const int8_t *>(&ki);
-                const int8_t * vs = reinterpret_cast<const int8_t *>(&vi);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    kh4[j] = __float2half_rn((float)ks[j] * dk);
-                    vh4[j] = __float2half_rn((float)vs[j] * dv);
-                }
-            } else {
-                kh4[0] = kh4[1] = kh4[2] = kh4[3] = __float2half_rn(0.0f);
-                vh4[0] = vh4[1] = vh4[2] = vh4[3] = __float2half_rn(0.0f);
+                dk = __half2float(kh.d[q8_bi]);
+                dv = __half2float(vh.d[q8_bi]);
+                ki = *(const int32_t *)(kh.qs + base_d);
+                vi = *(const int32_t *)(vh.qs + base_d);
             }
-            *(uint2 *)(&smem.kv.sK[t32][base_d]) = *(const uint2 *)kh4;
+            ((int32_t *)&smem.kv.sK_i8[t32][col_u4])[word_i] = ki;
+            if ((lane & 7) == 0) smem.kv.sK_d[q8_bi][t32] = dk;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) smem.kv.sV_T[base_d + j][t32] = vh4[j];
+            for (int k = 0; k < 4; ++k) {
+                int j = (k + (lane >> 1)) & 3;
+                int8_t sb = (int8_t)(((uint32_t)vi >> (j * 8)) & 0xFFu);
+                smem.kv.sV_T[base_d + j][t32] = __float2half_rn((float)sb * dv);
+            }
         }
         __syncthreads();
 
-        if (t_q_wave0 < N) {
-#pragma unroll 1
-            for (int sub = 0; sub < 2; ++sub) {
-                int pg_i = pg0 + sub;
-                int pg_pos0 = pg_i * KV_PAGE_SIZE;
-                if (pg_i >= n_pages_cta || pg_pos0 > max_pos_wave) break;
-                int kv_off = sub * 16;
+        int pg0_pos0 = pg0 * KV_PAGE_SIZE;
+        if (t_q_wave0 < N && pg0_pos0 <= max_pos_wave) {
+            bool has_sub1 = (pg0 + 1 < n_pages_cta) && (pg0_pos0 + 16 <= max_pos_wave);
+            bool tile_focus = layer_focus && attn_focus_page_active(focus, pg0_pos0, pg0_pos0 + (has_sub1 ? 32 : 16), max_pos_wave);
 
+            auto compute_qk_sub = [&](int kv_off) -> v8f {
                 v8f S_acc = {0,0,0,0,0,0,0,0};
+                const rdna_v8i z = {0,0,0,0,0,0,0,0};
 #pragma unroll
-                for (int dt = 0; dt < 8; ++dt) {
-                    v8h vk = *(const v8h *)__builtin_assume_aligned(&smem.kv.sK[kv_off + ln_r][dt * 16 + ln_h * 8], 16);
-                    S_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vk, Q_reg[dt], S_acc);
+                for (int g = 0; g < 4; ++g) {
+                    uint4 vk = smem.kv.sK_i8[kv_off + ln_r][g * 2 + ln_h];
+                    rdna_v2i vk0 = { (int)vk.x, (int)vk.y };
+                    rdna_v2i vk1 = { (int)vk.z, (int)vk.w };
+                    rdna_v8i ig = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vk0, true, Q_i8[g * 2 + 0], z, false);
+                    ig          = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vk1, true, Q_i8[g * 2 + 1], ig, false);
+                    float qs = Q_sc[g];
+                    float4 kd0 = *(const float4 *)__builtin_assume_aligned(&smem.kv.sK_d[g][kv_off + ln_h * 8 + 0], 16);
+                    float4 kd1 = *(const float4 *)__builtin_assume_aligned(&smem.kv.sK_d[g][kv_off + ln_h * 8 + 4], 16);
+                    S_acc[0] = __fmaf_rn((float)ig[0], qs * kd0.x, S_acc[0]);
+                    S_acc[1] = __fmaf_rn((float)ig[1], qs * kd0.y, S_acc[1]);
+                    S_acc[2] = __fmaf_rn((float)ig[2], qs * kd0.z, S_acc[2]);
+                    S_acc[3] = __fmaf_rn((float)ig[3], qs * kd0.w, S_acc[3]);
+                    S_acc[4] = __fmaf_rn((float)ig[4], qs * kd1.x, S_acc[4]);
+                    S_acc[5] = __fmaf_rn((float)ig[5], qs * kd1.y, S_acc[5]);
+                    S_acc[6] = __fmaf_rn((float)ig[6], qs * kd1.z, S_acc[6]);
+                    S_acc[7] = __fmaf_rn((float)ig[7], qs * kd1.w, S_acc[7]);
                 }
+                return S_acc;
+            };
 
-                float m_tile = -1e30f;
-                int kv_base = pg_pos0 + ln_h * 8;
-                bool need_mask = (pg_pos0 + 15 > pos0 + t_q_wave0);
-                if (need_mask) {
+            v8f S_acc0 = compute_qk_sub(0);
+            float m_tile = -1e30f;
+            int kv_base0 = pg0_pos0 + ln_h * 8;
+            bool need_mask0 = (pg0_pos0 + 15 > pos0 + t_q_wave0) || (t_q_wave0 + 15 >= N);
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        float s = (kv_base + i <= g_pos_q) ? (S_acc[i] * MCPM_LOG2E_OVER_SQRT128) : -1e30f;
-                        S_acc[i] = s; m_tile = fmaxf(m_tile, s);
-                    }
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        float s = S_acc[i] * MCPM_LOG2E_OVER_SQRT128;
-                        S_acc[i] = s; m_tile = fmaxf(m_tile, s);
-                    }
+            for (int i = 0; i < 8; ++i) {
+                int kp = kv_base0 + i;
+                bool ok = q_valid && ((!need_mask0) || (kp <= g_pos_q));
+                float s = ok ? S_acc0[i] : -1e30f;
+                if (ok && tile_focus) {
+                    float fb = attn_focus_bias_log2(focus, kp, g_pos_q);
+                    if (fb != 0.0f) s += fb;
                 }
-                m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 16, 32));
+                S_acc0[i] = s;
+                m_tile = fmaxf(m_tile, s);
+            }
 
-                float m_new = fmaxf(m_run, m_tile);
-                float alpha = (m_new > m_run) ? exp2f(m_run - m_new) : 1.0f;
-                v8h P_vec;
-                float l_tile = 0.0f;
+            v8f S_acc1 = {-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f,-1e30f};
+            if (has_sub1) {
+                S_acc1 = compute_qk_sub(16);
+                int kv_base1 = pg0_pos0 + 16 + ln_h * 8;
+                bool need_mask1 = (pg0_pos0 + 31 > pos0 + t_q_wave0) || (t_q_wave0 + 15 >= N);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    float p = (S_acc[i] > -1e20f) ? exp2f(S_acc[i] - m_new) : 0.0f;
-                    l_tile += p; P_vec[i] = (_Float16)p;
-                }
-                l_tile += __shfl_xor(l_tile, 16, 32);
-                l_run = l_run * alpha + l_tile;
-                bool any_rescale = (__ballot(m_new > m_run) != 0);
-                m_run = m_new;
-
-                if (any_rescale) {
-#pragma unroll
-                    for (int dt = 0; dt < 8; ++dt) {
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) O_acc[dt][i] *= alpha;
+                    int kp = kv_base1 + i;
+                    bool ok = q_valid && ((!need_mask1) || (kp <= g_pos_q));
+                    float s = ok ? S_acc1[i] : -1e30f;
+                    if (ok && tile_focus) {
+                        float fb = attn_focus_bias_log2(focus, kp, g_pos_q);
+                        if (fb != 0.0f) s += fb;
                     }
+                    S_acc1[i] = s;
+                    m_tile = fmaxf(m_tile, s);
                 }
+            }
+
+            m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 16, 32));
+            float m_new = fmaxf(m_run, m_tile);
+            float alpha = (m_new > m_run) ? exp2f(m_run - m_new) : 1.0f;
+
+            v8h P_vec0, P_vec1;
+            float l_tile = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float p = (S_acc0[i] > -1e20f) ? exp2f(S_acc0[i] - m_new) : 0.0f;
+                l_tile += p; P_vec0[i] = (_Float16)p;
+            }
+            if (has_sub1) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float p = (S_acc1[i] > -1e20f) ? exp2f(S_acc1[i] - m_new) : 0.0f;
+                    l_tile += p; P_vec1[i] = (_Float16)p;
+                }
+            }
+            l_tile += __shfl_xor(l_tile, 16, 32);
+            l_run = l_run * alpha + l_tile;
+            bool any_rescale = (__ballot(q_valid && (m_new > m_run)) != 0);
+            m_run = m_new;
+
+            if (any_rescale) {
 #pragma unroll
                 for (int dt = 0; dt < 8; ++dt) {
-                    v8h vv = *(const v8h *)__builtin_assume_aligned(&smem.kv.sV_T[dt * 16 + ln_r][kv_off + ln_h * 8], 16);
-                    O_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vv, P_vec, O_acc[dt]);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) O_acc[dt][i] *= alpha;
+                }
+            }
+            if (has_sub1) {
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    v8h vv0 = *(const v8h *)__builtin_assume_aligned(&smem.kv.sV_T[dt * 16 + ln_r][ 0 + ln_h * 8], 16);
+                    v8h vv1 = *(const v8h *)__builtin_assume_aligned(&smem.kv.sV_T[dt * 16 + ln_r][16 + ln_h * 8], 16);
+                    O_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vv0, P_vec0, O_acc[dt]);
+                    O_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vv1, P_vec1, O_acc[dt]);
+                }
+            } else {
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    v8h vv0 = *(const v8h *)__builtin_assume_aligned(&smem.kv.sV_T[dt * 16 + ln_r][ 0 + ln_h * 8], 16);
+                    O_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vv0, P_vec0, O_acc[dt]);
                 }
             }
         }

@@ -6,6 +6,7 @@
 #include "rdna_isa.cuh"
 #include "rdna_gguf_loader.hpp"
 #include "rdna_kernels.cuh"
+#include "rdna_ptq1.cuh"
 #include "rdna_mtp_k2.cuh"
 
 // ============================================================================
@@ -836,12 +837,14 @@ __global__ __launch_bounds__(32 * K_TOK, RDNA_KV_LAUNCH_MIN_BLOCKS)
 void fa_decode_splitkv_q8_multi_kernel(
         const float * __restrict__ q_rot, KVQ8HeadTok * const * __restrict__ page_table,
         const int32_t * __restrict__ d_pos0, float * __restrict__ part_m, float * __restrict__ part_l,
-        float * __restrict__ part_o, int n_head, int n_kv) {
+        float * __restrict__ part_o, int n_head, int n_kv,
+        const AttnFocusTable * __restrict__ focus = nullptr, int fa_layer_idx = -1) {
     int grp = blockIdx.x, sp = blockIdx.y, b = threadIdx.y, lane = threadIdx.x;
     int qh_base = grp * GQA;
     int kv_h = qh_base / (n_head / n_kv);
     int pos0 = *d_pos0;
-    int seq_b = pos0 + b + 1;
+    int q_pos_b = pos0 + b;
+    int seq_b = q_pos_b + 1;
     int seq_max = pos0 + K_TOK;
     int n_pages_max = (seq_max + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
 
@@ -858,6 +861,7 @@ void fa_decode_splitkv_q8_multi_kernel(
     }
 
     constexpr float LOG2E_OVER_16 = 0.09016844005556021f;
+    bool layer_focus = attn_focus_layer_active(focus, fa_layer_idx);
     int32_t q_lo[GQA], q_hi[GQA];
     float dq[GQA], ov[GQA][8], m_run[GQA], l_run[GQA];
 #pragma unroll
@@ -874,7 +878,9 @@ void fa_decode_splitkv_q8_multi_kernel(
     int q8_bi = lane >> 2;
     for (int pg_i = sp; pg_i < n_pages_max; pg_i += FA_SPLIT_KV) {
         if constexpr (K_TOK > 1) __syncthreads(); // keep all K_TOK warps lockstep on the same KV page in WGP L0/L1 cache!
-        int t_end = min(KV_PAGE_SIZE, seq_b - pg_i * KV_PAGE_SIZE);
+        int pg_pos0 = pg_i * KV_PAGE_SIZE;
+        int t_end = min(KV_PAGE_SIZE, seq_b - pg_pos0);
+        bool pg_focus = (t_end > 0) && layer_focus && attn_focus_page_active(focus, pg_pos0, pg_pos0 + t_end, q_pos_b);
         const KVQ8HeadTok * pg = page_table[pg_i];
         const KVQ8HeadTok * pg_k = pg + (0 * n_kv + kv_h) * KV_PAGE_SIZE;
         const KVQ8HeadTok * pg_v = pg + (1 * n_kv + kv_h) * KV_PAGE_SIZE;
@@ -882,15 +888,19 @@ void fa_decode_splitkv_q8_multi_kernel(
             const KVQ8HeadTok & kh = pg_k[t];
             float dk = __half2float(kh.d[q8_bi]);
             int2 ki2 = *(const int2 *)(kh.qs + lane * 8);
+            float f_bias = pg_focus ? attn_focus_bias_log2(focus, pg_pos0 + t, q_pos_b) : 0.0f;
 
             float al_g[GQA], p_g[GQA];
 #pragma unroll
             for (int g = 0; g < GQA; ++g) {
                 int idot = dp4a_ss(ki2.x, q_lo[g], dp4a_ss(ki2.y, q_hi[g], 0));
                 float sc = warp_reduce_sum32((float)idot * (dk * dq[g]));
-                float mn = fmaxf(m_run[g], sc);
-                al_g[g] = exp2f(m_run[g] - mn);
-                p_g[g]  = exp2f(sc - mn);
+                if (f_bias != 0.0f) sc += f_bias;
+                bool upd = (sc > m_run[g]);
+                float mn = upd ? sc : m_run[g];
+                float ev = exp2f(upd ? (m_run[g] - sc) : (sc - m_run[g]));
+                al_g[g]  = upd ? ev : 1.0f;
+                p_g[g]   = upd ? 1.0f : ev;
                 l_run[g] = __fmaf_rn(l_run[g], al_g[g], p_g[g]);
                 m_run[g] = mn;
             }
@@ -930,12 +940,14 @@ __global__ __launch_bounds__(32 * K_TOK, RDNA_KV_LAUNCH_MIN_BLOCKS)
 void fa_decode_splitkv_rdna_multi_kernel(
         const float * __restrict__ q_rot, uint8_t * const * __restrict__ page_table,
         const int32_t * __restrict__ d_pos0, float * __restrict__ part_m, float * __restrict__ part_l,
-        float * __restrict__ part_o, int n_head, int n_kv) {
+        float * __restrict__ part_o, int n_head, int n_kv,
+        const AttnFocusTable * __restrict__ focus = nullptr, int fa_layer_idx = -1) {
     int grp = blockIdx.x, sp = blockIdx.y, b = threadIdx.y, lane = threadIdx.x;
     int qh_base = grp * GQA;
     int kv_h = qh_base / (n_head / n_kv);
     int pos0 = *d_pos0;
-    int seq_b = pos0 + b + 1;
+    int q_pos_b = pos0 + b;
+    int seq_b = q_pos_b + 1;
     int seq_max = pos0 + K_TOK;
     int n_pages_max = (seq_max + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
 
@@ -958,6 +970,7 @@ void fa_decode_splitkv_rdna_multi_kernel(
     constexpr uint32_t HI_BITS = 0x3FC15568u;
     constexpr size_t K_STRUCT_SZ = K_4BIT ? sizeof(KVRDNA4HeadTok) : sizeof(KVRDNA2HeadTok);
     size_t v_byte_off = (size_t)n_kv * KV_PAGE_SIZE * K_STRUCT_SZ;
+    bool layer_focus = attn_focus_layer_active(focus, fa_layer_idx);
 
     int grp_i = lane >> 3;
     int32_t q_lo[GQA], q_hi[GQA];
@@ -976,7 +989,9 @@ void fa_decode_splitkv_rdna_multi_kernel(
 
     for (int pg_i = sp; pg_i < n_pages_max; pg_i += FA_SPLIT_KV) {
         if constexpr (K_TOK > 1) __syncthreads(); // keep all K_TOK warps lockstep on the same KV page in WGP L0/L1 cache!
-        int t_end = min(KV_PAGE_SIZE, seq_b - pg_i * KV_PAGE_SIZE);
+        int pg_pos0 = pg_i * KV_PAGE_SIZE;
+        int t_end = min(KV_PAGE_SIZE, seq_b - pg_pos0);
+        bool pg_focus = (t_end > 0) && layer_focus && attn_focus_page_active(focus, pg_pos0, pg_pos0 + t_end, q_pos_b);
         const uint8_t * pg = page_table[pg_i];
         const KVRDNA2HeadTok * pg_v = (const KVRDNA2HeadTok *)(pg + v_byte_off) + kv_h * KV_PAGE_SIZE;
         for (int t = 0; t < t_end; ++t) {
@@ -1000,6 +1015,7 @@ void fa_decode_splitkv_rdna_multi_kernel(
                 k_lo_s = (int)__builtin_amdgcn_perm(0u, KV2_LUT, s_lo);
                 k_hi_s = (int)__builtin_amdgcn_perm(0u, KV2_LUT, s_hi);
             }
+            float f_bias = pg_focus ? attn_focus_bias_log2(focus, pg_pos0 + t, q_pos_b) : 0.0f;
 
             float al_g[GQA], p_g[GQA];
 #pragma unroll
@@ -1011,9 +1027,12 @@ void fa_decode_splitkv_rdna_multi_kernel(
                     idot = dp4a_ss(k_lo_s, q_lo[g], dp4a_ss(k_hi_s, q_hi[g], 0));
                 }
                 float sc = warp_reduce_sum32((float)idot * (dk * dq[g]));
-                float mn = fmaxf(m_run[g], sc);
-                al_g[g] = exp2f(m_run[g] - mn);
-                p_g[g]  = exp2f(sc - mn);
+                if (f_bias != 0.0f) sc += f_bias;
+                bool upd = (sc > m_run[g]);
+                float mn = upd ? sc : m_run[g];
+                float ev = exp2f(upd ? (m_run[g] - sc) : (sc - m_run[g]));
+                al_g[g]  = upd ? ev : 1.0f;
+                p_g[g]   = upd ? 1.0f : ev;
                 l_run[g] = __fmaf_rn(l_run[g], al_g[g], p_g[g]);
                 m_run[g] = mn;
             }
@@ -1098,6 +1117,249 @@ void fa_splitkv_reduce_multi_kernel(
     float4 * dst4 = (float4 *)(out + ((size_t)b * n_head + qh) * 256 + lane * 8);
     dst4[0] = make_float4(o[0]/(1.0f+expf(-gv[0])), o[1]/(1.0f+expf(-gv[1])), o[2]/(1.0f+expf(-gv[2])), o[3]/(1.0f+expf(-gv[3])));
     dst4[1] = make_float4(o[4]/(1.0f+expf(-gv[4])), o[5]/(1.0f+expf(-gv[5])), o[6]/(1.0f+expf(-gv[6])), o[7]/(1.0f+expf(-gv[7])));
+}
+
+// ============================================================================
+// 4b. Fused 4-Warp Split-KV Reduce + (opt RHT) + Sigmoid Gate + FWHT-512 -> Q8Blk128
+//     Eliminates d_fa_out FP32 global write/read + separate dispatch_fwht_q8 launch!
+//     4x parallel split-KV reduction + 0-ULP K1==K2==K3 + fast n_sp==1 path!
+//     grid = dim3(n_head / 2, K_TOK), block = dim3(32, 4) = 128 threads
+// ============================================================================
+template <bool ROTATED_V, int K_TOK>
+__global__ __launch_bounds__(128, 4)
+void fa_splitkv_reduce_fwht512_q8_multi_kernel(
+        const float * __restrict__ part_m, const float * __restrict__ part_l, const float * __restrict__ part_o,
+        const float * __restrict__ q_buf, const float * __restrict__ signs_gdn,
+        const int32_t * __restrict__ d_pos0, Q8Blk128 * __restrict__ q8_out, int n_head) {
+    int blk512 = blockIdx.x, b = blockIdx.y;
+    int lane = threadIdx.x, wid = threadIdx.y;
+    int tid = wid * 32 + lane;
+    int qh0 = blk512 * 2 + 0;
+    int qh1 = blk512 * 2 + 1;
+    int seq_b = *d_pos0 + b + 1;
+    int n_pages_b = (seq_b + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+    int n_sp = min(FA_SPLIT_KV, n_pages_b);
+    if (n_sp < 1) n_sp = 1;
+    int base_s0 = (b * n_head + qh0) * FA_SPLIT_KV;
+    int base_s1 = (b * n_head + qh1) * FA_SPLIT_KV;
+
+    alignas(16) __shared__ union {
+        struct {
+            float sm_o[2][4][256];
+            float sm_m[2][4];
+            float sm_l[2][4];
+        } red;
+        float s_fwht[512];
+    } sm;
+    alignas(16) __shared__ float s_mid[512];
+
+    auto finish_head = [&](int hi, int qh, float (&o)[8], float lsum) {
+        float inv_l = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] *= inv_l;
+        if constexpr (ROTATED_V) {
+            warp_fwht256(o, lane);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) o[j] *= kv_rht_sign(lane * 8 + j);
+        }
+        const float4 * g4 = (const float4 *)(q_buf + ((size_t)b * n_head + qh) * 512 + 256 + lane * 8);
+        const float4 * s4 = (const float4 *)(signs_gdn + (size_t)qh * 256 + lane * 8);
+        float4 ga = g4[0], gb = g4[1];
+        float4 sa = s4[0], sb = s4[1];
+        float4 * dst4 = (float4 *)(s_mid + hi * 256 + lane * 8);
+        dst4[0] = make_float4(
+            (o[0] / (1.0f + expf(-ga.x))) * sa.x,
+            (o[1] / (1.0f + expf(-ga.y))) * sa.y,
+            (o[2] / (1.0f + expf(-ga.z))) * sa.z,
+            (o[3] / (1.0f + expf(-ga.w))) * sa.w);
+        dst4[1] = make_float4(
+            (o[4] / (1.0f + expf(-gb.x))) * sb.x,
+            (o[5] / (1.0f + expf(-gb.y))) * sb.y,
+            (o[6] / (1.0f + expf(-gb.z))) * sb.z,
+            (o[7] / (1.0f + expf(-gb.w))) * sb.w);
+    };
+
+    if (n_sp == 1) {
+        if (wid < 2) {
+            int qh = blk512 * 2 + wid;
+            int bs = (wid == 0) ? base_s0 : base_s1;
+            float l = part_l[bs];
+            const float4 * p4 = (const float4 *)(part_o + (size_t)bs * 256 + lane * 8);
+            float4 a = p4[0], bv = p4[1];
+            float o[8] = { a.x, a.y, a.z, a.w, bv.x, bv.y, bv.z, bv.w };
+            finish_head(wid, qh, o, l);
+        }
+        __syncthreads();
+    } else {
+        float m0 = -1e30f, l0 = 0.0f, m1 = -1e30f, l1 = 0.0f;
+        float o0[8] = {0,0,0,0,0,0,0,0};
+        float o1[8] = {0,0,0,0,0,0,0,0};
+        auto accum_split = [&](int slot, float & mr, float & lr, float (&orv)[8]) {
+            float l = part_l[slot];
+            if (l > 0.0f) {
+                float m = part_m[slot];
+                const float4 * p4 = (const float4 *)(part_o + (size_t)slot * 256 + lane * 8);
+                float4 a = p4[0], bv = p4[1];
+                if (lr <= 0.0f) {
+                    mr = m; lr = l;
+                    orv[0] = a.x; orv[1] = a.y; orv[2] = a.z; orv[3] = a.w;
+                    orv[4] = bv.x; orv[5] = bv.y; orv[6] = bv.z; orv[7] = bv.w;
+                } else {
+                    bool upd = (m > mr);
+                    float mn = upd ? m : mr;
+                    float ev = exp2f(upd ? (mr - m) : (m - mr));
+                    float a0 = upd ? ev : 1.0f;
+                    float a1 = upd ? 1.0f : ev;
+                    lr = __fmaf_rn(lr, a0, l * a1);
+                    orv[0] = __fmaf_rn(orv[0], a0, a.x * a1);  orv[1] = __fmaf_rn(orv[1], a0, a.y * a1);
+                    orv[2] = __fmaf_rn(orv[2], a0, a.z * a1);  orv[3] = __fmaf_rn(orv[3], a0, a.w * a1);
+                    orv[4] = __fmaf_rn(orv[4], a0, bv.x * a1); orv[5] = __fmaf_rn(orv[5], a0, bv.y * a1);
+                    orv[6] = __fmaf_rn(orv[6], a0, bv.z * a1); orv[7] = __fmaf_rn(orv[7], a0, bv.w * a1);
+                    mr = mn;
+                }
+            }
+        };
+        for (int s = wid; s < n_sp; s += 4) {
+            accum_split(base_s0 + s, m0, l0, o0);
+            accum_split(base_s1 + s, m1, l1, o1);
+        }
+        if (lane == 0) {
+            sm.red.sm_m[0][wid] = m0; sm.red.sm_l[0][wid] = l0;
+            sm.red.sm_m[1][wid] = m1; sm.red.sm_l[1][wid] = l1;
+        }
+        ((float4 *)sm.red.sm_o[0][wid])[lane * 2 + 0] = make_float4(o0[0], o0[1], o0[2], o0[3]);
+        ((float4 *)sm.red.sm_o[0][wid])[lane * 2 + 1] = make_float4(o0[4], o0[5], o0[6], o0[7]);
+        ((float4 *)sm.red.sm_o[1][wid])[lane * 2 + 0] = make_float4(o1[0], o1[1], o1[2], o1[3]);
+        ((float4 *)sm.red.sm_o[1][wid])[lane * 2 + 1] = make_float4(o1[4], o1[5], o1[6], o1[7]);
+        __syncthreads();
+
+        if (wid < 2) {
+            int qh = blk512 * 2 + wid;
+            float mm = -1e30f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (sm.red.sm_l[wid][k] > 0.0f) mm = fmaxf(mm, sm.red.sm_m[wid][k]);
+            }
+            float lsum = 0.0f;
+            float o[8] = {0,0,0,0,0,0,0,0};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float lk = sm.red.sm_l[wid][k];
+                if (lk > 0.0f) {
+                    float wk = exp2f(sm.red.sm_m[wid][k] - mm);
+                    lsum = __fmaf_rn(wk, lk, lsum);
+                    const float4 * p4 = (const float4 *)(sm.red.sm_o[wid][k] + lane * 8);
+                    float4 a = p4[0], bv = p4[1];
+                    o[0] = __fmaf_rn(wk, a.x, o[0]);  o[1] = __fmaf_rn(wk, a.y, o[1]);
+                    o[2] = __fmaf_rn(wk, a.z, o[2]);  o[3] = __fmaf_rn(wk, a.w, o[3]);
+                    o[4] = __fmaf_rn(wk, bv.x, o[4]); o[5] = __fmaf_rn(wk, bv.y, o[5]);
+                    o[6] = __fmaf_rn(wk, bv.z, o[6]); o[7] = __fmaf_rn(wk, bv.w, o[7]);
+                }
+            }
+            finish_head(wid, qh, o, lsum);
+        }
+        __syncthreads();
+    }
+
+    float v[4] = {
+        s_mid[0 * 128 + tid],
+        s_mid[1 * 128 + tid],
+        s_mid[2 * 128 + tid],
+        s_mid[3 * 128 + tid]
+    };
+    fwht_512_q8_1barrier(v, sm.s_fwht, q8_out + (size_t)b * (n_head * 2), blk512, tid, wid, lane);
+}
+
+// ============================================================================
+// 4c. Fused 4-Head Split-KV Reduce + (opt RHT) + Sigmoid Gate + FWHT-1024 -> Q8Blk128
+//     For PTQ1_0 (hadamard_block == 1024): 4 warps = 4 heads (1024 dims)!
+//     grid = dim3(n_head / 4, K_TOK), block = dim3(32, 4) = 128 threads
+// ============================================================================
+template <bool ROTATED_V, int K_TOK>
+__global__ __launch_bounds__(128, 4)
+void fa_splitkv_reduce_fwht1024_q8_multi_kernel(
+        const float * __restrict__ part_m, const float * __restrict__ part_l, const float * __restrict__ part_o,
+        const float * __restrict__ q_buf, const float * __restrict__ signs_gdn,
+        const int32_t * __restrict__ d_pos0, Q8Blk128 * __restrict__ q8_out, int n_head) {
+    int blk1024 = blockIdx.x, b = blockIdx.y;
+    int lane = threadIdx.x, wid = threadIdx.y;
+    int tid = wid * 32 + lane;
+    int qh = blk1024 * 4 + wid;
+    int seq_b = *d_pos0 + b + 1;
+    int n_pages_b = (seq_b + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+    int n_sp = min(FA_SPLIT_KV, n_pages_b);
+    if (n_sp < 1) n_sp = 1;
+    int base_s = (b * n_head + qh) * FA_SPLIT_KV;
+
+    float lsum = 0.0f;
+    float o[8] = {0,0,0,0,0,0,0,0};
+    if (n_sp == 1) {
+        lsum = part_l[base_s];
+        const float4 * p4 = (const float4 *)(part_o + (size_t)base_s * 256 + lane * 8);
+        float4 a = p4[0], bv = p4[1];
+        o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = a.w;
+        o[4] = bv.x; o[5] = bv.y; o[6] = bv.z; o[7] = bv.w;
+    } else {
+        float mm = -1e30f;
+        for (int s = 0; s < n_sp; ++s) {
+            float l = part_l[base_s + s];
+            if (l > 0.0f) mm = fmaxf(mm, part_m[base_s + s]);
+        }
+        for (int s = 0; s < n_sp; ++s) {
+            float l = part_l[base_s + s];
+            if (l > 0.0f) {
+                float w = exp2f(part_m[base_s + s] - mm);
+                lsum = __fmaf_rn(w, l, lsum);
+                const float4 * p4 = (const float4 *)(part_o + (size_t)(base_s + s) * 256 + lane * 8);
+                float4 a = p4[0], bv = p4[1];
+                o[0] = __fmaf_rn(w, a.x, o[0]);  o[1] = __fmaf_rn(w, a.y, o[1]);
+                o[2] = __fmaf_rn(w, a.z, o[2]);  o[3] = __fmaf_rn(w, a.w, o[3]);
+                o[4] = __fmaf_rn(w, bv.x, o[4]); o[5] = __fmaf_rn(w, bv.y, o[5]);
+                o[6] = __fmaf_rn(w, bv.z, o[6]); o[7] = __fmaf_rn(w, bv.w, o[7]);
+            }
+        }
+    }
+    float inv_l = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] *= inv_l;
+    if constexpr (ROTATED_V) {
+        warp_fwht256(o, lane);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o[j] *= kv_rht_sign(lane * 8 + j);
+    }
+    const float4 * g4 = (const float4 *)(q_buf + ((size_t)b * n_head + qh) * 512 + 256 + lane * 8);
+    const float4 * s4 = (const float4 *)(signs_gdn + (size_t)qh * 256 + lane * 8);
+    float4 ga = g4[0], gb = g4[1];
+    float4 sa = s4[0], sb = s4[1];
+
+    alignas(16) __shared__ float s_mid[4][256];
+    alignas(16) __shared__ float s_fwht[8][128];
+    float4 * m4 = (float4 *)(s_mid[wid] + lane * 8);
+    m4[0] = make_float4(
+        (o[0] / (1.0f + expf(-ga.x))) * sa.x,
+        (o[1] / (1.0f + expf(-ga.y))) * sa.y,
+        (o[2] / (1.0f + expf(-ga.z))) * sa.z,
+        (o[3] / (1.0f + expf(-ga.w))) * sa.w);
+    m4[1] = make_float4(
+        (o[4] / (1.0f + expf(-gb.x))) * sb.x,
+        (o[5] / (1.0f + expf(-gb.y))) * sb.y,
+        (o[6] / (1.0f + expf(-gb.z))) * sb.z,
+        (o[7] / (1.0f + expf(-gb.w))) * sb.w);
+    __syncthreads();
+
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        int h = wid * 2 + p;
+        float v[4];
+#pragma unroll
+        for (int sk = 0; sk < 4; ++sk) v[sk] = s_mid[wid][p * 128 + sk * 32 + lane];
+        warp_fwht128_4(v, lane);
+#pragma unroll
+        for (int sk = 0; sk < 4; ++sk) s_fwht[h][sk * 32 + lane] = v[sk];
+    }
+    __syncthreads();
+
+    fwht1024_stage2_q8_store(s_fwht, q8_out + (size_t)b * (n_head * 2), blk1024, tid, wid, lane);
 }
 
 // ============================================================================

@@ -15,8 +15,85 @@ static_assert(sizeof(Q8Blk128) == 144, "Q8Blk128 must be 144 bytes");
 
 static constexpr int KV_PAGE_SIZE = 16;
 static constexpr int FA_SPLIT_KV  = 64;
+static constexpr int RDNA_MAX_FOCUS_SPANS = 16;
 
 enum KVMode { KV_Q8_0 = 0, KV_RDNA2 = 1, KV_RDNA2_K4 = 2 };
+
+// Inference-time PASTA Attention Steering table (read-time additive logit bias on selected FA layers).
+// Strictly applies ONLY when q_pos >= span.end && span.start <= k_pos < span.end so KV cache entries
+// strictly preceding min(span.end) (e.g., the shared System Prompt prefix) are NEVER mutated and
+// Host-RAM checkpoints at pos <= min(span.end) remain bit-exact across boost values (checkpoints
+// beyond min(span.end) are keyed by active focus wire payload). Stored in fixed device scratch -> HIP-Graph safe!
+struct __align__(16) AttnFocusSpan {
+    int32_t start;       // inclusive KV token index (skip pos 0..3 Attention Sink!)
+    int32_t end;         // exclusive KV token index (end > start)
+    float   boost_log2;  // additive logit bias in base-2 log space (= boost_ln * LOG2E)
+    float   _pad;
+};
+static_assert(sizeof(AttnFocusSpan) == 16, "AttnFocusSpan must be 16 bytes");
+
+struct __align__(16) AttnFocusTable {
+    int32_t  n_spans;           // 0..RDNA_MAX_FOCUS_SPANS (0 = disabled -> 0.00% overhead!)
+    uint32_t layer_mask_lo;     // bit i = apply at FA layer index i (0..31)
+    uint32_t layer_mask_hi;     // bit (i-32) = apply at FA layer index i (32..63)
+    float    len_comp_gamma_ln; // optional length-dilution slope gamma (natural-log units; * log2(L/L0) == gamma*LOG2E*ln(L/L0)!)
+    float    ref_len;           // reference sequence length L0 (>= 1.0f, default 1024.0f)
+    float    max_boost_log2;    // hard upper clamp in base-2 log space (= max_boost_ln * LOG2E)
+    int32_t  _pad0;
+    int32_t  _pad1;
+    AttnFocusSpan spans[RDNA_MAX_FOCUS_SPANS];
+};
+static_assert(sizeof(AttnFocusTable) == 288, "AttnFocusTable must be 288 bytes");
+
+__device__ __forceinline__ bool attn_focus_layer_active(
+        const AttnFocusTable * __restrict__ f, int fa_layer_idx) {
+    if (f == nullptr) return false;
+    if (f->n_spans <= 0) return false;
+    if (fa_layer_idx < 0 || fa_layer_idx >= 64) return false;
+    uint32_t mask = (fa_layer_idx < 32) ? f->layer_mask_lo : f->layer_mask_hi;
+    return ((mask >> (fa_layer_idx & 31)) & 1u) != 0u;
+}
+
+__device__ __forceinline__ bool attn_focus_page_active(
+        const AttnFocusTable * __restrict__ f, int pg_pos0, int pg_pos1, int query_pos_max) {
+    int n = f->n_spans;
+    if (n > RDNA_MAX_FOCUS_SPANS) n = RDNA_MAX_FOCUS_SPANS;
+    for (int i = 0; i < n; ++i) {
+        int s0 = f->spans[i].start;
+        int s1 = f->spans[i].end;
+        if (s0 < pg_pos1 && s1 > pg_pos0 && query_pos_max >= s1) return true;
+    }
+    return false;
+}
+
+__device__ __forceinline__ float attn_focus_bias_log2(
+        const AttnFocusTable * __restrict__ f, int k_pos, int q_pos) {
+    int n = f->n_spans;
+    if (n > RDNA_MAX_FOCUS_SPANS) n = RDNA_MAX_FOCUS_SPANS;
+    float best = 0.0f;
+    bool hit = false;
+    for (int i = 0; i < n; ++i) {
+        int s0 = f->spans[i].start;
+        int s1 = f->spans[i].end;
+        if (q_pos >= s1 && k_pos >= s0 && k_pos < s1) {
+            float b = f->spans[i].boost_log2;
+            if (!hit || b > best) { best = b; hit = true; }
+        }
+    }
+    if (!hit || best <= 0.0f) return 0.0f;
+    float gamma = f->len_comp_gamma_ln;
+    if (gamma > 0.0f) {
+        float ref = fmaxf(1.0f, f->ref_len);
+        float ratio = (float)(q_pos + 1) / ref;
+        if (ratio > 1.0f) {
+            // Exact identity: (gamma_ln * ln(ratio)) * log2(e) == gamma_ln * log2(ratio)
+            best += gamma * log2f(ratio);
+        }
+    }
+    float cap = f->max_boost_log2;
+    if (cap > 0.0f && best > cap) best = cap;
+    return best;
+}
 
 struct __align__(16) KVQ8HeadTok {
     int8_t qs[256];
@@ -971,7 +1048,124 @@ void gdn_norm_gate_generic_kernel(
     out[h * 128 + tid] = ov * wr[0] * ssm_norm[tid] * silu_f(z_gate[h * 128 + tid]);
 }
 
-// Generic Full-Attention QK-Norm + Partial NeoX RoPE (64/256) + Q8_0 Paged KV Store (any n_head, n_kv!)
+// Unified 32-Thread 0-LDS 0-Barrier Batched Full-Attention QK-Norm + Partial NeoX RoPE (64/256) + Paged KV Store
+// Supports ALL 3 KV formats (0=q8_0, 1=rdna2, 2=rdna2_k4) and ANY K_TOK (1, 2, 3) in ONE launch (hipGraph-safe)!
+// Replaces legacy 256-thread 3-barrier fa_qknorm_rope_kvstore_generic_kernel + K_TOK loop + slow powf RoPE!
+template <int KV_KIND>
+__global__ __launch_bounds__(32, 16)
+void fa_qknorm_rope_kvstore_batch_kernel(
+        const float * __restrict__ q_buf, const float * __restrict__ k_buf, const float * __restrict__ v_buf,
+        const float * __restrict__ q_norm_w, const float * __restrict__ k_norm_w,
+        const int32_t * __restrict__ d_pos0, float * __restrict__ q_rot_out,
+        uint8_t * const * __restrict__ page_table, int n_head, int n_kv, float freq_base, float eps) {
+    int h = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
+    int pos = *d_pos0 + b;
+    int base_d = lane * 8;
+    float inv_freq_step = -log2f(freq_base) * (2.0f / 64.0f);
+
+    auto norm_rope_opt_rht = [&](const float * src, const float * nw, float (&x)[8]) {
+        const float4 * s4 = (const float4 *)(src + base_d);
+        const float4 * w4 = (const float4 *)(nw + base_d);
+        float4 a = s4[0], vb = s4[1];
+        x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
+        x[4] = vb.x; x[5] = vb.y; x[6] = vb.z; x[7] = vb.w;
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) ss = __fmaf_rn(x[j], x[j], ss);
+        float inv_rms = rsqrtf(warp_reduce_sum32(ss) * (1.0f / 256.0f) + eps);
+        float4 wa = w4[0], wb = w4[1];
+        x[0] *= inv_rms * wa.x; x[1] *= inv_rms * wa.y; x[2] *= inv_rms * wa.z; x[3] *= inv_rms * wa.w;
+        x[4] *= inv_rms * wb.x; x[5] *= inv_rms * wb.y; x[6] *= inv_rms * wb.z; x[7] *= inv_rms * wb.w;
+
+        // Partial NeoX RoPE (dims 0..63): lane 0..3 holds 0..31, lane 4..7 holds 32..63 -> exact xor-4 partner!
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float partner = __shfl_xor(x[j], 4, 32);
+            if (lane < 8) {
+                int pair = ((lane & 3) << 3) + j;
+                float th = (float)pos * exp2f((float)pair * inv_freq_step);
+                float st, ct;
+                sincosf(th, &st, &ct);
+                x[j] = (lane < 4) ? (x[j] * ct - partner * st) : (partner * st + x[j] * ct);
+            }
+        }
+        if constexpr (KV_KIND != 0) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) x[j] *= kv_rht_sign(base_d + j);
+            warp_fwht256(x, lane);
+        }
+    };
+
+    if (h < n_head) {
+        float q[8];
+        norm_rope_opt_rht(q_buf + ((size_t)b * n_head + h) * 512, q_norm_w, q);
+        float4 * dst4 = (float4 *)(q_rot_out + ((size_t)b * n_head + h) * 256 + base_d);
+        dst4[0] = make_float4(q[0], q[1], q[2], q[3]);
+        dst4[1] = make_float4(q[4], q[5], q[6], q[7]);
+    } else {
+        int kvh = h - n_head;
+        float k[8], v[8];
+        norm_rope_opt_rht(k_buf + ((size_t)b * n_kv + kvh) * 256, k_norm_w, k);
+        const float4 * v4 = (const float4 *)(v_buf + ((size_t)b * n_kv + kvh) * 256 + base_d);
+        float4 va = v4[0], vb = v4[1];
+        v[0] = va.x; v[1] = va.y; v[2] = va.z; v[3] = va.w;
+        v[4] = vb.x; v[5] = vb.y; v[6] = vb.z; v[7] = vb.w;
+
+        int pg_i = pos / KV_PAGE_SIZE, t_pg = pos % KV_PAGE_SIZE;
+        uint8_t * pg = page_table[pg_i];
+        int slot = kvh * KV_PAGE_SIZE + t_pg;
+
+        if constexpr (KV_KIND == 0) {
+            KVQ8HeadTok * pg8 = (KVQ8HeadTok *)pg;
+            KVQ8HeadTok & kh = pg8[(0 * n_kv + kvh) * KV_PAGE_SIZE + t_pg];
+            KVQ8HeadTok & vh = pg8[(1 * n_kv + kvh) * KV_PAGE_SIZE + t_pg];
+            float ak = 0.0f, av = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { ak = fmaxf(ak, fabsf(k[j])); av = fmaxf(av, fabsf(v[j])); }
+            ak = fmaxf(ak, __shfl_xor(ak, 2, 32)); ak = fmaxf(ak, __shfl_xor(ak, 1, 32));
+            av = fmaxf(av, __shfl_xor(av, 2, 32)); av = fmaxf(av, __shfl_xor(av, 1, 32));
+            float dk = ak * (1.0f / 127.0f), dv = av * (1.0f / 127.0f);
+            float inv_dk = (ak > 0.0f) ? (127.0f / ak) : 0.0f;
+            float inv_dv = (av > 0.0f) ? (127.0f / av) : 0.0f;
+            uint32_t k0 = (uint32_t)(uint8_t)(int8_t)((ak == 0.0f) ? 0 : (int)roundf(k[0] * inv_dk))
+                        | ((uint32_t)(uint8_t)(int8_t)((ak == 0.0f) ? 0 : (int)roundf(k[1] * inv_dk)) << 8)
+                        | ((uint32_t)(uint8_t)(int8_t)((ak == 0.0f) ? 0 : (int)roundf(k[2] * inv_dk)) << 16)
+                        | ((uint32_t)(uint8_t)(int8_t)((ak == 0.0f) ? 0 : (int)roundf(k[3] * inv_dk)) << 24);
+            uint32_t k1 = (uint32_t)(uint8_t)(int8_t)((ak == 0.0f) ? 0 : (int)roundf(k[4] * inv_dk))
+                        | ((uint32_t)(uint8_t)(int8_t)((ak == 0.0f) ? 0 : (int)roundf(k[5] * inv_dk)) << 8)
+                        | ((uint32_t)(uint8_t)(int8_t)((ak == 0.0f) ? 0 : (int)roundf(k[6] * inv_dk)) << 16)
+                        | ((uint32_t)(uint8_t)(int8_t)((ak == 0.0f) ? 0 : (int)roundf(k[7] * inv_dk)) << 24);
+            uint32_t v0 = (uint32_t)(uint8_t)(int8_t)((av == 0.0f) ? 0 : (int)roundf(v[0] * inv_dv))
+                        | ((uint32_t)(uint8_t)(int8_t)((av == 0.0f) ? 0 : (int)roundf(v[1] * inv_dv)) << 8)
+                        | ((uint32_t)(uint8_t)(int8_t)((av == 0.0f) ? 0 : (int)roundf(v[2] * inv_dv)) << 16)
+                        | ((uint32_t)(uint8_t)(int8_t)((av == 0.0f) ? 0 : (int)roundf(v[3] * inv_dv)) << 24);
+            uint32_t v1 = (uint32_t)(uint8_t)(int8_t)((av == 0.0f) ? 0 : (int)roundf(v[4] * inv_dv))
+                        | ((uint32_t)(uint8_t)(int8_t)((av == 0.0f) ? 0 : (int)roundf(v[5] * inv_dv)) << 8)
+                        | ((uint32_t)(uint8_t)(int8_t)((av == 0.0f) ? 0 : (int)roundf(v[6] * inv_dv)) << 16)
+                        | ((uint32_t)(uint8_t)(int8_t)((av == 0.0f) ? 0 : (int)roundf(v[7] * inv_dv)) << 24);
+            *(uint2 *)(kh.qs + base_d) = make_uint2(k0, k1);
+            *(uint2 *)(vh.qs + base_d) = make_uint2(v0, v1);
+            if ((lane & 3) == 0) { kh.d[lane >> 2] = __float2half(dk); vh.d[lane >> 2] = __float2half(dv); }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] *= kv_rht_sign(base_d + j);
+            warp_fwht256(v, lane);
+            if constexpr (KV_KIND == 2) {
+                KVRDNA4HeadTok * pg_k = (KVRDNA4HeadTok *)pg;
+                KVRDNA2HeadTok * pg_v = (KVRDNA2HeadTok *)(pg + (size_t)n_kv * KV_PAGE_SIZE * sizeof(KVRDNA4HeadTok));
+                quant_store_rdna4(k, lane, pg_k[slot]);
+                quant_store_rdna2(v, lane, pg_v[slot]);
+            } else {
+                KVRDNA2HeadTok * pg_k = (KVRDNA2HeadTok *)pg;
+                KVRDNA2HeadTok * pg_v = (KVRDNA2HeadTok *)(pg + (size_t)n_kv * KV_PAGE_SIZE * sizeof(KVRDNA2HeadTok));
+                quant_store_rdna2(k, lane, pg_k[slot]);
+                quant_store_rdna2(v, lane, pg_v[slot]);
+            }
+        }
+    }
+}
+
+// Generic Full-Attention QK-Norm + Partial NeoX RoPE (64/256) + Q8_0 Paged KV Store (legacy compatibility)
 __global__ __launch_bounds__(256, 2)
 void fa_qknorm_rope_kvstore_generic_kernel(
         const float * __restrict__ q_buf, const float * __restrict__ k_buf, const float * __restrict__ v_buf,
@@ -1049,13 +1243,15 @@ void fa_qknorm_rope_kvstore_rdna_kernel(
         x[4] *= inv_rms * wb.x; x[5] *= inv_rms * wb.y; x[6] *= inv_rms * wb.z; x[7] *= inv_rms * wb.w;
 
         // Partial NeoX RoPE (dims 0..63): lane 0..3 holds 0..31, lane 4..7 holds 32..63 -> exact xor-4 partner!
+        float inv_freq_step = -log2f(freq_base) * (2.0f / 64.0f);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             float partner = __shfl_xor(x[j], 4, 32);
             if (lane < 8) {
                 int pair = ((lane & 3) << 3) + j;
-                float th = (float)pos * powf(freq_base, -(2.0f * (float)pair) / 64.0f);
-                float ct = cosf(th), st = sinf(th);
+                float th = (float)pos * exp2f((float)pair * inv_freq_step);
+                float st, ct;
+                sincosf(th, &st, &ct);
                 x[j] = (lane < 4) ? (x[j] * ct - partner * st) : (partner * st + x[j] * ct);
             }
         }
@@ -1185,11 +1381,13 @@ __global__ __launch_bounds__(128, RDNA_KV_LAUNCH_MIN_BLOCKS)
 void fa_decode_splitkv_q8_gqa_kernel(
         const float * __restrict__ q_rot, KVQ8HeadTok * const * __restrict__ page_table,
         const int32_t * __restrict__ d_pos, float * __restrict__ part_m, float * __restrict__ part_l,
-        float * __restrict__ part_o, int n_head, int n_kv) {
+        float * __restrict__ part_o, int n_head, int n_kv,
+        const AttnFocusTable * __restrict__ focus = nullptr, int fa_layer_idx = -1) {
     int grp = blockIdx.x, sp = blockIdx.y, warp_id = threadIdx.y, lane = threadIdx.x;
     int qh_base = grp * GQA;
     int kv_h = qh_base / (n_head / n_kv);
-    int seq_len = *d_pos + 1, n_pages = (seq_len + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+    int q_pos = *d_pos;
+    int seq_len = q_pos + 1, n_pages = (seq_len + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
     if (sp * 4 >= n_pages) {
         if (warp_id == 0 && lane == 0) {
 #pragma unroll
@@ -1202,6 +1400,7 @@ void fa_decode_splitkv_q8_gqa_kernel(
     }
 
     constexpr float LOG2E_OVER_16 = 0.09016844005556021f; // log2(e) / sqrt(256)
+    bool layer_focus = attn_focus_layer_active(focus, fa_layer_idx);
     int32_t q_lo[GQA], q_hi[GQA];
     float dq[GQA], ov[GQA][8], m_run[GQA], l_run[GQA];
 #pragma unroll
@@ -1217,7 +1416,9 @@ void fa_decode_splitkv_q8_gqa_kernel(
 
     int q8_bi = lane >> 2;
     for (int pg_i = sp * 4 + warp_id; pg_i < n_pages; pg_i += FA_SPLIT_KV * 4) {
-        int t_end = min(KV_PAGE_SIZE, seq_len - pg_i * KV_PAGE_SIZE);
+        int pg_pos0 = pg_i * KV_PAGE_SIZE;
+        int t_end = min(KV_PAGE_SIZE, seq_len - pg_pos0);
+        bool pg_focus = layer_focus && attn_focus_page_active(focus, pg_pos0, pg_pos0 + t_end, q_pos);
         const KVQ8HeadTok * pg = page_table[pg_i];
         const KVQ8HeadTok * pg_k = pg + (0 * n_kv + kv_h) * KV_PAGE_SIZE;
         const KVQ8HeadTok * pg_v = pg + (1 * n_kv + kv_h) * KV_PAGE_SIZE;
@@ -1225,15 +1426,19 @@ void fa_decode_splitkv_q8_gqa_kernel(
             const KVQ8HeadTok & kh = pg_k[t];
             float dk = __half2float(kh.d[q8_bi]);
             int2 ki2 = *(const int2 *)(kh.qs + lane * 8);
+            float f_bias = pg_focus ? attn_focus_bias_log2(focus, pg_pos0 + t, q_pos) : 0.0f;
 
             float al_g[GQA], p_g[GQA];
 #pragma unroll
             for (int g = 0; g < GQA; ++g) {
                 int idot = dp4a_ss(ki2.x, q_lo[g], dp4a_ss(ki2.y, q_hi[g], 0));
                 float sc = warp_reduce_sum32((float)idot * (dk * dq[g]));
-                float mn = fmaxf(m_run[g], sc);
-                al_g[g] = exp2f(m_run[g] - mn);
-                p_g[g]  = exp2f(sc - mn);
+                if (f_bias != 0.0f) sc += f_bias;
+                bool upd = (sc > m_run[g]);
+                float mn = upd ? sc : m_run[g];
+                float ev = exp2f(upd ? (m_run[g] - sc) : (sc - m_run[g]));
+                al_g[g]  = upd ? ev : 1.0f;
+                p_g[g]   = upd ? 1.0f : ev;
                 l_run[g] = __fmaf_rn(l_run[g], al_g[g], p_g[g]);
                 m_run[g] = mn;
             }
@@ -1285,11 +1490,13 @@ __global__ __launch_bounds__(128, RDNA_KV_LAUNCH_MIN_BLOCKS)
 void fa_decode_splitkv_rdna_gqa_kernel(
         const float * __restrict__ q_rot, uint8_t * const * __restrict__ page_table,
         const int32_t * __restrict__ d_pos, float * __restrict__ part_m, float * __restrict__ part_l,
-        float * __restrict__ part_o, int n_head, int n_kv) {
+        float * __restrict__ part_o, int n_head, int n_kv,
+        const AttnFocusTable * __restrict__ focus = nullptr, int fa_layer_idx = -1) {
     int grp = blockIdx.x, sp = blockIdx.y, warp_id = threadIdx.y, lane = threadIdx.x;
     int qh_base = grp * GQA;
     int kv_h = qh_base / (n_head / n_kv);
-    int seq_len = *d_pos + 1, n_pages = (seq_len + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+    int q_pos = *d_pos;
+    int seq_len = q_pos + 1, n_pages = (seq_len + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
     if (sp * 4 >= n_pages) {
         if (warp_id == 0 && lane == 0) {
 #pragma unroll
@@ -1308,6 +1515,7 @@ void fa_decode_splitkv_rdna_gqa_kernel(
     constexpr uint32_t HI_BITS = 0x3FC15568u; // 1.51041761f
     constexpr size_t K_STRUCT_SZ = K_4BIT ? sizeof(KVRDNA4HeadTok) : sizeof(KVRDNA2HeadTok);
     size_t v_byte_off = (size_t)n_kv * KV_PAGE_SIZE * K_STRUCT_SZ;
+    bool layer_focus = attn_focus_layer_active(focus, fa_layer_idx);
 
     int grp_i = lane >> 3;
     int32_t q_lo[GQA], q_hi[GQA];
@@ -1325,7 +1533,9 @@ void fa_decode_splitkv_rdna_gqa_kernel(
     }
 
     for (int pg_i = sp * 4 + warp_id; pg_i < n_pages; pg_i += FA_SPLIT_KV * 4) {
-        int t_end = min(KV_PAGE_SIZE, seq_len - pg_i * KV_PAGE_SIZE);
+        int pg_pos0 = pg_i * KV_PAGE_SIZE;
+        int t_end = min(KV_PAGE_SIZE, seq_len - pg_pos0);
+        bool pg_focus = layer_focus && attn_focus_page_active(focus, pg_pos0, pg_pos0 + t_end, q_pos);
         const uint8_t * pg = page_table[pg_i];
         const KVRDNA2HeadTok * pg_v = (const KVRDNA2HeadTok *)(pg + v_byte_off) + kv_h * KV_PAGE_SIZE;
         for (int t = 0; t < t_end; ++t) {
@@ -1349,6 +1559,7 @@ void fa_decode_splitkv_rdna_gqa_kernel(
                 k_lo_s = (int)__builtin_amdgcn_perm(0u, KV2_LUT, s_lo);
                 k_hi_s = (int)__builtin_amdgcn_perm(0u, KV2_LUT, s_hi);
             }
+            float f_bias = pg_focus ? attn_focus_bias_log2(focus, pg_pos0 + t, q_pos) : 0.0f;
 
             float al_g[GQA], p_g[GQA];
 #pragma unroll
@@ -1360,9 +1571,12 @@ void fa_decode_splitkv_rdna_gqa_kernel(
                     idot = dp4a_ss(k_lo_s, q_lo[g], dp4a_ss(k_hi_s, q_hi[g], 0));
                 }
                 float sc = warp_reduce_sum32((float)idot * (dk * dq[g]));
-                float mn = fmaxf(m_run[g], sc);
-                al_g[g] = exp2f(m_run[g] - mn);
-                p_g[g]  = exp2f(sc - mn);
+                if (f_bias != 0.0f) sc += f_bias;
+                bool upd = (sc > m_run[g]);
+                float mn = upd ? sc : m_run[g];
+                float ev = exp2f(upd ? (m_run[g] - sc) : (sc - m_run[g]));
+                al_g[g]  = upd ? ev : 1.0f;
+                p_g[g]   = upd ? 1.0f : ev;
                 l_run[g] = __fmaf_rn(l_run[g], al_g[g], p_g[g]);
                 m_run[g] = mn;
             }
