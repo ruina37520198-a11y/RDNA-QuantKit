@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RDNA-QuantKit Resident OpenAI-Compatible Server (v2.18.2)
+RDNA-QuantKit Resident OpenAI-Compatible Server (v2.20.0)
   - Persistent rdna9070.exe --daemon (0 model reload, 0 per-request hipMalloc!)
   - Real-time Token-by-Token SSE Streaming (UTF-8 multi-byte safe + stop strings + delta.tool_calls)
   - Native OpenAI Tool Calling (tools, tool_choice=auto/none/required/named, role=tool, parallel_tool_calls)
@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
@@ -67,6 +68,8 @@ D_CMD_GET_LOGITS        = 18
 D_CMD_DFLASH_DRAFT      = 19
 D_CMD_DFLASH_VERIFY     = 20
 D_CMD_SET_ATTN_FOCUS    = 21
+D_CMD_BURST_DECODE      = 22
+D_CMD_BURST_MTP3        = 23
 DRAFT_SUB_TILES         = 2048
 MAX_HOST_CKPT_BYTES     = int(2.5 * 1024 * 1024 * 1024)  # 2.5 GiB soft Host-RAM prefix-cache cap
 ATTN_FOCUS_MAX_SPANS    = 16
@@ -215,26 +218,53 @@ def normalize_attn_focus_config(
     }
 
 
+def _span_min_q_pos(span: Sequence[Any]) -> int:
+    """Return effective min_q_pos for a 3-tuple (start, end, boost) or 4-tuple (start, end, boost, min_q_pos)."""
+    if len(span) == 4:
+        return max(int(span[1]), int(span[3]))
+    return int(span[1])
+
+
 def _serialize_attn_focus_wire(
-    spans: Sequence[Tuple[int, int, float]] = (),
+    spans: Sequence[Union[Tuple[int, int, float], Tuple[int, int, float, int]]] = (),
     layer_mask_lo: int = 0,
     layer_mask_hi: int = 0,
     gamma_ln: float = 0.0,
     ref_len: float = 1024.0,
     max_boost_ln: float = 2.5,
+    *,
+    include_min_q_pos: Optional[bool] = None,
 ) -> bytes:
-    """Validate and serialize D_CMD_SET_ATTN_FOCUS wire payload (b'' when disabled)."""
+    """Validate and serialize D_CMD_SET_ATTN_FOCUS wire payload (b'' when disabled).
+
+    Accepts both 3-tuple spans (start, end, boost) and v2 4-tuple spans (start, end, boost, min_q_pos)
+    where min_q_pos >= end prevents premature boosting of footer tokens inside [end, min_q_pos).
+    Emits compact legacy 12B/span (<2if) when all min_q_pos == end (unless include_min_q_pos=True),
+    and extended 16B/span (<3if: start, end, min_q_pos, boost) when any min_q_pos > end
+    (unless include_min_q_pos=False for legacy v2.19.0 daemons without caps&256).
+    """
     if len(spans) > ATTN_FOCUS_MAX_SPANS:
         raise ValueError(
             f"Attention focus exceeds maximum {ATTN_FOCUS_MAX_SPANS} spans (got {len(spans)})"
         )
-    valid_spans: List[Tuple[int, int, float]] = []
+    valid_spans: List[Tuple[int, int, float, int]] = []
     for idx, item in enumerate(spans):
-        if not isinstance(item, (tuple, list)) or len(item) != 3:
-            raise ValueError(f"Invalid attention focus span[{idx}]: expected 3-tuple (start, end, boost)")
-        s_raw, e_raw, b_raw = item
-        if isinstance(s_raw, bool) or not isinstance(s_raw, int) or isinstance(e_raw, bool) or not isinstance(e_raw, int):
-            raise ValueError(f"Invalid attention focus span[{idx}]: start/end must be integers")
+        if not isinstance(item, (tuple, list)) or len(item) not in (3, 4):
+            raise ValueError(
+                f"Invalid attention focus span[{idx}]: expected 3-tuple (start, end, boost) "
+                "or 4-tuple (start, end, boost, min_q_pos)"
+            )
+        if len(item) == 3:
+            s_raw, e_raw, b_raw = item
+            mq_raw = e_raw
+        else:
+            s_raw, e_raw, b_raw, mq_raw = item
+        if (
+            isinstance(s_raw, bool) or not isinstance(s_raw, int)
+            or isinstance(e_raw, bool) or not isinstance(e_raw, int)
+            or isinstance(mq_raw, bool) or not isinstance(mq_raw, int)
+        ):
+            raise ValueError(f"Invalid attention focus span[{idx}]: start/end/min_q_pos must be integers")
         if isinstance(b_raw, bool) or not isinstance(b_raw, (int, float)):
             raise ValueError(f"Invalid attention focus span[{idx}]: boost must be a finite number")
         try:
@@ -245,6 +275,10 @@ def _serialize_attn_focus_wire(
             raise ValueError(
                 f"Invalid attention focus span[{idx}]: require 0 <= start < end <= 2147483647, got [{s_raw}, {e_raw})"
             )
+        if mq_raw < e_raw or mq_raw > 0x7FFFFFFF:
+            raise ValueError(
+                f"Invalid attention focus span[{idx}]: require end <= min_q_pos <= 2147483647, got min_q_pos={mq_raw} < end={e_raw}"
+            )
         if not math.isfinite(b_val) or b_val <= 0.0 or b_val > ATTN_FOCUS_MAX_BOOST:
             raise ValueError(
                 f"Invalid attention focus span[{idx}]: boost must be finite in (0, {ATTN_FOCUS_MAX_BOOST}], got {b_raw!r}"
@@ -254,7 +288,7 @@ def _serialize_attn_focus_wire(
             raise ValueError(
                 f"Invalid attention focus span[{idx}]: boost {b_raw!r} underflows float32 to 0"
             )
-        valid_spans.append((s_raw, e_raw, b_f32))
+        valid_spans.append((s_raw, e_raw, b_f32, mq_raw))
 
     if isinstance(layer_mask_lo, bool) or not isinstance(layer_mask_lo, int) or isinstance(layer_mask_hi, bool) or not isinstance(layer_mask_hi, int):
         raise ValueError("Invalid attention focus layer mask: expected integer bitmasks")
@@ -281,15 +315,58 @@ def _serialize_attn_focus_wire(
     if not math.isfinite(mx_v) or mx_v < 0.0 or mx_v > ATTN_FOCUS_MAX_BOOST:
         raise ValueError(f"Invalid attention focus max_boost: {max_boost_ln!r}")
     mx_f32 = struct.unpack("<f", struct.pack("<f", mx_v))[0]
-    for idx, (_, _, b_val) in enumerate(valid_spans):
+    for idx, (_, _, b_val, _) in enumerate(valid_spans):
         if b_val > mx_f32:
             raise ValueError(
                 f"Invalid attention focus span[{idx}]: boost ({b_val}) exceeds max_boost ({mx_f32})"
             )
 
     hdr = struct.pack("<3I3f", len(valid_spans), m_lo, m_hi, g_v, r_v, mx_v)
-    span_bytes = b"".join(struct.pack("<2if", s, e, b) for s, e, b in valid_spans)
+    any_ext = any(mq > e for _, e, _, mq in valid_spans)
+    use_v2 = bool(include_min_q_pos) if include_min_q_pos is not None else any_ext
+    if use_v2:
+        span_bytes = b"".join(struct.pack("<3if", s, e, mq, b) for s, e, b, mq in valid_spans)
+    else:
+        span_bytes = b"".join(struct.pack("<2if", s, e, b) for s, e, b, _ in valid_spans)
     return hdr + span_bytes
+
+
+def _causal_focus_tag_for_prefix(
+    payload: Optional[Tuple[Sequence[Any], int, int, float, float, float]],
+    eff_enable_pos: int,
+    pos: int,
+) -> Tuple[bytes, int]:
+    """[P1-4] Compute the causal checkpoint focus tag for prefix [0..pos).
+
+    A focus span only alters queries at q_pos >= max(span.min_q_pos, eff_enable_pos).
+    Inside prefix [0..pos) (queries 0..pos-1), ONLY spans with span_mq < pos are causally active!
+    Filtering out post-prefix spans (e.g. per-turn user/RAG spans after hist_prefix_len)
+    restores 100% _turn_slots multi-turn KV cache hits while preserving exact causal soundness.
+    """
+    if payload is None or pos <= eff_enable_pos:
+        return _CKPT_FOCUS_UNBOOSTED
+    spans, m_lo, m_hi, gamma_ln, ref_len, max_boost_ln = payload
+    active_spans = []
+    min_active_en = 1 << 62
+    for sp in spans:
+        sp_mq = max(_span_min_q_pos(sp), int(eff_enable_pos))
+        if sp_mq < pos:
+            active_spans.append(sp)
+            if sp_mq < min_active_en:
+                min_active_en = sp_mq
+    if not active_spans:
+        return _CKPT_FOCUS_UNBOOSTED
+    wire = _serialize_attn_focus_wire(
+        spans=active_spans,
+        layer_mask_lo=m_lo,
+        layer_mask_hi=m_hi,
+        gamma_ln=gamma_ln,
+        ref_len=ref_len,
+        max_boost_ln=max_boost_ln,
+    )
+    if not wire:
+        return _CKPT_FOCUS_UNBOOSTED
+    return (wire, int(min_active_en))
 
 
 def _find_subsequence_kmp(haystack: Sequence[int], needle: Sequence[int]) -> int:
@@ -327,7 +404,7 @@ def _get_ckpt_focus_map(daemon: Any) -> Dict[int, Tuple[bytes, int]]:
     fmap = getattr(daemon, "checkpoint_focus", None)
     if fmap is None:
         fmap = {}
-        setattr(daemon, "checkpoint_focus", fmap)
+        daemon.checkpoint_focus = fmap
     return fmap
 
 
@@ -2254,6 +2331,10 @@ class RDNADaemonClient:
         moe_cpu_experts: str = "0",
         moe_cpu_threads: int = 0,
         moe_dynamic_cache: bool = True,
+        burst_steps: int = 4,
+        max_restarts_per_window: int = 3,
+        restart_window_sec: float = 60.0,
+        respawn_info_timeout_sec: float = 120.0,
     ) -> None:
         if mtp_path is not None and dflash_path is not None:
             raise ValueError("mtp_path and dflash_path are mutually exclusive; supply only one speculative sidecar")
@@ -2279,6 +2360,12 @@ class RDNADaemonClient:
         self.moe_cpu_experts_spec = str(moe_cpu_experts or "0").strip()
         self.moe_cpu_threads_req = max(0, int(moe_cpu_threads))
         self.moe_dynamic_cache_req = bool(moe_dynamic_cache)
+        self.burst_steps = max(0, min(8, int(burst_steps)))
+        self.max_restarts_per_window = max(0, int(max_restarts_per_window))
+        self.restart_window_sec = max(1.0, float(restart_window_sec))
+        self.respawn_info_timeout_sec = max(0.01, float(respawn_info_timeout_sec))
+        self._restart_times: collections.deque = collections.deque()
+        self.restart_count: int = 0
         self._win32_job_handle: Optional[int] = None
         self.lock = threading.Lock()
 
@@ -2328,25 +2415,61 @@ class RDNADaemonClient:
         if self.moe_cpu_threads_req > 0:
             cmd.extend(["--moe-cpu-threads", str(self.moe_cpu_threads_req)])
 
+        self._spawn_cmd: List[str] = cmd
+        self._spawn_env: Dict[str, str] = env
+
+        # Prefix Cache bookkeeping:
+        #   slots 0..3 = 4-slot LRU system-prompt cache (multi-locale zh/en/ja/custom!)
+        #   slots 4..7 = 4-slot LRU multi-turn history cache (8 independent slots total!)
+        self.active_tokens: List[int] = []
+        self.checkpoints: Dict[int, Tuple[int, ...]] = {}
+        self.checkpoint_focus: Dict[int, Tuple[bytes, int]] = {}
+        self._sys_slots: Tuple[int, ...] = (0, 1, 2, 3)
+        self._turn_slots: Tuple[int, ...] = (4, 5, 6, 7)
+        self._slot_lru: "collections.OrderedDict[int, int]" = collections.OrderedDict()  # slot -> est_bytes
+        self._next_turn_slot = 1  # legacy fallback when !has_full_kv_ckpt
+        self._last_attn_focus_wire: Optional[bytes] = None
+        self.active_focus_wire: bytes = b""
+        self.active_focus_enable_pos: int = 1 << 62
+        self.active_focus_payload: Optional[Tuple[Sequence[Any], int, int, float, float, float]] = None
+
+        self._spawn_process()
+        try:
+            info = self.cmd_info()
+        except Exception:
+            self.shutdown()
+            raise
+        self._apply_info(info)
+
+    def _close_process_handles(self) -> None:
+        for stream in (getattr(self, "_in", None), getattr(self, "_out", None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        self._in = None  # type: ignore[assignment]
+        self._out = None  # type: ignore[assignment]
+        job_h = getattr(self, "_win32_job_handle", None)
+        if job_h is not None:
+            self._win32_job_handle = None
+            _close_win32_handle(job_h)
+
+    def _spawn_process(self) -> None:
         self.proc = subprocess.Popen(
-            cmd,
+            self._spawn_cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=None,  # stream daemon logs directly to server stderr
             bufsize=0,
-            env=env,
+            env=self._spawn_env,
         )
         self._win32_job_handle = _attach_win32_kill_on_close_job(self.proc.pid)
         assert self.proc.stdin is not None and self.proc.stdout is not None
         self._in = self.proc.stdin
         self._out = self.proc.stdout
 
-        # Fetch model/engine info (blocks until model + hipGraphs finish loading)
-        try:
-            info = self.cmd_info()
-        except Exception:
-            self.shutdown()
-            raise
+    def _apply_info(self, info: Dict[str, Any]) -> None:
         self.n_vocab = info["n_vocab"]
         self.n_embd = info["n_embd"]
         self.n_layer = info["n_layer"]
@@ -2360,7 +2483,7 @@ class RDNADaemonClient:
         self.has_trunk_k3 = bool(info["has_trunk_k3"])
         self.has_ckpt_drop = bool(info["has_ckpt_drop"])
         self.has_cpu_embd = bool(info.get("has_cpu_embd", self.cpu_embd))
-        self.has_dflash = bool(info.get("has_dflash", dflash_path is not None))
+        self.has_dflash = bool(info.get("has_dflash", self.dflash_path is not None))
         self.has_cpu_moe = bool(info.get("has_cpu_moe", False))
         self.moe_dynamic_cache = bool(info.get("moe_dynamic_cache", False))
         self.moe_gpu_experts = int(info.get("moe_gpu_experts", 0))
@@ -2368,21 +2491,100 @@ class RDNADaemonClient:
         self.moe_cpu_threads = int(info.get("moe_cpu_threads", 0))
         self.moe_cpu_isa = str(info.get("moe_cpu_isa", ""))
         self.has_attn_focus = bool(info.get("has_attn_focus", False))
+        self.has_attn_focus_v2 = bool(info.get("has_attn_focus_v2", False))
+        self.has_burst_decode = bool(info.get("has_burst_decode", False))
+        self.has_burst_mtp3 = bool(info.get("has_burst_mtp3", False))
         self.n_fa_layers = int(info.get("n_fa_layers", self.n_layer if self.gdn_snap_bytes == 0 else max(1, self.n_layer // 4)))
-        self._last_attn_focus_wire: Optional[bytes] = None
-        self.active_focus_wire: bytes = b""
-        self.active_focus_enable_pos: int = 1 << 62
 
-        # Prefix Cache bookkeeping:
-        #   slots 0..3 = 4-slot LRU system-prompt cache (multi-locale zh/en/ja/custom!)
-        #   slots 4..7 = 4-slot LRU multi-turn history cache (8 independent slots total!)
-        self.active_tokens: List[int] = []
-        self.checkpoints: Dict[int, Tuple[int, ...]] = {}
-        self.checkpoint_focus: Dict[int, Tuple[bytes, int]] = {}
-        self._sys_slots: Tuple[int, ...] = (0, 1, 2, 3)
-        self._turn_slots: Tuple[int, ...] = (4, 5, 6, 7)
-        self._slot_lru: "collections.OrderedDict[int, int]" = collections.OrderedDict()  # slot -> est_bytes
-        self._next_turn_slot = 1  # legacy fallback when !has_full_kv_ckpt
+    def _clear_cached_state(self) -> None:
+        self.active_tokens.clear()
+        self.checkpoints.clear()
+        _get_ckpt_focus_map(self).clear()
+        self._slot_lru.clear()
+        self._last_attn_focus_wire = None
+        self.active_focus_wire = b""
+        self.active_focus_enable_pos = 1 << 62
+        self.active_focus_payload = None
+
+    def is_alive(self) -> bool:
+        proc = getattr(self, "proc", None)
+        return proc is not None and proc.poll() is None
+
+    def ensure_alive_or_restart(self) -> bool:
+        """[P2-6] Verify daemon subprocess is alive; if crashed, rate-limit & respawn cleanly.
+        CALLER MUST HOLD self.lock."""
+        if self.is_alive():
+            return True
+        max_r = int(getattr(self, "max_restarts_per_window", 3))
+        win_s = float(getattr(self, "restart_window_sec", 60.0))
+        if max_r <= 0 or not getattr(self, "_spawn_cmd", None):
+            return False
+        now = time.monotonic()
+        rtimes = getattr(self, "_restart_times", None)
+        if rtimes is None:
+            rtimes = collections.deque()
+            self._restart_times = rtimes
+        while rtimes and (now - rtimes[0]) > win_s:
+            rtimes.popleft()
+        if len(rtimes) >= max_r:
+            print(
+                f"[RDNA-SERVER] ERROR: Daemon restart rate limit exceeded ({max_r} restarts within {win_s:.0f}s); staying offline.",
+                file=sys.stderr, flush=True,
+            )
+            return False
+
+        old_rc = self.proc.poll() if getattr(self, "proc", None) is not None else None
+        rtimes.append(now)
+        self._clear_cached_state()
+        self._close_process_handles()
+        print(
+            f"[RDNA-SERVER] WARNING: Inference daemon exited (rc={old_rc}); attempting automatic respawn "
+            f"({len(rtimes)}/{max_r} in {win_s:.0f}s window)...",
+            file=sys.stderr, flush=True,
+        )
+        try:
+            self._spawn_process()
+            timeout_s = max(0.01, float(getattr(self, "respawn_info_timeout_sec", 120.0)))
+            info_box: List[Dict[str, Any]] = []
+            err_box: List[BaseException] = []
+
+            def _fetch_info() -> None:
+                try:
+                    info_box.append(self.cmd_info())
+                except BaseException as exc_inner:
+                    err_box.append(exc_inner)
+
+            t_info = threading.Thread(target=_fetch_info, daemon=True)
+            t_info.start()
+            t_info.join(timeout=timeout_s)
+            if t_info.is_alive():
+                raise TimeoutError(f"Daemon cmd_info handshake timed out after {timeout_s:.2f}s")
+            if err_box:
+                raise err_box[0]
+            if not info_box:
+                raise RuntimeError("Daemon cmd_info returned no result")
+            info = info_box[0]
+            self._apply_info(info)
+            self._clear_cached_state()
+            self.restart_count = int(getattr(self, "restart_count", 0)) + 1
+            print(
+                f"[RDNA-SERVER] Daemon respawn succeeded (total_restarts={self.restart_count}, max_ctx={self.max_ctx_toks}).",
+                file=sys.stderr, flush=True,
+            )
+            return True
+        except Exception as exc:
+            print(
+                f"[RDNA-SERVER] ERROR: Daemon respawn failed ({type(exc).__name__}).",
+                file=sys.stderr, flush=True,
+            )
+            try:
+                if getattr(self, "proc", None) is not None and self.proc.poll() is None:
+                    self.proc.kill()
+                    self.proc.wait(timeout=2)
+            except Exception:
+                pass
+            self._close_process_handles()
+            return False
 
     def _daemon_exit_code_and_hint(self) -> Tuple[Optional[int], str]:
         rc = self.proc.poll()
@@ -2465,6 +2667,9 @@ class RDNADaemonClient:
             "has_cpu_moe": has_cpu_moe,
             "moe_dynamic_cache": bool(caps & 64),
             "has_attn_focus": has_attn_focus,
+            "has_attn_focus_v2": bool(caps & 256),
+            "has_burst_decode": bool(caps & 512),
+            "has_burst_mtp3": bool(caps & 1024),
             "n_fa_layers": int(n_fa_layers),
             "moe_gpu_experts": int(moe_gpu_exp),
             "moe_cpu_experts": int(moe_cpu_exp),
@@ -2500,6 +2705,7 @@ class RDNADaemonClient:
         self._last_attn_focus_wire = None
         self.active_focus_wire = b""
         self.active_focus_enable_pos = 1 << 62
+        self.active_focus_payload = None
         if clear_ckpts or not self.has_full_kv_ckpt:
             if self.has_ckpt_drop:
                 for sl in list(self.checkpoints.keys()):
@@ -2862,7 +3068,7 @@ class RDNADaemonClient:
 
     def cmd_set_attn_focus(
         self,
-        spans: Sequence[Tuple[int, int, float]] = (),
+        spans: Sequence[Union[Tuple[int, int, float], Tuple[int, int, float, int]]] = (),
         layer_mask_lo: int = 0,
         layer_mask_hi: int = 0,
         gamma_ln: float = 0.0,
@@ -2879,6 +3085,7 @@ class RDNADaemonClient:
             gamma_ln=gamma_ln,
             ref_len=ref_len,
             max_boost_ln=max_boost_ln,
+            include_min_q_pos=(None if getattr(self, "has_attn_focus_v2", True) else False),
         )
         if wire:
             n_fa = int(getattr(self, "n_fa_layers", 0))
@@ -2900,6 +3107,94 @@ class RDNADaemonClient:
             raise RuntimeError(f"Daemon D_CMD_SET_ATTN_FOCUS({kind}) rejected (code={ok})")
         self._last_attn_focus_wire = wire
         return True
+
+    def cmd_burst_decode(
+        self,
+        in_tok: int,
+        pos0: int,
+        max_steps: int,
+        save_h: bool,
+        sp: bytes,
+        stop_ids: Sequence[int] = (),
+        hist_ids: bytes = b"",
+        hist_cnts: bytes = b"",
+        nh: int = 0,
+    ) -> List[int]:
+        """[Opt #2] Run 1..16 unconstrained graphed K=1 steps in a single RPC round-trip."""
+        steps_u = max(1, min(16, int(max_steps)))
+        stops_clean = [int(t) for t in stop_ids if 0 <= int(t) < self.n_vocab][:32]
+        n_stops = len(stops_clean)
+        stop_blob = struct.pack(f"<{n_stops}i", *stops_clean) if n_stops else b""
+        hdr = struct.pack("<iiBBBB", int(in_tok), int(pos0), steps_u, 1 if save_h else 0, n_stops, 0)
+        body = hdr + sp + struct.pack("<II", int(nh), 0) + stop_blob + hist_ids + hist_cnts
+        raw = self._rpc(D_CMD_BURST_DECODE, body)
+        if len(raw) < 4:
+            raise RuntimeError(f"Daemon D_CMD_BURST_DECODE response truncated ({len(raw)} bytes < 4)")
+        n_emit = struct.unpack("<i", raw[:4])[0]
+        if n_emit < 1:
+            raise RuntimeError(f"Daemon D_CMD_BURST_DECODE rejected (code={n_emit}, pos={pos0})")
+        if n_emit > steps_u:
+            raise RuntimeError(f"Daemon D_CMD_BURST_DECODE emitted too many tokens ({n_emit} > {steps_u})")
+        if len(raw) != 4 + 4 * n_emit:
+            raise RuntimeError(f"Daemon D_CMD_BURST_DECODE frame size mismatch ({len(raw)} != {4 + 4 * n_emit})")
+        emitted = list(struct.unpack(f"<{n_emit}i", raw[4:]))
+        n_voc = int(getattr(self, "n_vocab", 0))
+        if n_voc > 0 and any(t < 0 or t >= n_voc for t in emitted):
+            raise RuntimeError("Daemon D_CMD_BURST_DECODE returned out-of-range token id")
+        return emitted
+
+    def cmd_burst_mtp3(
+        self,
+        cur_tok: int,
+        d1: int,
+        d2: int,
+        trunk_pos: int,
+        max_steps: int,
+        max_toks_out: int,
+        sp: bytes,
+        stop_ids: Sequence[int] = (),
+        hist_ids: bytes = b"",
+        hist_cnts: bytes = b"",
+        nh: int = 0,
+    ) -> Tuple[int, int, int, int, int, List[int]]:
+        """[Opt #2] Run 1..8 unconstrained graphed MTP3 verify+draft steps in a single RPC round-trip."""
+        steps_u = max(1, min(8, int(max_steps)))
+        toks_u = max(1, min(24, int(max_toks_out)))
+        stops_clean = [int(t) for t in stop_ids if 0 <= int(t) < self.n_vocab][:32]
+        n_stops = len(stops_clean)
+        stop_blob = struct.pack(f"<{n_stops}i", *stops_clean) if n_stops else b""
+        hdr = struct.pack(
+            "<iiiiBBBB",
+            int(cur_tok), int(d1), int(d2), int(trunk_pos),
+            steps_u, toks_u, n_stops, 0,
+        )
+        body = hdr + sp + struct.pack("<II", int(nh), 0) + stop_blob + hist_ids + hist_cnts
+        raw = self._rpc(D_CMD_BURST_MTP3, body)
+        if len(raw) < 24:
+            raise RuntimeError(f"Daemon D_CMD_BURST_MTP3 response truncated ({len(raw)} bytes < 24)")
+        steps_done, acc1_cnt, acc2_cnt, next_d1, next_d2, n_emit = struct.unpack("<6i", raw[:24])
+        if steps_done < 0:
+            raise RuntimeError(f"Daemon D_CMD_BURST_MTP3 rejected (code={steps_done}, pos={trunk_pos})")
+        if steps_done > steps_u or acc1_cnt < 0 or acc2_cnt < 0 or acc2_cnt > acc1_cnt or acc1_cnt > steps_done:
+            raise RuntimeError(
+                f"Daemon D_CMD_BURST_MTP3 invalid counters (steps={steps_done}/{steps_u}, acc1={acc1_cnt}, acc2={acc2_cnt})"
+            )
+        if n_emit < 0 or n_emit > toks_u or n_emit != (steps_done + acc1_cnt + acc2_cnt):
+            raise RuntimeError(
+                f"Daemon D_CMD_BURST_MTP3 emission mismatch (n_emit={n_emit}, expected={steps_done + acc1_cnt + acc2_cnt}, cap={toks_u})"
+            )
+        if len(raw) != 24 + 4 * n_emit:
+            raise RuntimeError(f"Daemon D_CMD_BURST_MTP3 frame size mismatch ({len(raw)} != {24 + 4 * n_emit})")
+        emitted = list(struct.unpack(f"<{n_emit}i", raw[24:])) if n_emit > 0 else []
+        n_voc = int(getattr(self, "n_vocab", 0))
+        if n_voc > 0:
+            if any(t < 0 or t >= n_voc for t in emitted):
+                raise RuntimeError("Daemon D_CMD_BURST_MTP3 returned out-of-range emitted token id")
+            if (next_d1 != -1 and (next_d1 < 0 or next_d1 >= n_voc)) or (
+                next_d2 != -1 and (next_d2 < 0 or next_d2 >= n_voc)
+            ):
+                raise RuntimeError("Daemon D_CMD_BURST_MTP3 returned out-of-range draft token id")
+        return steps_done, acc1_cnt, acc2_cnt, next_d1, next_d2, emitted
 
     def shutdown(self) -> None:
         acquired = self.lock.acquire(timeout=3.0)
@@ -3811,8 +4106,12 @@ class RDNAInferenceEngine:
                 skip_sink_tokens=int(eff_cfg.get("skip_sink_tokens", 4)),
             )
             if sys_span is not None:
-                spans.append((sys_span[0], sys_span[1], sys_boost))
-                focus_enable_pos = min(focus_enable_pos, int(sys_prefix_len))
+                mq_sys = max(int(sys_span[1]), int(sys_prefix_len))
+                if mq_sys > sys_span[1]:
+                    spans.append((sys_span[0], sys_span[1], sys_boost, mq_sys))  # type: ignore[arg-type]
+                else:
+                    spans.append((sys_span[0], sys_span[1], sys_boost))
+                focus_enable_pos = min(focus_enable_pos, mq_sys)
 
         if extra_spans:
             enc_fn = self._tok_encode if hasattr(self, "_tok_encode") else (lambda s, add_bos=True: self.tok.encode(s))
@@ -4396,22 +4695,20 @@ class RDNAInferenceEngine:
         elif focus_enable_pos is not None:
             eff_enable_pos = max(0, int(focus_enable_pos))
         else:
-            min_end = min(e for _, e, _ in attn_focus_payload[0])
+            min_end = min(_span_min_q_pos(sp) for sp in attn_focus_payload[0])
             if 0 < sys_prefix_len < len(prompt_ids) and min_end >= max(0, sys_prefix_len - 4):
                 eff_enable_pos = sys_prefix_len
             else:
                 eff_enable_pos = min_end
 
         def _needed_focus_tag(pos: int) -> Tuple[bytes, int]:
-            if not req_focus_wire or pos <= eff_enable_pos:
-                return _CKPT_FOCUS_UNBOOSTED
-            return (req_focus_wire, eff_enable_pos)
+            return _causal_focus_tag_for_prefix(attn_focus_payload, eff_enable_pos, pos)
 
         best_slot = -1
         best_pos = 0
         if d.has_full_kv_ckpt:
             # Self-contained Host-RAM checkpoints (GDN + FA KV + MTP KV): match across ALL 8 slots
-            # ONLY when token prefix, exact wire payload, AND activation position match!
+            # ONLY when token prefix AND causally active focus tag for [0..pos) match!
             for slot, ck_toks in d.checkpoints.items():
                 pos = len(ck_toks)
                 if 0 < pos < len(prompt_ids) and pos > best_pos:
@@ -4420,21 +4717,23 @@ class RDNAInferenceEngine:
                         best_pos = pos
         else:
             # Legacy v2.11 fallback: checkpoints share live GPU FA KV -> require pos <= LCP(active_tokens)
-            # AND focus-compatible live KV state (same wire + activation position, or both unboosted <= pos).
+            # AND causally identical live KV focus tag at [0..pos).
             lcp = 0
             max_cmp = min(len(prompt_ids), len(d.active_tokens))
             while lcp < max_cmp and prompt_ids[lcp] == d.active_tokens[lcp]:
                 lcp += 1
             act_wire = getattr(d, "active_focus_wire", b"")
             act_en = int(getattr(d, "active_focus_enable_pos", 1 << 62))
+            act_payload = getattr(d, "active_focus_payload", None)
             for slot, ck_toks in d.checkpoints.items():
                 pos = len(ck_toks)
                 if 0 < pos <= lcp and pos < len(prompt_ids) and pos > best_pos:
-                    live_ok = (
-                        (act_wire == req_focus_wire and act_en == eff_enable_pos)
-                        or (pos <= act_en and pos <= eff_enable_pos)
-                    )
-                    if live_ok and ckpt_focus.get(slot, _CKPT_FOCUS_UNBOOSTED) == _needed_focus_tag(pos) and tuple(prompt_ids[:pos]) == ck_toks:
+                    need_tag = _needed_focus_tag(pos)
+                    if act_payload is not None:
+                        live_tag = _causal_focus_tag_for_prefix(act_payload, act_en, pos)
+                    else:
+                        live_tag = _CKPT_FOCUS_UNBOOSTED if (not act_wire or pos <= act_en) else (act_wire, act_en)
+                    if live_tag == need_tag and ckpt_focus.get(slot, _CKPT_FOCUS_UNBOOSTED) == need_tag and tuple(prompt_ids[:pos]) == ck_toks:
                         best_slot = slot
                         best_pos = pos
 
@@ -4489,32 +4788,63 @@ class RDNAInferenceEngine:
         elif not restored and not auxiliary and 64 <= sys_prefix_len < len(prompt_ids):
             cuts.append((sys_prefix_len, (0,), None, True))
 
+        has_v2 = bool(getattr(d, "has_attn_focus_v2", True))
         # Prefix invariance guarantee (independent of >=64-token checkpoint eligibility):
         # Always split prefill at eff_enable_pos (e.g. short System Prompts <64 tokens) so
         # [0..eff_enable_pos) ALWAYS prefills with Attention Focus OFF and [eff_enable_pos..N) with ON.
-        if (
-            req_focus_wire
-            and cur_pos < eff_enable_pos < len(prompt_ids)
-            and not any(c[0] == eff_enable_pos for c in cuts)
-        ):
-            cuts.append((eff_enable_pos, (), None, False))
-            cuts.sort(key=lambda c: c[0])
+        # [Slice A P1 #1] On legacy daemons (!has_attn_focus_v2), the GPU checks q_pos >= span.end
+        # instead of q_pos >= span.min_q_pos, so we MUST also split at every delayed activation
+        # boundary (max(span.min_q_pos, eff_enable_pos) > span.end) and install ONLY spans active
+        # for each segment so footer tokens in [span.end .. span.min_q_pos) are never boosted!
+        if req_focus_wire:
+            split_positions: List[int] = [eff_enable_pos]
+            if not has_v2 and attn_focus_payload is not None:
+                for sp in attn_focus_payload[0]:
+                    sp_act = max(_span_min_q_pos(sp), eff_enable_pos)
+                    if sp_act > int(sp[1]):
+                        split_positions.append(sp_act)
+            added_split = False
+            for sp_pos in sorted(set(split_positions)):
+                if cur_pos < sp_pos < len(prompt_ids) and not any(c[0] == sp_pos for c in cuts):
+                    cuts.append((sp_pos, (), None, False))
+                    added_split = True
+            if added_split:
+                cuts.sort(key=lambda c: c[0])
 
         can_set_focus = bool(getattr(d, "has_attn_focus", False)) and callable(getattr(d, "cmd_set_attn_focus", None))
         focus_applied = False
+        last_legacy_spans: Optional[Tuple[Any, ...]] = None
         if not req_focus_wire:
             if can_set_focus:
                 d.cmd_set_attn_focus()
             focus_applied = True
+            last_legacy_spans = ()
 
-        for cut_pos, pool, allowed_victims, save_ckpt in cuts:
-            if req_focus_wire and can_set_focus:
-                if cut_pos <= eff_enable_pos:
+        def _apply_focus_for_seg(seg_end: int) -> None:
+            nonlocal focus_applied, last_legacy_spans
+            if not (req_focus_wire and can_set_focus):
+                return
+            assert attn_focus_payload is not None
+            if has_v2:
+                if seg_end <= eff_enable_pos:
                     d.cmd_set_attn_focus()
                 elif not focus_applied:
-                    assert attn_focus_payload is not None
                     d.cmd_set_attn_focus(*attn_focus_payload)
                     focus_applied = True
+                return
+            spans_all, m_lo, m_hi, g_ln, r_len, mx_b = attn_focus_payload
+            seg_spans = [sp for sp in spans_all if max(_span_min_q_pos(sp), eff_enable_pos) < seg_end]
+            seg_key = tuple(seg_spans)
+            if seg_key == last_legacy_spans:
+                return
+            if not seg_spans:
+                d.cmd_set_attn_focus()
+            else:
+                d.cmd_set_attn_focus(seg_spans, m_lo, m_hi, g_ln, r_len, mx_b)
+            last_legacy_spans = seg_key
+
+        for cut_pos, pool, allowed_victims, save_ckpt in cuts:
+            _apply_focus_for_seg(cut_pos)
             total_pp_ms += d.cmd_prefill(
                 cur_pos,
                 prompt_ids[cur_pos:cut_pos],
@@ -4530,13 +4860,7 @@ class RDNAInferenceEngine:
             cur_pos = cut_pos
             has_prev_h = True
 
-        if req_focus_wire and not focus_applied and can_set_focus:
-            if len(prompt_ids) <= eff_enable_pos:
-                d.cmd_set_attn_focus()
-            else:
-                assert attn_focus_payload is not None
-                d.cmd_set_attn_focus(*attn_focus_payload)
-                focus_applied = True
+        _apply_focus_for_seg(len(prompt_ids))
         total_pp_ms += d.cmd_prefill(
             cur_pos,
             prompt_ids[cur_pos:],
@@ -4544,13 +4868,26 @@ class RDNAInferenceEngine:
             warm_mtp=d.has_mtp,
             has_prev_h=has_prev_h,
         )
-        if req_focus_wire and not focus_applied and can_set_focus:
+        if req_focus_wire and can_set_focus:
             assert attn_focus_payload is not None
-            d.cmd_set_attn_focus(*attn_focus_payload)
-            focus_applied = True
+            if has_v2:
+                if not focus_applied:
+                    d.cmd_set_attn_focus(*attn_focus_payload)
+                    focus_applied = True
+            else:
+                spans_all, m_lo, m_hi, g_ln, r_len, mx_b = attn_focus_payload
+                dec_spans = [sp for sp in spans_all if max(_span_min_q_pos(sp), eff_enable_pos) <= len(prompt_ids)]
+                dec_key = tuple(dec_spans)
+                if dec_key != last_legacy_spans:
+                    if not dec_spans:
+                        d.cmd_set_attn_focus()
+                    else:
+                        d.cmd_set_attn_focus(dec_spans, m_lo, m_hi, g_ln, r_len, mx_b)
+                    last_legacy_spans = dec_key
         d.active_tokens = list(prompt_ids)
         d.active_focus_wire = req_focus_wire
         d.active_focus_enable_pos = eff_enable_pos
+        d.active_focus_payload = attn_focus_payload
         return cached_toks, total_pp_ms
 
     def _save_turn_checkpoint(
@@ -4559,14 +4896,20 @@ class RDNAInferenceEngine:
         *,
         focus_wire: bytes = b"",
         focus_enable_pos: int = 1 << 62,
+        attn_focus_payload: Optional[Tuple[Sequence[Any], int, int, float, float, float]] = None,
     ) -> None:
         d = self.daemon
         if len(tokens) < 16:
             return
         ckpt_focus = _get_ckpt_focus_map(d)
-        turn_tag: Tuple[bytes, int] = (
-            _CKPT_FOCUS_UNBOOSTED if (not focus_wire or len(tokens) <= focus_enable_pos) else (focus_wire, int(focus_enable_pos))
-        )
+        if attn_focus_payload is not None:
+            turn_tag = _causal_focus_tag_for_prefix(attn_focus_payload, int(focus_enable_pos), len(tokens))
+        else:
+            turn_tag = (
+                _CKPT_FOCUS_UNBOOSTED
+                if (not focus_wire or len(tokens) <= focus_enable_pos)
+                else (focus_wire, int(focus_enable_pos))
+            )
         tok_tup = tuple(tokens)
         for existing_slot, existing_toks in d.checkpoints.items():
             if existing_toks == tok_tup and ckpt_focus.get(existing_slot, _CKPT_FOCUS_UNBOOSTED) == turn_tag:
@@ -4795,6 +5138,13 @@ class RDNAInferenceEngine:
                 return
 
             d = self.daemon
+            ensure_fn = getattr(d, "ensure_alive_or_restart", None)
+            if callable(ensure_fn):
+                prev_rc_cnt = int(getattr(d, "restart_count", 0))
+                if not ensure_fn():
+                    raise RuntimeError("Inference daemon exited and could not restart")
+                if int(getattr(d, "restart_count", 0)) != prev_rc_cnt:
+                    self._active_draft_tiles_sig = None
             if d.has_mtp and use_mtp and self._fr_profiles:
                 self._sync_draft_tiles_for_request(prompt_text, prompt_ids, grammar_spec)
             cached_toks, pp_ms = self._prepare_prefix_and_prefill(
@@ -5375,14 +5725,70 @@ class RDNAInferenceEngine:
                     # ---- Lossless MTP3 (K=3, Greedy OR Leviathan Stochastic, Unconstrained OR Grammar/Tool!) ----
                     mtp_k_used = 3
                     if matcher is None:
-                        # ULTRA-FAST PATH: 1 RPC round-trip per up to 3 tokens, 100% graphed!
+                        # ULTRA-FAST PATH: Graphed MTP3 (+ Opt #2 Multi-Step Burst RPC when no stop strings/history eviction!)
                         h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
                         d1, d2 = d.cmd_mtp3_init_draft(cur_tok, trunk_pos - 1, sp, h_ids, h_cnts, nh)
+                        burst_steps_cfg = int(getattr(d, "burst_steps", 0))
+                        can_burst_mtp3 = (
+                            bool(getattr(d, "has_burst_mtp3", False))
+                            and callable(getattr(d, "cmd_burst_mtp3", None))
+                            and burst_steps_cfg > 1
+                            and not stops
+                            and not need_hist
+                        )
+                        stop_id_list = sorted(self.default_stop_ids)
 
                         while not stopped and emitted_count < max_tokens:
                             if is_cancelled():
                                 cancelled = True
                                 break
+                            rem = max_tokens - emitted_count
+                            if can_burst_mtp3 and rem >= 2 and (trunk_pos + 3 < d.max_ctx_toks):
+                                step_cap = min(burst_steps_cfg, 8)
+                                tok_cap = min(24, rem)
+                                b_steps, b_acc1, b_acc2, next_d1, next_d2, b_emitted = d.cmd_burst_mtp3(
+                                    cur_tok, d1, d2, trunk_pos, step_cap, tok_cap, sp,
+                                    stop_ids=stop_id_list,
+                                )
+                                mtp_steps += b_steps
+                                mtp_accepts += b_acc1
+                                mtp_d2_accepts += b_acc2
+                                if b_emitted:
+                                    committed_tokens.append(cur_tok)
+                                    if len(b_emitted) > 1:
+                                        committed_tokens.extend(b_emitted[:-1])
+                                    trunk_pos += len(b_emitted)
+                                    for tok in b_emitted:
+                                        if tok in self.default_stop_ids:
+                                            finish_reason = "stop"
+                                            stopped = True
+                                            break
+                                        emitted_count += 1
+                                        out_s, st_hit = push_text(decode_token_text(tok))
+                                        if out_s:
+                                            yield {"type": "delta", "text": out_s}
+                                        if st_hit:
+                                            finish_reason = "stop"
+                                            stopped = True
+                                            break
+                                        if emitted_count >= max_tokens:
+                                            finish_reason = "length"
+                                            stopped = True
+                                            break
+                                    if stopped:
+                                        break
+                                    cur_tok = b_emitted[-1]
+                                    if next_d1 < 0 or next_d2 < 0:
+                                        if trunk_pos + 3 < d.max_ctx_toks:
+                                            d1, d2 = d.cmd_mtp3_init_draft(cur_tok, trunk_pos - 1, sp, b"", b"", 0)
+                                        else:
+                                            finish_reason = "length"
+                                            stopped = True
+                                            break
+                                    else:
+                                        d1, d2 = next_d1, next_d2
+                                    continue
+
                             h_ids, h_cnts, nh = _hist_arrays(recent) if need_hist else (b"", b"", 0)
                             n_acc, t0, t1, t2, next_d1, next_d2 = d.cmd_mtp3_verify_step(
                                 cur_tok, d1, d2, trunk_pos, True, sp, h_ids, h_cnts, nh
@@ -6161,6 +6567,53 @@ class RDNAInferenceEngine:
                             cur_tok = cand_toks[-1]
                             continue
 
+                        # Opt #2: Unconstrained Graphed K=1 Multi-Step Burst RPC (when no matcher/redir/stops/spec)
+                        burst_k1_cfg = int(getattr(d, "burst_steps", 0))
+                        if (
+                            matcher is None
+                            and redir is None
+                            and not stops
+                            and not need_hist
+                            and not use_dflash
+                            and not bool(getattr(d, "has_dflash", False))
+                            and not use_ngram_k3
+                            and bool(getattr(d, "has_burst_decode", False))
+                            and callable(getattr(d, "cmd_burst_decode", None))
+                            and burst_k1_cfg > 1
+                            and rem >= 2
+                        ):
+                            b_steps = min(burst_k1_cfg, 16, rem, max(1, d.max_ctx_toks - trunk_pos))
+                            b_emitted = d.cmd_burst_decode(
+                                cur_tok, trunk_pos, b_steps, True, sp,
+                                stop_ids=sorted(self.default_stop_ids),
+                            )
+                            if b_emitted:
+                                committed_tokens.append(cur_tok)
+                                if len(b_emitted) > 1:
+                                    committed_tokens.extend(b_emitted[:-1])
+                                trunk_pos += len(b_emitted)
+                                for tok in b_emitted:
+                                    if tok in self.default_stop_ids:
+                                        finish_reason = "stop"
+                                        stopped = True
+                                        break
+                                    emitted_count += 1
+                                    out_s, st_hit = push_text(decode_token_text(tok))
+                                    if out_s:
+                                        yield {"type": "delta", "text": out_s}
+                                    if st_hit:
+                                        finish_reason = "stop"
+                                        stopped = True
+                                        break
+                                    if emitted_count >= max_tokens:
+                                        finish_reason = "length"
+                                        stopped = True
+                                        break
+                                if stopped:
+                                    break
+                                cur_tok = b_emitted[-1]
+                                continue
+
                         # Normal Graphed K=1 fallback (0 overhead when no N-gram match!)
                         if redir is not None and redir.holding and not redir.has_gpu_snap:
                             redir.has_gpu_snap = d.cmd_scratch_ckpt_save(PHRASE_ROLLBACK_SLOT, trunk_pos)
@@ -6240,6 +6693,7 @@ class RDNAInferenceEngine:
                     d._last_attn_focus_wire = None
                     d.active_focus_wire = b""
                     d.active_focus_enable_pos = 1 << 62
+                    d.active_focus_payload = None
                 else:
                     d.active_tokens = list(committed_tokens)
                     if not d.has_full_kv_ckpt:
@@ -6255,6 +6709,7 @@ class RDNAInferenceEngine:
                         committed_tokens,
                         focus_wire=focus_wire,
                         focus_enable_pos=focus_enable_pos,
+                        attn_focus_payload=focus_payload,
                     )
             else:
                 return
@@ -6477,18 +6932,84 @@ def _parse_opt_bool(body: Dict[str, Any], key: str, default: bool) -> bool:
     return val
 
 
-SERVER_VERSION = "2.18.2"
+SERVER_VERSION = "2.20.0"
 
 
 def create_app(
     engine: RDNAInferenceEngine,
     embed_engine: Optional[Any] = None,
     embed_model_id: str = "",
+    max_queued_requests: int = 16,
+    queue_timeout_sec: float = 30.0,
 ) -> FastAPI:
     import hashlib
     import hmac
 
     app = FastAPI(title="RDNA-QuantKit OpenAI Server", version=SERVER_VERSION)
+    max_queued = max(1, int(max_queued_requests))
+    queue_timeout = float(queue_timeout_sec)
+    # Per-event-loop bounded request semaphore keyed weakly by loop object (never drops active loops!)
+    _sem_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+    def _get_req_sem() -> Tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]:
+        loop = asyncio.get_running_loop()
+        sem = _sem_by_loop.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(max_queued)
+            _sem_by_loop[loop] = sem
+        return loop, sem
+
+    class _PermitGuard:
+        """Single-release owner for an asyncio.Semaphore permit across event-loop and worker threads."""
+
+        __slots__ = ("_sem", "_loop", "_lock", "_released")
+
+        def __init__(self, sem: asyncio.Semaphore, loop: asyncio.AbstractEventLoop) -> None:
+            self._sem = sem
+            self._loop = loop
+            self._lock = threading.Lock()
+            self._released = False
+
+        def release_once(self) -> None:
+            with self._lock:
+                if self._released:
+                    return
+                self._released = True
+            try:
+                cur = asyncio.get_running_loop()
+            except RuntimeError:
+                cur = None
+            if cur is self._loop:
+                self._sem.release()
+            else:
+                try:
+                    self._loop.call_soon_threadsafe(self._sem.release)
+                except RuntimeError:
+                    pass
+
+    class _PermitStreamingResponse(StreamingResponse):
+        """StreamingResponse that guarantees cancel + permit release even if ASGI fails before iteration."""
+
+        def __init__(
+            self,
+            content: Any,
+            permit: _PermitGuard,
+            cancel_ev: threading.Event,
+            worker_started: List[bool],
+            **kwargs: Any,
+        ) -> None:
+            super().__init__(content, **kwargs)
+            self._permit = permit
+            self._cancel_ev = cancel_ev
+            self._worker_started = worker_started
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                self._cancel_ev.set()
+                if not self._worker_started[0]:
+                    self._permit.release_once()
     api_key = os.environ.get("RDNA_API_KEY", "").strip()
     instance_id = os.environ.get("RDNA_INSTANCE_ID", "").strip()
     if not api_key:
@@ -6593,6 +7114,11 @@ def create_app(
             "pp_mode": engine.daemon.pp_mode,
             "max_ctx": engine.daemon.max_ctx_toks,
             "vocab_size": engine.daemon.n_vocab,
+            "restarts": int(getattr(engine.daemon, "restart_count", 0)),
+            "attn_focus_v2": bool(getattr(engine.daemon, "has_attn_focus_v2", False)),
+            "burst_decode": bool(getattr(engine.daemon, "has_burst_decode", False)),
+            "burst_mtp3": bool(getattr(engine.daemon, "has_burst_mtp3", False)),
+            "max_queued_requests": max_queued,
             "phrase_rules": pr_info,
             "attention_focus": engine.get_attn_focus(),
             "embedding": embed_info,
@@ -6892,312 +7418,446 @@ def create_app(
         else:
             raise HTTPException(status_code=400, detail="Invalid parameter 'stop': expected string, array of strings, or null")
 
-        # Tokenize prompt ONCE off the event loop, resolve Attention Focus spans (outside daemon.lock),
-        # and validate token budget (matches 16-token KV/MTP headroom)
-        def _prep_prompt_and_grammar() -> Tuple[
-            List[int],
-            int,
-            int,
-            Optional[llguidance.LLMatcher],
-            Tuple[Optional[Tuple[List[Tuple[int, int, float]], int, int, float, float, float]], int],
-        ]:
-            p_ids, s_len, h_len = engine._encode_prompt_with_cuts(prompt_text, sys_end, hist_end)
-            m_obj = engine.compile_grammar(g_kind, g_spec) if (g_kind and g_spec) else None
-            res_af = engine._resolve_attn_focus(
-                prompt_text=prompt_text,
-                prompt_ids=p_ids,
-                sys_end_char=sys_end,
-                sys_prefix_len=s_len,
-                cfg=eff_attn_focus,
-                extra_spans=eff_attn_spans,
-            )
-            return p_ids, s_len, h_len, m_obj, res_af
+        # [P2-6] Bounded concurrency backpressure BEFORE spawning worker threads or copying LLMatcher!
+        req_loop, req_sem = _get_req_sem()
+        if queue_timeout <= 0.0:
+            if req_sem.locked():
+                return JSONResponse(
+                    status_code=503,
+                    headers={"Retry-After": "1"},
+                    content={"error": {"type": "overloaded_error", "message": "Server request queue full; retry shortly"}},
+                )
+            await req_sem.acquire()
+        else:
+            try:
+                await asyncio.wait_for(req_sem.acquire(), timeout=queue_timeout)
+            except asyncio.TimeoutError:
+                return JSONResponse(
+                    status_code=503,
+                    headers={"Retry-After": "1"},
+                    content={"error": {"type": "overloaded_error", "message": "Server request queue full; retry shortly"}},
+                )
+
+        permit = _PermitGuard(req_sem, req_loop)
+        sem_handed_off = False
+
+        async def _await_with_permit_ownership(
+            executor_fn: Callable[[], Any],
+            cancel_ev: Optional[threading.Event] = None,
+            *,
+            release_on_normal: bool = False,
+        ) -> Any:
+            """Run executor_fn in the thread pool with race-free permit ownership:
+            - Cancelled while still queued (before entering executor_fn) => skip execution & release immediately (0 leak!).
+            - Cancelled while actively running => signal cancel_ev & hold permit until worker actually exits (0 premature release!).
+            - Normal return => release immediately iff release_on_normal=True.
+            """
+            nonlocal sem_handed_off
+            state_lock = threading.Lock()
+            worker_started = False
+            skip_worker = False
+
+            def _guarded_worker() -> Any:
+                nonlocal worker_started
+                with state_lock:
+                    if skip_worker:
+                        return None
+                    worker_started = True
+                try:
+                    return executor_fn()
+                finally:
+                    with state_lock:
+                        still_deferred = sem_handed_off
+                    if still_deferred:
+                        permit.release_once()
+
+            raw_fut = req_loop.run_in_executor(None, _guarded_worker)
+            try:
+                res = await asyncio.shield(raw_fut)
+            except BaseException:
+                if cancel_ev is not None:
+                    cancel_ev.set()
+                with state_lock:
+                    if not worker_started:
+                        skip_worker = True
+                        must_release_now = True
+                    else:
+                        must_release_now = raw_fut.done()
+                        if not must_release_now:
+                            sem_handed_off = True
+                if must_release_now:
+                    raw_fut.cancel()
+                    try:
+                        if raw_fut.done() and not raw_fut.cancelled():
+                            _ = raw_fut.exception()
+                    except BaseException:
+                        pass
+                    permit.release_once()
+                else:
+                    def _on_worker_done(f: asyncio.Future) -> None:
+                        try:
+                            if not f.cancelled():
+                                _ = f.exception()
+                        except BaseException:
+                            pass
+                        permit.release_once()
+
+                    raw_fut.add_done_callback(_on_worker_done)
+                raise
+            if release_on_normal:
+                permit.release_once()
+            return res
 
         try:
-            prompt_ids, sys_prefix_len, hist_prefix_len, precompiled_matcher, resolved_af = await asyncio.to_thread(
-                _prep_prompt_and_grammar
+            # Tokenize prompt ONCE off the event loop, resolve Attention Focus spans (outside daemon.lock),
+            # and validate token budget (matches 16-token KV/MTP headroom)
+            def _prep_prompt_and_grammar() -> Tuple[
+                List[int],
+                int,
+                int,
+                Optional[llguidance.LLMatcher],
+                Tuple[Optional[Tuple[List[Tuple[int, int, float]], int, int, float, float, float]], int],
+            ]:
+                p_ids, s_len, h_len = engine._encode_prompt_with_cuts(prompt_text, sys_end, hist_end)
+                m_obj = engine.compile_grammar(g_kind, g_spec) if (g_kind and g_spec) else None
+                res_af = engine._resolve_attn_focus(
+                    prompt_text=prompt_text,
+                    prompt_ids=p_ids,
+                    sys_end_char=sys_end,
+                    sys_prefix_len=s_len,
+                    cfg=eff_attn_focus,
+                    extra_spans=eff_attn_spans,
+                )
+                return p_ids, s_len, h_len, m_obj, res_af
+
+            try:
+                prompt_ids, sys_prefix_len, hist_prefix_len, precompiled_matcher, resolved_af = (
+                    await _await_with_permit_ownership(_prep_prompt_and_grammar, release_on_normal=False)
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+
+            prompt_tok_len = len(prompt_ids)
+            if prompt_tok_len + 16 > engine.daemon.max_ctx_toks:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Prompt length ({prompt_tok_len} tokens) exceeds server max_ctx ({engine.daemon.max_ctx_toks} - 16 headroom)",
+                )
+
+            max_toks_val = _parse_opt_int(body, "max_completion_tokens", None, alt_key="max_tokens")
+            if max_toks_val is None or max_toks_val <= 0:
+                if max_toks_val is not None and max_toks_val <= 0:
+                    raise HTTPException(status_code=400, detail=f"Invalid parameter 'max_tokens': must be > 0, got {max_toks_val}")
+                max_toks_val = 512
+            use_mtp_val = _parse_opt_bool(body, "use_mtp", True)
+            stream = _parse_opt_bool(body, "stream", False)
+
+            temp_val = _parse_opt_float(body, "temperature", 0.0)
+            top_p_val = _parse_opt_float(body, "top_p", 1.0)
+            min_p_val = _parse_opt_float(body, "min_p", 0.0)
+            top_k_val = _parse_opt_int(body, "top_k", 0) or 0
+            rep_pen_val = _parse_opt_float(body, "repeat_penalty", 1.0, alt_key="repetition_penalty")
+            freq_pen_val = _parse_opt_float(body, "frequency_penalty", 0.0)
+            pres_pen_val = _parse_opt_float(body, "presence_penalty", 0.0)
+            _max_f32 = 3.4e38
+            _max_i32 = 0x7FFFFFFF
+            if temp_val < 0.0 or temp_val > _max_f32:
+                raise HTTPException(status_code=400, detail=f"Invalid parameter 'temperature': must be in [0, {_max_f32}], got {temp_val}")
+            if not (0.0 < top_p_val <= 1.0):
+                raise HTTPException(status_code=400, detail=f"Invalid parameter 'top_p': must be in (0, 1], got {top_p_val}")
+            if not (0.0 <= min_p_val <= 1.0):
+                raise HTTPException(status_code=400, detail=f"Invalid parameter 'min_p': must be in [0, 1], got {min_p_val}")
+            if top_k_val < 0 or top_k_val > _max_i32:
+                raise HTTPException(status_code=400, detail=f"Invalid parameter 'top_k': must be in [0, {_max_i32}], got {top_k_val}")
+            if rep_pen_val <= 0.0 or rep_pen_val > _max_f32:
+                raise HTTPException(status_code=400, detail=f"Invalid parameter 'repeat_penalty': must be in (0, {_max_f32}], got {rep_pen_val}")
+            if abs(freq_pen_val) > _max_f32:
+                raise HTTPException(status_code=400, detail=f"Invalid parameter 'frequency_penalty': magnitude exceeds float32 range, got {freq_pen_val}")
+            if abs(pres_pen_val) > _max_f32:
+                raise HTTPException(status_code=400, detail=f"Invalid parameter 'presence_penalty': magnitude exceeds float32 range, got {pres_pen_val}")
+
+            # [P2-6] If rdna9070.exe exited, attempt rate-limited automatic respawn under daemon.lock
+            # before failing with HTTP 503!
+            if engine.daemon.proc.poll() is not None:
+                def _try_recover_daemon() -> bool:
+                    ensure_fn = getattr(engine.daemon, "ensure_alive_or_restart", None)
+                    if not callable(ensure_fn):
+                        return False
+                    d_lock = getattr(engine.daemon, "lock", None)
+                    if d_lock is not None:
+                        with d_lock:
+                            ok_r = bool(ensure_fn())
+                            if ok_r:
+                                engine._active_draft_tiles_sig = None
+                            return ok_r
+                    ok_r = bool(ensure_fn())
+                    if ok_r:
+                        engine._active_draft_tiles_sig = None
+                    return ok_r
+
+                recovered = await _await_with_permit_ownership(_try_recover_daemon, release_on_normal=False)
+                if not recovered:
+                    return JSONResponse(
+                        status_code=503,
+                        content={"error": {"type": "daemon_error", "message": "Inference daemon exited"}},
+                    )
+
+            cache_class_raw = body.get("cache_class")
+            if cache_class_raw is None:
+                auxiliary_cache = False
+            elif isinstance(cache_class_raw, str) and cache_class_raw in ("chat", "auxiliary"):
+                auxiliary_cache = (cache_class_raw == "auxiliary")
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid parameter 'cache_class': expected 'chat', 'auxiliary', or null",
+                )
+
+            tool_param_modes = _build_tool_param_modes(tools) if tools_active else None
+            allow_plain_outside_tc = bool(
+                tools_active and tc_mode == "auto" and eff_phrase_rules["apply_to_plain_text"]
             )
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
 
-        prompt_tok_len = len(prompt_ids)
-        if prompt_tok_len + 16 > engine.daemon.max_ctx_toks:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Prompt length ({prompt_tok_len} tokens) exceeds server max_ctx ({engine.daemon.max_ctx_toks} - 16 headroom)",
+            gen_kwargs = dict(
+                prompt_text=prompt_text,
+                sys_end_char=sys_end,
+                max_tokens=max_toks_val,
+                temperature=temp_val,
+                top_p=top_p_val,
+                min_p=min_p_val,
+                top_k=top_k_val,
+                rep_penalty=rep_pen_val,
+                freq_penalty=freq_pen_val,
+                pres_penalty=pres_pen_val,
+                seed=_parse_opt_int(body, "seed", None),
+                stop_strings=stop_list,
+                grammar_kind=g_kind,
+                grammar_spec=g_spec,
+                use_mtp=use_mtp_val,
+                visible_special_ids=vis_specials,
+                defer_stop_until_think_end=(is_chat and enable_thinking),
+                phrase_rules=eff_phrase_rules if eff_phrase_rules["enabled"] else None,
+                tools_active=tools_active,
+                enable_thinking=enable_thinking,
+                prompt_ids=prompt_ids,
+                sys_prefix_len=sys_prefix_len,
+                hist_end_char=hist_end,
+                hist_prefix_len=hist_prefix_len,
+                precompiled_matcher=precompiled_matcher,
+                tool_param_modes=tool_param_modes,
+                allow_plain_outside_tool_call=allow_plain_outside_tc,
+                root_json_mode=(not tools_active and is_json_rf),
+                auxiliary_cache=auxiliary_cache,
+                attn_focus_config=eff_attn_focus,
+                attn_focus_spans=eff_attn_spans,
+                resolved_attn_focus=resolved_af,
             )
 
-        max_toks_val = _parse_opt_int(body, "max_completion_tokens", None, alt_key="max_tokens")
-        if max_toks_val is None or max_toks_val <= 0:
-            if max_toks_val is not None and max_toks_val <= 0:
-                raise HTTPException(status_code=400, detail=f"Invalid parameter 'max_tokens': must be > 0, got {max_toks_val}")
-            max_toks_val = 512
-        use_mtp_val = _parse_opt_bool(body, "use_mtp", True)
-        stream = _parse_opt_bool(body, "stream", False)
+            req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}" if is_chat else f"cmpl-{uuid.uuid4().hex[:16]}"
+            created = int(time.time())
 
-        temp_val = _parse_opt_float(body, "temperature", 0.0)
-        top_p_val = _parse_opt_float(body, "top_p", 1.0)
-        min_p_val = _parse_opt_float(body, "min_p", 0.0)
-        top_k_val = _parse_opt_int(body, "top_k", 0) or 0
-        rep_pen_val = _parse_opt_float(body, "repeat_penalty", 1.0, alt_key="repetition_penalty")
-        freq_pen_val = _parse_opt_float(body, "frequency_penalty", 0.0)
-        pres_pen_val = _parse_opt_float(body, "presence_penalty", 0.0)
-        _max_f32 = 3.4e38
-        _max_i32 = 0x7FFFFFFF
-        if temp_val < 0.0 or temp_val > _max_f32:
-            raise HTTPException(status_code=400, detail=f"Invalid parameter 'temperature': must be in [0, {_max_f32}], got {temp_val}")
-        if not (0.0 < top_p_val <= 1.0):
-            raise HTTPException(status_code=400, detail=f"Invalid parameter 'top_p': must be in (0, 1], got {top_p_val}")
-        if not (0.0 <= min_p_val <= 1.0):
-            raise HTTPException(status_code=400, detail=f"Invalid parameter 'min_p': must be in [0, 1], got {min_p_val}")
-        if top_k_val < 0 or top_k_val > _max_i32:
-            raise HTTPException(status_code=400, detail=f"Invalid parameter 'top_k': must be in [0, {_max_i32}], got {top_k_val}")
-        if rep_pen_val <= 0.0 or rep_pen_val > _max_f32:
-            raise HTTPException(status_code=400, detail=f"Invalid parameter 'repeat_penalty': must be in (0, {_max_f32}], got {rep_pen_val}")
-        if abs(freq_pen_val) > _max_f32:
-            raise HTTPException(status_code=400, detail=f"Invalid parameter 'frequency_penalty': magnitude exceeds float32 range, got {freq_pen_val}")
-        if abs(pres_pen_val) > _max_f32:
-            raise HTTPException(status_code=400, detail=f"Invalid parameter 'presence_penalty': magnitude exceeds float32 range, got {pres_pen_val}")
+            if not stream:
+                sync_cancel_ev = threading.Event()
 
-        # Fail fast with honest HTTP 503 if rdna9070.exe has exited (for both non-streaming and SSE)
-        if engine.daemon.proc.poll() is not None:
-            return JSONResponse(
-                status_code=503,
-                content={"error": {"type": "daemon_error", "message": "Inference daemon exited"}},
-            )
-
-        cache_class_raw = body.get("cache_class")
-        if cache_class_raw is None:
-            auxiliary_cache = False
-        elif isinstance(cache_class_raw, str) and cache_class_raw in ("chat", "auxiliary"):
-            auxiliary_cache = (cache_class_raw == "auxiliary")
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid parameter 'cache_class': expected 'chat', 'auxiliary', or null",
-            )
-
-        tool_param_modes = _build_tool_param_modes(tools) if tools_active else None
-        allow_plain_outside_tc = bool(
-            tools_active and tc_mode == "auto" and eff_phrase_rules["apply_to_plain_text"]
-        )
-
-        gen_kwargs = dict(
-            prompt_text=prompt_text,
-            sys_end_char=sys_end,
-            max_tokens=max_toks_val,
-            temperature=temp_val,
-            top_p=top_p_val,
-            min_p=min_p_val,
-            top_k=top_k_val,
-            rep_penalty=rep_pen_val,
-            freq_penalty=freq_pen_val,
-            pres_penalty=pres_pen_val,
-            seed=_parse_opt_int(body, "seed", None),
-            stop_strings=stop_list,
-            grammar_kind=g_kind,
-            grammar_spec=g_spec,
-            use_mtp=use_mtp_val,
-            visible_special_ids=vis_specials,
-            defer_stop_until_think_end=(is_chat and enable_thinking),
-            phrase_rules=eff_phrase_rules if eff_phrase_rules["enabled"] else None,
-            tools_active=tools_active,
-            enable_thinking=enable_thinking,
-            prompt_ids=prompt_ids,
-            sys_prefix_len=sys_prefix_len,
-            hist_end_char=hist_end,
-            hist_prefix_len=hist_prefix_len,
-            precompiled_matcher=precompiled_matcher,
-            tool_param_modes=tool_param_modes,
-            allow_plain_outside_tool_call=allow_plain_outside_tc,
-            root_json_mode=(not tools_active and is_json_rf),
-            auxiliary_cache=auxiliary_cache,
-            attn_focus_config=eff_attn_focus,
-            attn_focus_spans=eff_attn_spans,
-            resolved_attn_focus=resolved_af,
-        )
-
-        req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}" if is_chat else f"cmpl-{uuid.uuid4().hex[:16]}"
-        created = int(time.time())
-
-        if not stream:
-            sync_cancel_ev = threading.Event()
-
-            def run_sync() -> Dict[str, Any]:
-                chunks: List[str] = []
-                done_ev: Dict[str, Any] = {}
-                for ev in engine.generate_stream(**gen_kwargs, cancel_ev=sync_cancel_ev):
-                    if ev["type"] == "delta":
-                        chunks.append(ev["text"])
-                    else:
-                        done_ev = ev
-                full_text = "".join(chunks)
-                finish_reason = done_ev.get("finish_reason", "stop")
-                if is_chat:
-                    msg_obj: Dict[str, Any] = {"role": "assistant", "content": full_text}
-                    answer_text = full_text
-                    if enable_thinking:
-                        reasoning_text, answer_text = split_thinking_text(full_text)
-                        msg_obj["reasoning_content"] = reasoning_text
-                        msg_obj["content"] = answer_text
-                    if tools_active:
-                        clean_content, parsed_calls = parse_tool_calls(answer_text, tools, xml_style=engine_xml_style)
-                        if parsed_calls:
-                            msg_obj["content"] = clean_content if clean_content else None
-                            msg_obj["tool_calls"] = parsed_calls
-                            finish_reason = "tool_calls"
+                def run_sync() -> Dict[str, Any]:
+                    chunks: List[str] = []
+                    done_ev: Dict[str, Any] = {}
+                    for ev in engine.generate_stream(**gen_kwargs, cancel_ev=sync_cancel_ev):
+                        if ev["type"] == "delta":
+                            chunks.append(ev["text"])
+                        else:
+                            done_ev = ev
+                    full_text = "".join(chunks)
+                    finish_reason = done_ev.get("finish_reason", "stop")
+                    if is_chat:
+                        msg_obj: Dict[str, Any] = {"role": "assistant", "content": full_text}
+                        answer_text = full_text
+                        if enable_thinking:
+                            reasoning_text, answer_text = split_thinking_text(full_text)
+                            msg_obj["reasoning_content"] = reasoning_text
+                            msg_obj["content"] = answer_text
+                        if tools_active:
+                            clean_content, parsed_calls = parse_tool_calls(answer_text, tools, xml_style=engine_xml_style)
+                            if parsed_calls:
+                                msg_obj["content"] = clean_content if clean_content else None
+                                msg_obj["tool_calls"] = parsed_calls
+                                finish_reason = "tool_calls"
+                        return {
+                            "id": req_id, "object": "chat.completion", "created": created, "model": engine.model_id,
+                            "choices": [{
+                                "index": 0,
+                                "message": msg_obj,
+                                "finish_reason": finish_reason,
+                            }],
+                            "usage": done_ev.get("usage", {}),
+                            "timings": done_ev.get("timings", {}),
+                        }
                     return {
-                        "id": req_id, "object": "chat.completion", "created": created, "model": engine.model_id,
-                        "choices": [{
-                            "index": 0,
-                            "message": msg_obj,
-                            "finish_reason": finish_reason,
-                        }],
+                        "id": req_id, "object": "text_completion", "created": created, "model": engine.model_id,
+                        "choices": [{"index": 0, "text": full_text, "finish_reason": finish_reason}],
                         "usage": done_ev.get("usage", {}),
                         "timings": done_ev.get("timings", {}),
                     }
-                return {
-                    "id": req_id, "object": "text_completion", "created": created, "model": engine.model_id,
-                    "choices": [{"index": 0, "text": full_text, "finish_reason": finish_reason}],
-                    "usage": done_ev.get("usage", {}),
-                    "timings": done_ev.get("timings", {}),
-                }
 
-            try:
-                res = await asyncio.to_thread(run_sync)
-            except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e))
-            except GrammarMatcherError as e:
-                print(f"[RDNA-SERVER] ERROR: Grammar matcher failed ({type(e).__name__})", file=sys.stderr, flush=True)
-                return JSONResponse(
-                    status_code=500,
-                    content={"error": {"type": "grammar_error", "message": str(e)}},
-                )
-            except (RuntimeError, OSError) as e:
-                print(f"[RDNA-SERVER] ERROR: Generation failed ({type(e).__name__})", file=sys.stderr, flush=True)
-                return JSONResponse(
-                    status_code=503,
-                    content={"error": {"type": "daemon_error", "message": "Inference daemon error"}},
-                )
-            except BaseException:
-                sync_cancel_ev.set()
-                raise
-            return JSONResponse(res)
+                try:
+                    res = await _await_with_permit_ownership(
+                        run_sync, cancel_ev=sync_cancel_ev, release_on_normal=True
+                    )
+                except ValueError as e:
+                    raise HTTPException(status_code=400, detail=str(e))
+                except GrammarMatcherError as e:
+                    print(f"[RDNA-SERVER] ERROR: Grammar matcher failed ({type(e).__name__})", file=sys.stderr, flush=True)
+                    return JSONResponse(
+                        status_code=500,
+                        content={"error": {"type": "grammar_error", "message": str(e)}},
+                    )
+                except (RuntimeError, OSError) as e:
+                    print(f"[RDNA-SERVER] ERROR: Generation failed ({type(e).__name__})", file=sys.stderr, flush=True)
+                    return JSONResponse(
+                        status_code=503,
+                        content={"error": {"type": "daemon_error", "message": "Inference daemon error"}},
+                    )
+                return JSONResponse(res)
 
-        # Real-time Async SSE Streaming (producer thread pushes each token immediately into asyncio.Queue!)
-        loop = asyncio.get_running_loop()
-        q: asyncio.Queue = asyncio.Queue()
-        cancel_ev = threading.Event()
+            # Real-time Async SSE Streaming (producer thread pushes each token immediately into asyncio.Queue!)
+            # Start the worker thread inside event_stream() AFTER ASGI response start succeeds, and transfer
+            # permit release ownership to producer()'s finally: so disconnect before iteration never leaks
+            # a permit and cancellation while blocked on daemon.lock holds the permit until worker exit!
+            q: asyncio.Queue = asyncio.Queue()
+            cancel_ev = threading.Event()
+            worker_started = [False]
 
-        def _safe_put(item: Any) -> None:
-            try:
-                loop.call_soon_threadsafe(q.put_nowait, item)
-            except RuntimeError:
-                pass
+            def _safe_put(item: Any) -> None:
+                try:
+                    req_loop.call_soon_threadsafe(q.put_nowait, item)
+                except RuntimeError:
+                    pass
 
-        def producer() -> None:
-            try:
-                for ev in engine.generate_stream(**gen_kwargs, cancel_ev=cancel_ev):
-                    _safe_put(ev)
+            def producer() -> None:
+                try:
+                    for ev in engine.generate_stream(**gen_kwargs, cancel_ev=cancel_ev):
+                        _safe_put(ev)
+                        if cancel_ev.is_set():
+                            break
+                except ValueError as exc:
+                    _safe_put({"type": "error", "error": str(exc)})
+                except GrammarMatcherError as exc:
+                    print(f"[RDNA-SERVER] ERROR: Stream grammar matcher failed ({type(exc).__name__})", file=sys.stderr, flush=True)
+                    _safe_put({"type": "error", "error": str(exc)})
+                except Exception as exc:
+                    print(f"[RDNA-SERVER] ERROR: Stream producer failed ({type(exc).__name__})", file=sys.stderr, flush=True)
+                    _safe_put({"type": "error", "error": f"Inference daemon error ({type(exc).__name__})"})
+                finally:
+                    # Release BEFORE enqueueing sentinel None so FIFO call_soon_threadsafe guarantees
+                    # permit is freed before client observes [DONE].
+                    permit.release_once()
+                    _safe_put(None)
+
+            async def event_stream():
+                think_splitter = ThinkStreamSplitter() if (is_chat and enable_thinking) else None
+                router = ToolCallStreamRouter(tools, xml_style=engine_xml_style) if (is_chat and tools_active) else None
+
+                def _make_chat_chunk(delta_obj: Dict[str, Any]) -> str:
+                    obj = {
+                        "id": req_id, "object": "chat.completion.chunk", "created": created, "model": engine.model_id,
+                        "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                    }
+                    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+                def _route_content(txt: str) -> List[str]:
+                    out_frames: List[str] = []
+                    if router is not None:
+                        for kind, payload in router.feed(txt):
+                            delta_obj = {"content": payload} if kind == "content" else {"tool_calls": [payload]}
+                            out_frames.append(_make_chat_chunk(delta_obj))
+                    elif txt:
+                        out_frames.append(_make_chat_chunk({"content": txt}))
+                    return out_frames
+
+                try:
+                    if is_chat:
+                        yield _make_chat_chunk({"role": "assistant", "content": ""})
                     if cancel_ev.is_set():
-                        break
-            except ValueError as exc:
-                _safe_put({"type": "error", "error": str(exc)})
-            except GrammarMatcherError as exc:
-                print(f"[RDNA-SERVER] ERROR: Stream grammar matcher failed ({type(exc).__name__})", file=sys.stderr, flush=True)
-                _safe_put({"type": "error", "error": str(exc)})
-            except Exception as exc:
-                print(f"[RDNA-SERVER] ERROR: Stream producer failed ({type(exc).__name__})", file=sys.stderr, flush=True)
-                _safe_put({"type": "error", "error": f"Inference daemon error ({type(exc).__name__})"})
-            finally:
-                _safe_put(None)
-
-        threading.Thread(target=producer, daemon=True).start()
-
-        async def event_stream():
-            think_splitter = ThinkStreamSplitter() if (is_chat and enable_thinking) else None
-            router = ToolCallStreamRouter(tools, xml_style=engine_xml_style) if (is_chat and tools_active) else None
-
-            def _make_chat_chunk(delta_obj: Dict[str, Any]) -> str:
-                obj = {
-                    "id": req_id, "object": "chat.completion.chunk", "created": created, "model": engine.model_id,
-                    "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
-                }
-                return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
-
-            def _route_content(txt: str) -> List[str]:
-                out_frames: List[str] = []
-                if router is not None:
-                    for kind, payload in router.feed(txt):
-                        delta_obj = {"content": payload} if kind == "content" else {"tool_calls": [payload]}
-                        out_frames.append(_make_chat_chunk(delta_obj))
-                elif txt:
-                    out_frames.append(_make_chat_chunk({"content": txt}))
-                return out_frames
-
-            try:
-                if is_chat:
-                    yield _make_chat_chunk({"role": "assistant", "content": ""})
-                while True:
-                    ev = await q.get()
-                    if ev is None:
-                        break
-                    if ev["type"] == "error":
-                        yield f"data: {json.dumps({'error': {'message': ev['error']}}, ensure_ascii=False)}\n\n"
-                        break
-                    if ev["type"] == "delta":
-                        if is_chat:
-                            if think_splitter is not None:
-                                for tk, tv in think_splitter.feed(ev["text"]):
-                                    if tk == "reasoning":
-                                        yield _make_chat_chunk({"reasoning_content": tv})
-                                    else:
-                                        for frame in _route_content(tv):
-                                            yield frame
+                        return
+                    worker_started[0] = True
+                    try:
+                        threading.Thread(target=producer, daemon=True).start()
+                    except BaseException:
+                        worker_started[0] = False
+                        permit.release_once()
+                        raise
+                    while True:
+                        ev = await q.get()
+                        if ev is None:
+                            break
+                        if ev["type"] == "error":
+                            yield f"data: {json.dumps({'error': {'message': ev['error']}}, ensure_ascii=False)}\n\n"
+                            break
+                        if ev["type"] == "delta":
+                            if is_chat:
+                                if think_splitter is not None:
+                                    for tk, tv in think_splitter.feed(ev["text"]):
+                                        if tk == "reasoning":
+                                            yield _make_chat_chunk({"reasoning_content": tv})
+                                        else:
+                                            for frame in _route_content(tv):
+                                                yield frame
+                                else:
+                                    for frame in _route_content(ev["text"]):
+                                        yield frame
                             else:
-                                for frame in _route_content(ev["text"]):
-                                    yield frame
-                        else:
-                            obj = {
-                                "id": req_id, "object": "text_completion", "created": created, "model": engine.model_id,
-                                "choices": [{"index": 0, "text": ev["text"], "finish_reason": None}],
-                            }
+                                obj = {
+                                    "id": req_id, "object": "text_completion", "created": created, "model": engine.model_id,
+                                    "choices": [{"index": 0, "text": ev["text"], "finish_reason": None}],
+                                }
+                                yield f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+                        elif ev["type"] == "done":
+                            finish_reason = ev.get("finish_reason", "stop")
+                            if is_chat:
+                                if think_splitter is not None:
+                                    for tk, tv in think_splitter.finish():
+                                        if tk == "reasoning":
+                                            yield _make_chat_chunk({"reasoning_content": tv})
+                                        else:
+                                            for frame in _route_content(tv):
+                                                yield frame
+                                if router is not None:
+                                    for kind, payload in router.finish():
+                                        delta_obj = {"content": payload} if kind == "content" else {"tool_calls": [payload]}
+                                        yield _make_chat_chunk(delta_obj)
+                                    if router.has_tool_calls:
+                                        finish_reason = "tool_calls"
+                                obj = {
+                                    "id": req_id, "object": "chat.completion.chunk", "created": created, "model": engine.model_id,
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                                    "usage": ev.get("usage", {}),
+                                    "timings": ev.get("timings", {}),
+                                }
+                            else:
+                                obj = {
+                                    "id": req_id, "object": "text_completion", "created": created, "model": engine.model_id,
+                                    "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
+                                    "usage": ev.get("usage", {}),
+                                    "timings": ev.get("timings", {}),
+                                }
                             yield f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
-                    elif ev["type"] == "done":
-                        finish_reason = ev.get("finish_reason", "stop")
-                        if is_chat:
-                            if think_splitter is not None:
-                                for tk, tv in think_splitter.finish():
-                                    if tk == "reasoning":
-                                        yield _make_chat_chunk({"reasoning_content": tv})
-                                    else:
-                                        for frame in _route_content(tv):
-                                            yield frame
-                            if router is not None:
-                                for kind, payload in router.finish():
-                                    delta_obj = {"content": payload} if kind == "content" else {"tool_calls": [payload]}
-                                    yield _make_chat_chunk(delta_obj)
-                                if router.has_tool_calls:
-                                    finish_reason = "tool_calls"
-                            obj = {
-                                "id": req_id, "object": "chat.completion.chunk", "created": created, "model": engine.model_id,
-                                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                                "usage": ev.get("usage", {}),
-                                "timings": ev.get("timings", {}),
-                            }
-                        else:
-                            obj = {
-                                "id": req_id, "object": "text_completion", "created": created, "model": engine.model_id,
-                                "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
-                                "usage": ev.get("usage", {}),
-                                "timings": ev.get("timings", {}),
-                            }
-                        yield f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
-                yield "data: [DONE]\n\n"
-            finally:
-                cancel_ev.set()
+                    yield "data: [DONE]\n\n"
+                finally:
+                    cancel_ev.set()
+                    if not worker_started[0]:
+                        permit.release_once()
 
-        return StreamingResponse(event_stream(), media_type="text/event-stream")
+            sem_handed_off = True
+            return _PermitStreamingResponse(
+                event_stream(),
+                permit=permit,
+                cancel_ev=cancel_ev,
+                worker_started=worker_started,
+                media_type="text/event-stream",
+            )
+        finally:
+            if not sem_handed_off:
+                permit.release_once()
 
     async def _parse_json_body(req: Request) -> Dict[str, Any]:
         try:
@@ -7345,6 +8005,9 @@ def main() -> int:
     ap.add_argument("--embed-tokenizer", default="", help="Optional tokenizer.data / tokenizer.json path for --embed-model")
     ap.add_argument("--embed-threads", type=int, default=6, help="CPU threads for independent embedding daemon (default: 6; reserves 2 cores for GPU HIP polling)")
     ap.add_argument("--embed-model-id", default="", help="Embedding model ID exposed in /v1/models (default: .remb stem)")
+    ap.add_argument("--max-queued-requests", type=int, default=16, help="Bounded concurrent/queued generation request limit before returning HTTP 503 + Retry-After (default: 16)")
+    ap.add_argument("--queue-timeout", type=float, default=30.0, help="Seconds to wait for a request queue slot before returning HTTP 503 (default: 30.0)")
+    ap.add_argument("--burst-steps", type=int, default=4, help="Max unconstrained decode/MTP3 steps batched per RPC round-trip (default: 4; 0 disables)")
     args = ap.parse_args()
 
     model_path = Path(args.model)
@@ -7398,6 +8061,7 @@ def main() -> int:
         moe_cpu_experts=str(args.moe_cpu_experts),
         moe_cpu_threads=int(args.moe_cpu_threads),
         moe_dynamic_cache=bool(args.moe_cache),
+        burst_steps=int(args.burst_steps),
     )
     embed_engine = None
     try:
@@ -7437,7 +8101,13 @@ def main() -> int:
             daemon, model_path, model_id=model_id, vocab_fallback=vocab_fb,
             phrase_rules_path=phrase_rules_path, attn_focus_config=startup_attn_focus,
         )
-        app = create_app(engine, embed_engine=embed_engine, embed_model_id=args.embed_model_id)
+        app = create_app(
+            engine,
+            embed_engine=embed_engine,
+            embed_model_id=args.embed_model_id,
+            max_queued_requests=int(args.max_queued_requests),
+            queue_timeout_sec=float(args.queue_timeout),
+        )
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     finally:
         if embed_engine is not None:

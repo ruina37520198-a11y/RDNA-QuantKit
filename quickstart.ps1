@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    One-click Quickstart for RDNA-QuantKit v2.19.0 (Windows x64 + AMD RDNA / ROCm HIP + Unified INT8 WMMA FA + PASTA System Prompt Steering + Auto-dGPU + MiniCPM5 MoE + Bonsai PTQ1_0 + Native DFlash + CPU Embeddings).
+    One-click Quickstart for RDNA-QuantKit v2.20.0 (Windows x64 + AMD RDNA / ROCm HIP + RDNA 4 WMMA GQA FlashDecoding + Fused QKV/SwiGLU + Burst RPC + PASTA System Prompt Steering + Auto-dGPU + MiniCPM5 MoE + Bonsai PTQ1_0 + Native DFlash + CPU Embeddings).
 .DESCRIPTION
     1. Creates local Python virtualenv (`server_venv`) and installs `requirements.txt`.
     2. Downloads prebuilt `rdna9070.exe` + `rdna_embed_cpu.exe` + matched ROCm 7 DLLs from GitHub Releases if missing.
@@ -94,7 +94,7 @@ function Resolve-ReleaseTag {
         }
 
         if ($resolved -eq "") {
-            throw "Failed to resolve latest release tag from $latestUrl. Check network access or pass an explicit tag (e.g. -ReleaseTag v2.19.0)."
+            throw "Failed to resolve latest release tag from $latestUrl. Check network access or pass an explicit tag (e.g. -ReleaseTag v2.20.0)."
         }
         Write-Host "[QUICKSTART] Resolved latest GitHub Release: $resolved"
         $script:ResolvedReleaseTag = $resolved
@@ -102,7 +102,7 @@ function Resolve-ReleaseTag {
     }
 
     if (($tag -notmatch "^[A-Za-z0-9][A-Za-z0-9._-]*$") -or ($tag -match "\.\.")) {
-        throw "Invalid -ReleaseTag '$tag' (expected 'latest' or a tag like 'v2.19.0')."
+        throw "Invalid -ReleaseTag '$tag' (expected 'latest' or a tag like 'v2.20.0')."
     }
     $script:ResolvedReleaseTag = $tag
     return $tag

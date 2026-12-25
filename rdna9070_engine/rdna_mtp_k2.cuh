@@ -734,6 +734,169 @@ void rdna_gemv_k2_kernel(
     }
 }
 
+template <uint32_t FMT, int K_WARPS>
+__device__ __forceinline__ void rdna_gemv_k2_loop(
+        const uint32_t * __restrict__ w_soa,
+        const Q8Blk128 * __restrict__ x0_q8,
+        const Q8Blk128 * __restrict__ x1_q8,
+        uint32_t v_lut,
+        int tile, int w, int lane, int n_kblk256, float t_scale,
+        float & acc0, float & acc1) {
+    constexpr int NW = rdna_nw_v<FMT>;
+    constexpr int GW = rdna_gw_v<FMT>;
+    acc0 = 0.0f; acc1 = 0.0f;
+    size_t tile_base = (size_t)tile * n_kblk256 * (NW * 32) + lane;
+#pragma unroll 1
+    for (int kb = w; kb < n_kblk256; kb += K_WARPS) {
+        const uint32_t * wp = w_soa + tile_base + (size_t)kb * (NW * 32);
+        if constexpr (rdna_is_g32_v<FMT>) {
+            constexpr int NC = 4 * GW;
+            uint32_t sc0 = wp[(NC + 0) * 32], sc1 = wp[(NC + 1) * 32];
+            uint32_t zp0 = 0u, zp1 = 0u;
+            if constexpr (rdna_is_asym_v<FMT>) { zp0 = wp[(NC + 2) * 32]; zp1 = wp[(NC + 3) * 32]; }
+#pragma unroll 1
+            for (int g = 0; g < 4; ++g) {
+                const Q8Blk128 & xb0 = x0_q8[kb * 2 + (g >> 1)];
+                const Q8Blk128 & xb1 = x1_q8[kb * 2 + (g >> 1)];
+                int qoff = (g & 1) * 16, dsoff = (g & 1) * 2;
+                uint32_t scw = (g < 2) ? sc0 : sc1;
+                int sh = (g & 1) * 16;
+                float d0 = decode_e4m4_rel((scw >> (sh + 0)) & 0xFFu);
+                float d1 = decode_e4m4_rel((scw >> (sh + 8)) & 0xFFu);
+                if constexpr (FMT == RDNA_TYPE_Q6I) {
+                    dot_q6i_g64_k2(wp + g*GW*32, xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                   xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1], d0, d1, acc0, acc1);
+                } else {
+                    uint32_t zpw = (g < 2) ? zp0 : zp1;
+                    uint32_t z0 = (zpw >> (sh + 0)) & 0xFFu, z1 = (zpw >> (sh + 8)) & 0xFFu;
+                    if constexpr (FMT == RDNA_TYPE_Q4A) {
+                        dot_q4a_g64_k2(wp + g*GW*32, xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                       xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1], d0, d1, z0, z1, acc0, acc1);
+                    } else if constexpr (FMT == RDNA_TYPE_Q5A) {
+                        dot_q5a_g64_k2(wp + g*GW*32, xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                       xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1], d0, d1, z0, z1, acc0, acc1);
+                    } else {
+                        dot_q3a_g64_k2(wp + g*GW*32, xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                       xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1], d0, d1, z0, z1, acc0, acc1);
+                    }
+                }
+            }
+        } else {
+            uint32_t sc4 = wp[(NW - 1) * 32];
+#pragma unroll 1
+            for (int g = 0; g < 4; ++g) {
+                const Q8Blk128 & xb0 = x0_q8[kb * 2 + (g >> 1)];
+                const Q8Blk128 & xb1 = x1_q8[kb * 2 + (g >> 1)];
+                int qoff = (g & 1) * 16, dsoff = (g & 1) * 2;
+                float dg = decode_e4m4_rel((sc4 >> (g * 8)) & 0xFFu);
+                if constexpr (FMT == RDNA_TYPE_V4_64) {
+                    dot_v4_64_g64_k2(wp + g*GW*32, xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                     xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1], v_lut, dg, acc0, acc1);
+                } else if constexpr (FMT == RDNA_TYPE_Q2U) {
+                    dot_q2u_g64_k2(wp + g*GW*32, xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                   xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1], dg, acc0, acc1);
+                } else if constexpr (FMT == RDNA_TYPE_S4_8B) {
+                    dot_s4_8b_g64_k2(wp + g*GW*32, xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                     xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1], v_lut, dg, acc0, acc1);
+                } else if constexpr (FMT == RDNA_TYPE_Q3G_PERM) {
+                    dot_q3g_perm_g64_k2(wp + g*GW*32, xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                        xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1], dg, acc0, acc1);
+                } else if constexpr (FMT == RDNA_TYPE_Q8I) {
+                    dot_q8i_g64_k2(wp + g*GW*32, xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                   xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1], dg, acc0, acc1);
+                } else {
+                    dot_q4i_g64_k2(wp + g*GW*32, xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                   xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1], dg, acc0, acc1);
+                }
+            }
+        }
+    }
+    acc0 *= t_scale;
+    acc1 *= t_scale;
+}
+
+template <uint32_t FMT, int K_WARPS>
+__global__ __launch_bounds__(32 * K_WARPS, RDNA_GEMV_K2_LAUNCH_MIN_WAVES)
+void rdna_gemv_multi_k2_kernel(
+        const uint32_t * __restrict__ w0, const uint32_t * __restrict__ w1, const uint32_t * __restrict__ w2,
+        float * __restrict__ d0a, float * __restrict__ d0b,
+        float * __restrict__ d1a, float * __restrict__ d1b,
+        float * __restrict__ d2a, float * __restrict__ d2b,
+        float ts0, float ts1, float ts2,
+        int tiles0, int tiles1,
+        const Q8Blk128 * __restrict__ x0_q8, const Q8Blk128 * __restrict__ x1_q8,
+        const uint32_t * __restrict__ lut,
+        int n_kblk256) {
+    int gtile = blockIdx.x, w = threadIdx.y, lane = threadIdx.x;
+    uint32_t v_lut = 0;
+    if constexpr (FMT == RDNA_TYPE_V4_64) v_lut = lut[lane];
+    if constexpr (FMT == RDNA_TYPE_S4_8B) v_lut = lut[lane & 15];
+
+    const uint32_t * w_soa;
+    float * da, * db;
+    float ts;
+    int tile;
+    if (gtile < tiles0) {
+        w_soa = w0; da = d0a; db = d0b; ts = ts0; tile = gtile;
+    } else if (gtile < tiles0 + tiles1) {
+        w_soa = w1; da = d1a; db = d1b; ts = ts1; tile = gtile - tiles0;
+    } else {
+        w_soa = w2; da = d2a; db = d2b; ts = ts2; tile = gtile - tiles0 - tiles1;
+    }
+    float acc0, acc1;
+    rdna_gemv_k2_loop<FMT, K_WARPS>(w_soa, x0_q8, x1_q8, v_lut, tile, w, lane, n_kblk256, ts, acc0, acc1);
+    if constexpr (K_WARPS > 1) {
+        __shared__ float r0[K_WARPS][32], r1[K_WARPS][32];
+        r0[w][lane] = acc0; r1[w][lane] = acc1; __syncthreads();
+        if (w != 0) return;
+        acc0 = 0.0f; acc1 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K_WARPS; ++k) { acc0 += r0[k][lane]; acc1 += r1[k][lane]; }
+    }
+    int row = (tile << 5) + lane;
+    da[row] = acc0; db[row] = acc1;
+}
+
+template <uint32_t FMT, int K_WARPS>
+__global__ __launch_bounds__(32 * K_WARPS, RDNA_GEMV_K2_LAUNCH_MIN_WAVES)
+void rdna_ffn_swiglu_k2_kernel(
+        const uint32_t * __restrict__ w_gate,
+        const uint32_t * __restrict__ w_up,
+        const Q8Blk128 * __restrict__ x0_q8, const Q8Blk128 * __restrict__ x1_q8,
+        const uint32_t * __restrict__ lut,
+        float * __restrict__ out0, float * __restrict__ out1,
+        int n_kblk256,
+        float ts_gate, float ts_up) {
+    int tile = blockIdx.x, w = threadIdx.y, lane = threadIdx.x, row = (tile << 5) + lane;
+    uint32_t v_lut = 0;
+    if constexpr (FMT == RDNA_TYPE_V4_64) v_lut = lut[lane];
+    if constexpr (FMT == RDNA_TYPE_S4_8B) v_lut = lut[lane & 15];
+
+    float g0, g1;
+    rdna_gemv_k2_loop<FMT, K_WARPS>(w_gate, x0_q8, x1_q8, v_lut, tile, w, lane, n_kblk256, ts_gate, g0, g1);
+    __shared__ float s0[K_WARPS][32], s1[K_WARPS][32];
+    if constexpr (K_WARPS > 1) {
+        s0[w][lane] = g0; s1[w][lane] = g1; __syncthreads();
+        if (w == 0) {
+            g0 = 0.0f; g1 = 0.0f;
+#pragma unroll
+            for (int k = 0; k < K_WARPS; ++k) { g0 += s0[k][lane]; g1 += s1[k][lane]; }
+        }
+        __syncthreads();
+    }
+    float u0, u1;
+    rdna_gemv_k2_loop<FMT, K_WARPS>(w_up, x0_q8, x1_q8, v_lut, tile, w, lane, n_kblk256, ts_up, u0, u1);
+    if constexpr (K_WARPS > 1) {
+        s0[w][lane] = u0; s1[w][lane] = u1; __syncthreads();
+        if (w != 0) return;
+        u0 = 0.0f; u1 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K_WARPS; ++k) { u0 += s0[k][lane]; u1 += s1[k][lane]; }
+    }
+    out0[row] = silu_f(g0) * u0;
+    out1[row] = silu_f(g1) * u1;
+}
+
 template <int SPLIT_K, int OUT_MODE>
 __global__ __launch_bounds__(256, 4)
 void splitk_reduce_k2_kernel(
@@ -1313,6 +1476,8 @@ struct MTPWorkspace {
     hipGraphExec_t graph_mtp_acc_exec = nullptr;
     hipGraph_t graph_mtp_rej = nullptr;
     hipGraphExec_t graph_mtp_rej_exec = nullptr;
+    hipGraph_t graph_k3_nologit = nullptr;
+    hipGraphExec_t graph_k3_nologit_exec = nullptr;
 
     hipGraph_t graph_k3 = nullptr;
     hipGraphExec_t graph_k3_exec = nullptr;
@@ -1687,11 +1852,31 @@ struct MTPWorkspace {
         }
     }
 
+    // Opt #5: Zero-memcpy direct DMA into/from CowHostPagePool pinned blocks on async dma_stream!
+    void snapshot_kv_pooled_async(int p0, int run, uint8_t * const * dst_ptrs, hipStream_t dma_s) const {
+        if (run <= 0 || p0 < 0 || p0 + run > allocated_pages || kv_pg_bytes == 0 || !dst_ptrs) return;
+        for (int k = 0; k < run; ++k) {
+            if (!dst_ptrs[k]) continue;
+            HIP_CHECK(hipMemcpyAsync(dst_ptrs[k], h_pages[p0 + k], kv_pg_bytes, hipMemcpyDeviceToHost, dma_s));
+        }
+    }
+
+    void restore_kv_pooled_async(int p0, int run, const uint8_t * const * src_ptrs, hipStream_t s) {
+        if (run <= 0 || p0 < 0 || p0 + run > max_pages || !d_page_table || kv_pg_bytes == 0 || !src_ptrs) return;
+        ensure_pages(p0 + run);
+        if (p0 + run > allocated_pages) return;
+        for (int k = 0; k < run; ++k) {
+            if (!src_ptrs[k]) continue;
+            HIP_CHECK(hipMemcpyAsync(h_pages[p0 + k], src_ptrs[k], kv_pg_bytes, hipMemcpyHostToDevice, s));
+        }
+    }
+
     ~MTPWorkspace() {
         auto dg = [](hipGraph_t & g, hipGraphExec_t & e) {
             if (e) { (void)hipGraphExecDestroy(e); e = nullptr; }
             if (g) { (void)hipGraphDestroy(g); g = nullptr; }
         };
+        dg(graph_k3_nologit, graph_k3_nologit_exec);
         dg(graph_mtp3_s2_acc2, graph_mtp3_s2_acc2_exec);
         dg(graph_mtp3_s2_acc1, graph_mtp3_s2_acc1_exec);
         dg(graph_mtp3_s2_acc0, graph_mtp3_s2_acc0_exec);

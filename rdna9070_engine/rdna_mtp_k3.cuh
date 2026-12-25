@@ -541,6 +541,192 @@ void rdna_gemv_k3_kernel(
     }
 }
 
+template <uint32_t FMT, int K_WARPS>
+__device__ __forceinline__ void rdna_gemv_k3_loop(
+        const uint32_t * __restrict__ w_soa,
+        const Q8Blk128 * __restrict__ x0_q8,
+        const Q8Blk128 * __restrict__ x1_q8,
+        const Q8Blk128 * __restrict__ x2_q8,
+        uint32_t v_lut,
+        int tile, int w, int lane, int n_kblk256, float t_scale,
+        float & acc0, float & acc1, float & acc2) {
+    constexpr int NW = rdna_nw_v<FMT>;
+    constexpr int GW = rdna_gw_v<FMT>;
+    acc0 = 0.0f; acc1 = 0.0f; acc2 = 0.0f;
+    size_t tile_base = (size_t)tile * n_kblk256 * (NW * 32) + lane;
+#pragma unroll 1
+    for (int kb = w; kb < n_kblk256; kb += K_WARPS) {
+        const uint32_t * wp = w_soa + tile_base + (size_t)kb * (NW * 32);
+        if constexpr (rdna_is_g32_v<FMT>) {
+            constexpr int NC = 4 * GW;
+            uint32_t sc0 = wp[(NC + 0) * 32], sc1 = wp[(NC + 1) * 32];
+            uint32_t zp0 = 0u, zp1 = 0u;
+            if constexpr (rdna_is_asym_v<FMT>) { zp0 = wp[(NC + 2) * 32]; zp1 = wp[(NC + 3) * 32]; }
+#pragma unroll 1
+            for (int g = 0; g < 4; ++g) {
+                const Q8Blk128 & xb0 = x0_q8[kb * 2 + (g >> 1)];
+                const Q8Blk128 & xb1 = x1_q8[kb * 2 + (g >> 1)];
+                const Q8Blk128 & xb2 = x2_q8[kb * 2 + (g >> 1)];
+                int qoff = (g & 1) * 16, dsoff = (g & 1) * 2;
+                uint32_t scw = (g < 2) ? sc0 : sc1;
+                int sh = (g & 1) * 16;
+                float d0 = decode_e4m4_rel((scw >> (sh + 0)) & 0xFFu);
+                float d1 = decode_e4m4_rel((scw >> (sh + 8)) & 0xFFu);
+                if constexpr (FMT == RDNA_TYPE_Q6I) {
+                    dot_q6i_g64_k3(wp + g*GW*32,
+                                   xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                   xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1],
+                                   xb2.q + qoff, xb2.ds[dsoff], xb2.ds[dsoff+1], d0, d1, acc0, acc1, acc2);
+                } else {
+                    uint32_t zpw = (g < 2) ? zp0 : zp1;
+                    uint32_t z0 = (zpw >> (sh + 0)) & 0xFFu, z1 = (zpw >> (sh + 8)) & 0xFFu;
+                    if constexpr (FMT == RDNA_TYPE_Q4A) {
+                        dot_q4a_g64_k3(wp + g*GW*32,
+                                       xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                       xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1],
+                                       xb2.q + qoff, xb2.ds[dsoff], xb2.ds[dsoff+1], d0, d1, z0, z1, acc0, acc1, acc2);
+                    } else if constexpr (FMT == RDNA_TYPE_Q5A) {
+                        dot_q5a_g64_k3(wp + g*GW*32,
+                                       xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                       xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1],
+                                       xb2.q + qoff, xb2.ds[dsoff], xb2.ds[dsoff+1], d0, d1, z0, z1, acc0, acc1, acc2);
+                    } else {
+                        dot_q3a_g64_k3(wp + g*GW*32,
+                                       xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                       xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1],
+                                       xb2.q + qoff, xb2.ds[dsoff], xb2.ds[dsoff+1], d0, d1, z0, z1, acc0, acc1, acc2);
+                    }
+                }
+            }
+        } else {
+            uint32_t sc4 = wp[(NW - 1) * 32];
+#pragma unroll 1
+            for (int g = 0; g < 4; ++g) {
+                const Q8Blk128 & xb0 = x0_q8[kb * 2 + (g >> 1)];
+                const Q8Blk128 & xb1 = x1_q8[kb * 2 + (g >> 1)];
+                const Q8Blk128 & xb2 = x2_q8[kb * 2 + (g >> 1)];
+                int qoff = (g & 1) * 16, dsoff = (g & 1) * 2;
+                float dg = decode_e4m4_rel((sc4 >> (g * 8)) & 0xFFu);
+                if constexpr (FMT == RDNA_TYPE_V4_64) {
+                    dot_v4_64_g64_k3(wp + g*GW*32,
+                                     xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                     xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1],
+                                     xb2.q + qoff, xb2.ds[dsoff], xb2.ds[dsoff+1], v_lut, dg, acc0, acc1, acc2);
+                } else if constexpr (FMT == RDNA_TYPE_Q2U) {
+                    dot_q2u_g64_k3(wp + g*GW*32,
+                                   xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                   xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1],
+                                   xb2.q + qoff, xb2.ds[dsoff], xb2.ds[dsoff+1], dg, acc0, acc1, acc2);
+                } else if constexpr (FMT == RDNA_TYPE_S4_8B) {
+                    dot_s4_8b_g64_k3(wp + g*GW*32,
+                                     xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                     xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1],
+                                     xb2.q + qoff, xb2.ds[dsoff], xb2.ds[dsoff+1], v_lut, dg, acc0, acc1, acc2);
+                } else if constexpr (FMT == RDNA_TYPE_Q3G_PERM) {
+                    dot_q3g_perm_g64_k3(wp + g*GW*32,
+                                        xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                        xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1],
+                                        xb2.q + qoff, xb2.ds[dsoff], xb2.ds[dsoff+1], dg, acc0, acc1, acc2);
+                } else if constexpr (FMT == RDNA_TYPE_Q8I) {
+                    dot_q8i_g64_k3(wp + g*GW*32,
+                                   xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                   xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1],
+                                   xb2.q + qoff, xb2.ds[dsoff], xb2.ds[dsoff+1], dg, acc0, acc1, acc2);
+                } else {
+                    dot_q4i_g64_k3(wp + g*GW*32,
+                                   xb0.q + qoff, xb0.ds[dsoff], xb0.ds[dsoff+1],
+                                   xb1.q + qoff, xb1.ds[dsoff], xb1.ds[dsoff+1],
+                                   xb2.q + qoff, xb2.ds[dsoff], xb2.ds[dsoff+1], dg, acc0, acc1, acc2);
+                }
+            }
+        }
+    }
+    acc0 *= t_scale; acc1 *= t_scale; acc2 *= t_scale;
+}
+
+template <uint32_t FMT, int K_WARPS>
+__global__ __launch_bounds__(32 * K_WARPS, RDNA_GEMV_K3_LAUNCH_MIN_WAVES)
+void rdna_gemv_multi_k3_kernel(
+        const uint32_t * __restrict__ w0, const uint32_t * __restrict__ w1, const uint32_t * __restrict__ w2,
+        float * __restrict__ d0a, float * __restrict__ d0b, float * __restrict__ d0c,
+        float * __restrict__ d1a, float * __restrict__ d1b, float * __restrict__ d1c,
+        float * __restrict__ d2a, float * __restrict__ d2b, float * __restrict__ d2c,
+        float ts0, float ts1, float ts2,
+        int tiles0, int tiles1,
+        const Q8Blk128 * __restrict__ x0_q8, const Q8Blk128 * __restrict__ x1_q8, const Q8Blk128 * __restrict__ x2_q8,
+        const uint32_t * __restrict__ lut,
+        int n_kblk256) {
+    int gtile = blockIdx.x, w = threadIdx.y, lane = threadIdx.x;
+    uint32_t v_lut = 0;
+    if constexpr (FMT == RDNA_TYPE_V4_64) v_lut = lut[lane];
+    if constexpr (FMT == RDNA_TYPE_S4_8B) v_lut = lut[lane & 15];
+
+    const uint32_t * w_soa;
+    float * da, * db, * dc;
+    float ts;
+    int tile;
+    if (gtile < tiles0) {
+        w_soa = w0; da = d0a; db = d0b; dc = d0c; ts = ts0; tile = gtile;
+    } else if (gtile < tiles0 + tiles1) {
+        w_soa = w1; da = d1a; db = d1b; dc = d1c; ts = ts1; tile = gtile - tiles0;
+    } else {
+        w_soa = w2; da = d2a; db = d2b; dc = d2c; ts = ts2; tile = gtile - tiles0 - tiles1;
+    }
+    float acc0, acc1, acc2;
+    rdna_gemv_k3_loop<FMT, K_WARPS>(w_soa, x0_q8, x1_q8, x2_q8, v_lut, tile, w, lane, n_kblk256, ts, acc0, acc1, acc2);
+    if constexpr (K_WARPS > 1) {
+        __shared__ float r0[K_WARPS][32], r1[K_WARPS][32], r2[K_WARPS][32];
+        r0[w][lane] = acc0; r1[w][lane] = acc1; r2[w][lane] = acc2; __syncthreads();
+        if (w != 0) return;
+        acc0 = 0.0f; acc1 = 0.0f; acc2 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K_WARPS; ++k) { acc0 += r0[k][lane]; acc1 += r1[k][lane]; acc2 += r2[k][lane]; }
+    }
+    int row = (tile << 5) + lane;
+    da[row] = acc0; db[row] = acc1; dc[row] = acc2;
+}
+
+template <uint32_t FMT, int K_WARPS>
+__global__ __launch_bounds__(32 * K_WARPS, RDNA_GEMV_K3_LAUNCH_MIN_WAVES)
+void rdna_ffn_swiglu_k3_kernel(
+        const uint32_t * __restrict__ w_gate,
+        const uint32_t * __restrict__ w_up,
+        const Q8Blk128 * __restrict__ x0_q8, const Q8Blk128 * __restrict__ x1_q8, const Q8Blk128 * __restrict__ x2_q8,
+        const uint32_t * __restrict__ lut,
+        float * __restrict__ out0, float * __restrict__ out1, float * __restrict__ out2,
+        int n_kblk256,
+        float ts_gate, float ts_up) {
+    int tile = blockIdx.x, w = threadIdx.y, lane = threadIdx.x, row = (tile << 5) + lane;
+    uint32_t v_lut = 0;
+    if constexpr (FMT == RDNA_TYPE_V4_64) v_lut = lut[lane];
+    if constexpr (FMT == RDNA_TYPE_S4_8B) v_lut = lut[lane & 15];
+
+    float g0, g1, g2;
+    rdna_gemv_k3_loop<FMT, K_WARPS>(w_gate, x0_q8, x1_q8, x2_q8, v_lut, tile, w, lane, n_kblk256, ts_gate, g0, g1, g2);
+    __shared__ float s0[K_WARPS][32], s1[K_WARPS][32], s2[K_WARPS][32];
+    if constexpr (K_WARPS > 1) {
+        s0[w][lane] = g0; s1[w][lane] = g1; s2[w][lane] = g2; __syncthreads();
+        if (w == 0) {
+            g0 = 0.0f; g1 = 0.0f; g2 = 0.0f;
+#pragma unroll
+            for (int k = 0; k < K_WARPS; ++k) { g0 += s0[k][lane]; g1 += s1[k][lane]; g2 += s2[k][lane]; }
+        }
+        __syncthreads();
+    }
+    float u0, u1, u2;
+    rdna_gemv_k3_loop<FMT, K_WARPS>(w_up, x0_q8, x1_q8, x2_q8, v_lut, tile, w, lane, n_kblk256, ts_up, u0, u1, u2);
+    if constexpr (K_WARPS > 1) {
+        s0[w][lane] = u0; s1[w][lane] = u1; s2[w][lane] = u2; __syncthreads();
+        if (w != 0) return;
+        u0 = 0.0f; u1 = 0.0f; u2 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K_WARPS; ++k) { u0 += s0[k][lane]; u1 += s1[k][lane]; u2 += s2[k][lane]; }
+    }
+    out0[row] = silu_f(g0) * u0;
+    out1[row] = silu_f(g1) * u1;
+    out2[row] = silu_f(g2) * u2;
+}
+
 template <int SPLIT_K, int OUT_MODE>
 __global__ __launch_bounds__(256, 4)
 void splitk_reduce_k3_kernel(
@@ -1069,6 +1255,336 @@ void fa_decode_splitkv_rdna_multi_kernel(
     }
 }
 
+// ============================================================================
+// Opt #1: RDNA 4 INT8/FP16 WMMA GQA FlashDecoding (K=1, K=2, K=3 Verify)
+//   - Packs K_TOK * GQA_TILE <= 16 queries sharing the same KV head into ONE
+//     16x16x16 RDNA 4 WMMA tile (INT8 QK + FP16 PV, 0 warp-shuffle reductions!).
+//   - Q_WAVES=2 shares 1x KV page load in LDS across 18 queries (27B K=3 GQA=6!).
+//   - Supports ALL 3 KV modes (0=q8_0, 1=rdna2, 2=rdna2_k4), PASTA AttnFocusTable
+//     (with min_q_pos!), dynamic *d_pos0 early-exit, 100% HIP-Graph safe, 0 spills!
+//   - grid = dim3(n_head / (GQA_TILE * Q_WAVES), FA_SPLIT_KV), block = 32 * Q_WAVES
+// ============================================================================
+template <int KV_KIND, int K_TOK, int GQA_TILE, int Q_WAVES = 1>
+__global__ __launch_bounds__(32 * Q_WAVES, 1)
+void fa_decode_splitkv_wmma_rdna4_multi_kernel(
+        const float * __restrict__ q_rot,
+        uint8_t * const * __restrict__ page_table,
+        const int32_t * __restrict__ d_pos0,
+        float * __restrict__ part_m,
+        float * __restrict__ part_l,
+        float * __restrict__ part_o,
+        int n_head, int n_kv,
+        const AttnFocusTable * __restrict__ focus = nullptr,
+        int fa_layer_idx = -1) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    static_assert(K_TOK * GQA_TILE <= 16, "WMMA FlashDecoding tile holds at most 16 queries per wave");
+    using wmma_v8f = float __attribute__((ext_vector_type(8)));
+    using wmma_v8h = _Float16 __attribute__((ext_vector_type(8)));
+    constexpr int Q_CNT = K_TOK * GQA_TILE;
+    constexpr float LOG2E_OVER_16 = 0.09016844005556021f;
+    constexpr uint32_t KV2_LUT = 0x81DA7F26u;
+    constexpr float KV2_SCALE = LM2_HI * (1.0f / 127.0f);
+    constexpr uint32_t LO_BITS = 0x3EE7D2AFu;
+    constexpr uint32_t HI_BITS = 0x3FC15568u;
+
+    int grp  = blockIdx.x;
+    int sp   = blockIdx.y;
+    int tid  = threadIdx.x;
+    int wid  = tid >> 5;
+    int lane = tid & 31;
+    int ln_r = lane & 15;
+    int ln_h = lane >> 4;
+
+    int pos0 = *d_pos0;
+    int seq_max = pos0 + K_TOK;
+    int n_pages_max = (seq_max + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+    if (sp >= n_pages_max) return; // Stage 2 dynamically clamps n_sp = min(FA_SPLIT_KV, n_pages_b) <= n_pages_max
+
+    int qh_wave_base = (grp * Q_WAVES + wid) * GQA_TILE;
+    int kv_h = qh_wave_base / (n_head / n_kv);
+
+    bool q_valid = (ln_r < Q_CNT);
+    int b_q = q_valid ? (ln_r / GQA_TILE) : 0;
+    int g_q = q_valid ? (ln_r % GQA_TILE) : 0;
+    int qh_q = qh_wave_base + g_q;
+    int g_pos_q = pos0 + b_q;
+    int max_pos_wave = pos0 + K_TOK - 1;
+    bool layer_focus = attn_focus_layer_active(focus, fa_layer_idx);
+
+    alignas(16) __shared__ uint4 sQ_i8[Q_WAVES][8][32]; // 4 KB/wave: keeps 40 VGPRs free -> 0 spills!
+    alignas(16) __shared__ float sQ_sc[Q_WAVES][8][32]; // 1 KB/wave
+    {
+        const float * q_ptr = q_valid ? (q_rot + ((size_t)b_q * n_head + qh_q) * 256) : nullptr;
+        auto pack4_i8 = [](float x0, float x1, float x2, float x3, float inv) -> int {
+            int q0 = max(-127, min(127, (int)rintf(x0 * inv)));
+            int q1 = max(-127, min(127, (int)rintf(x1 * inv)));
+            int q2 = max(-127, min(127, (int)rintf(x2 * inv)));
+            int q3 = max(-127, min(127, (int)rintf(x3 * inv)));
+            return (int)((uint32_t)(uint8_t)(int8_t)q0 | ((uint32_t)(uint8_t)(int8_t)q1 << 8) |
+                         ((uint32_t)(uint8_t)(int8_t)q2 << 16) | ((uint32_t)(uint8_t)(int8_t)q3 << 24));
+        };
+#pragma unroll 1
+        for (int g = 0; g < 8; ++g) {
+            float4 a0 = make_float4(0,0,0,0), b0 = make_float4(0,0,0,0);
+            float4 a1 = make_float4(0,0,0,0), b1 = make_float4(0,0,0,0);
+            if (q_ptr) {
+                const float4 * p0 = (const float4 *)(q_ptr + (g * 32 +  0 + ln_h * 8));
+                const float4 * p1 = (const float4 *)(q_ptr + (g * 32 + 16 + ln_h * 8));
+                a0 = p0[0]; b0 = p0[1];
+                a1 = p1[0]; b1 = p1[1];
+            }
+            float am = fmaxf(
+                fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a0.z), fabsf(a0.w))),
+                fmaxf(fmaxf(fabsf(b0.x), fabsf(b0.y)), fmaxf(fabsf(b0.z), fabsf(b0.w))));
+            float am1 = fmaxf(
+                fmaxf(fmaxf(fabsf(a1.x), fabsf(a1.y)), fmaxf(fabsf(a1.z), fabsf(a1.w))),
+                fmaxf(fmaxf(fabsf(b1.x), fabsf(b1.y)), fmaxf(fabsf(b1.z), fabsf(b1.w))));
+            am = fmaxf(am, am1);
+            am = fmaxf(am, __shfl_xor(am, 16, 32));
+            float d_q = (am > 1e-12f) ? (am * (1.0f / 127.0f)) : 0.0f;
+            float inv = (am > 1e-12f) ? (127.0f / am) : 0.0f;
+            sQ_sc[wid][g][lane] = d_q * ((KV_KIND == 1) ? (LOG2E_OVER_16 * KV2_SCALE) : LOG2E_OVER_16);
+            sQ_i8[wid][g][lane] = make_uint4(
+                (uint32_t)pack4_i8(a0.x, a0.y, a0.z, a0.w, inv),
+                (uint32_t)pack4_i8(b0.x, b0.y, b0.z, b0.w, inv),
+                (uint32_t)pack4_i8(a1.x, a1.y, a1.z, a1.w, inv),
+                (uint32_t)pack4_i8(b1.x, b1.y, b1.z, b1.w, inv));
+        }
+    }
+
+    wmma_v8f O_acc[16];
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) O_acc[dt] = {0,0,0,0,0,0,0,0};
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+
+    alignas(16) __shared__ union {
+        struct {
+            uint4  sK_i8[16][17];   // 4.35 KB: [t16][g*2 + ln_h]
+            float  sK_d[8][20];     // 0.64 KB: [g][t16], 16B aligned
+            __half sV_T[256][24];   // 12.29 KB: stride 48B = 16B aligned -> 17.3 KB total!
+        } kv;
+        float s_out[Q_WAVES][256];
+    } smem;
+
+    size_t v_byte_off = (size_t)n_kv * KV_PAGE_SIZE * ((KV_KIND == 2) ? sizeof(KVRDNA4HeadTok) : sizeof(KVRDNA2HeadTok));
+    int grp_i   = lane >> 3;
+    int q8_bi   = lane >> 2;
+    int base_d  = lane * 8;
+    int col_u4  = q8_bi * 2 + (lane & 1);
+    int half_u2 = (lane >> 1) & 1;
+
+    for (int pg_i = sp; pg_i < n_pages_max; pg_i += FA_SPLIT_KV) {
+        int pg_pos0 = pg_i * KV_PAGE_SIZE;
+#pragma unroll 1
+        for (int t16 = wid; t16 < 16; t16 += Q_WAVES) {
+            int g_pos_k = pg_pos0 + t16;
+            bool valid_k = (g_pos_k < seq_max);
+            int2 ki2 = make_int2(0, 0);
+            float dk = 0.0f;
+            if constexpr (KV_KIND == 0) {
+                int2 vi2 = make_int2(0, 0);
+                float dv = 0.0f;
+                if (valid_k) {
+                    const KVQ8HeadTok * pg8 = (const KVQ8HeadTok *)page_table[pg_i];
+                    const KVQ8HeadTok & kh = pg8[(0 * n_kv + kv_h) * KV_PAGE_SIZE + t16];
+                    const KVQ8HeadTok & vh = pg8[(1 * n_kv + kv_h) * KV_PAGE_SIZE + t16];
+                    dk = __half2float(kh.d[q8_bi]);
+                    dv = __half2float(vh.d[q8_bi]);
+                    ki2 = *(const int2 *)(kh.qs + base_d);
+                    vi2 = *(const int2 *)(vh.qs + base_d);
+                }
+                ((int2 *)&smem.kv.sK_i8[t16][col_u4])[half_u2] = ki2;
+                if ((lane & 3) == 0) smem.kv.sK_d[q8_bi][t16] = dk;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    int j = (k + lane) & 7;
+                    uint32_t wv = (j < 4) ? (uint32_t)vi2.x : (uint32_t)vi2.y;
+                    int8_t sb = (int8_t)((wv >> ((j & 3) * 8)) & 0xFFu);
+                    smem.kv.sV_T[base_d + j][t16] = __float2half_rn((float)sb * dv);
+                }
+            } else {
+                float dv = 0.0f;
+                uint32_t vb = 0u;
+                if (valid_k) {
+                    const uint8_t * pg = page_table[pg_i];
+                    int slot = kv_h * KV_PAGE_SIZE + t16;
+                    if constexpr (KV_KIND == 2) {
+                        const KVRDNA4HeadTok & kh = ((const KVRDNA4HeadTok *)pg)[slot];
+                        dk = __half2float(kh.d[grp_i]);
+                        uint32_t kb = kh.qs[lane];
+                        uint32_t k_lo_u =  kb       & 0x0F0F0F0Fu;
+                        uint32_t k_hi_u = (kb >> 4) & 0x0F0F0F0Fu;
+                        ki2 = make_int2((int)rdna_unpack_q4i_4_to_i8(k_lo_u), (int)rdna_unpack_q4i_4_to_i8(k_hi_u));
+                    } else {
+                        const KVRDNA2HeadTok & kh = ((const KVRDNA2HeadTok *)pg)[slot];
+                        dk = __half2float(kh.d[grp_i]);
+                        uint32_t kb = kh.qs[lane];
+                        uint32_t s_lo = (kb & 0x03u) | ((kb & 0x0Cu) << 6) | ((kb & 0x30u) << 12) | ((kb & 0xC0u) << 18);
+                        uint32_t kbh  = kb >> 8;
+                        uint32_t s_hi = (kbh & 0x03u) | ((kbh & 0x0Cu) << 6) | ((kbh & 0x30u) << 12) | ((kbh & 0xC0u) << 18);
+                        ki2 = make_int2((int)__builtin_amdgcn_perm(0u, KV2_LUT, s_lo),
+                                        (int)__builtin_amdgcn_perm(0u, KV2_LUT, s_hi));
+                    }
+                    const KVRDNA2HeadTok & vh = ((const KVRDNA2HeadTok *)(pg + v_byte_off))[slot];
+                    dv = __half2float(vh.d[grp_i]);
+                    vb = vh.qs[lane];
+                }
+                ((int2 *)&smem.kv.sK_i8[t16][col_u4])[half_u2] = ki2;
+                if ((lane & 3) == 0) smem.kv.sK_d[q8_bi][t16] = dk;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    int j = (k + lane) & 7;
+                    uint32_t c = (vb >> (2 * j)) & 3u;
+                    float vv_f = __uint_as_float(((c & 1u) ? HI_BITS : LO_BITS) | ((c & 2u) << 30));
+                    smem.kv.sV_T[base_d + j][t16] = __float2half_rn(vv_f * dv);
+                }
+            }
+        }
+        if constexpr (Q_WAVES > 1) __syncthreads();
+        else __builtin_amdgcn_wave_barrier();
+
+        wmma_v8f S_acc = {0,0,0,0,0,0,0,0};
+        const rdna_v8i z = {0,0,0,0,0,0,0,0};
+#pragma unroll 1
+        for (int g = 0; g < 8; ++g) {
+            uint4 vq = sQ_i8[wid][g][lane];
+            rdna_v2i vq0 = { (int)vq.x, (int)vq.y };
+            rdna_v2i vq1 = { (int)vq.z, (int)vq.w };
+            uint4 vk = smem.kv.sK_i8[ln_r][g * 2 + ln_h];
+            rdna_v2i vk0 = { (int)vk.x, (int)vk.y };
+            rdna_v2i vk1 = { (int)vk.z, (int)vk.w };
+            rdna_v8i ig = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vk0, true, vq0, z, false);
+            ig          = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, vk1, true, vq1, ig, false);
+            float qs = sQ_sc[wid][g][lane];
+            float4 kd0 = *(const float4 *)__builtin_assume_aligned(&smem.kv.sK_d[g][ln_h * 8 + 0], 16);
+            float4 kd1 = *(const float4 *)__builtin_assume_aligned(&smem.kv.sK_d[g][ln_h * 8 + 4], 16);
+            S_acc[0] = __fmaf_rn((float)ig[0], qs * kd0.x, S_acc[0]);
+            S_acc[1] = __fmaf_rn((float)ig[1], qs * kd0.y, S_acc[1]);
+            S_acc[2] = __fmaf_rn((float)ig[2], qs * kd0.z, S_acc[2]);
+            S_acc[3] = __fmaf_rn((float)ig[3], qs * kd0.w, S_acc[3]);
+            S_acc[4] = __fmaf_rn((float)ig[4], qs * kd1.x, S_acc[4]);
+            S_acc[5] = __fmaf_rn((float)ig[5], qs * kd1.y, S_acc[5]);
+            S_acc[6] = __fmaf_rn((float)ig[6], qs * kd1.z, S_acc[6]);
+            S_acc[7] = __fmaf_rn((float)ig[7], qs * kd1.w, S_acc[7]);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+
+        float m_tile = -1e30f;
+        int kv_base = pg_pos0 + ln_h * 8;
+        bool need_mask = (pg_pos0 + 15 > pos0);
+        if (need_mask) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float s = (q_valid && (kv_base + i <= g_pos_q)) ? S_acc[i] : -1e30f;
+                S_acc[i] = s; m_tile = fmaxf(m_tile, s);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float s = q_valid ? S_acc[i] : -1e30f;
+                S_acc[i] = s; m_tile = fmaxf(m_tile, s);
+            }
+        }
+
+        bool pg_focus = layer_focus && attn_focus_page_active(focus, pg_pos0, pg_pos0 + 16, max_pos_wave);
+        if (pg_focus && q_valid) {
+            float q_len_add = 0.0f;
+            float gamma = focus->len_comp_gamma_ln;
+            if (gamma > 0.0f) {
+                float ratio = (float)(g_pos_q + 1) / fmaxf(1.0f, focus->ref_len);
+                if (ratio > 1.0f) q_len_add = gamma * log2f(ratio);
+            }
+            float cap = focus->max_boost_log2;
+            int n_sp = min(focus->n_spans, RDNA_MAX_FOCUS_SPANS);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (S_acc[i] > -1e20f) {
+                    int kp = kv_base + i;
+                    float bv = 0.0f;
+#pragma unroll 1
+                    for (int si = 0; si < n_sp; ++si) {
+                        int s0 = focus->spans[si].start;
+                        int s1 = focus->spans[si].end;
+                        int mq = (focus->spans[si].min_q_pos > s1) ? focus->spans[si].min_q_pos : s1;
+                        if (g_pos_q >= mq && kp >= s0 && kp < s1) {
+                            bv = fmaxf(bv, focus->spans[si].boost_log2);
+                        }
+                    }
+                    if (bv > 0.0f) {
+                        float eff = bv + q_len_add;
+                        if (cap > 0.0f && eff > cap) eff = cap;
+                        S_acc[i] += eff;
+                        m_tile = fmaxf(m_tile, S_acc[i]);
+                    }
+                }
+            }
+        }
+        m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 16, 32));
+
+        float m_new = fmaxf(m_run, m_tile);
+        float alpha = (m_new > m_run) ? exp2f(m_run - m_new) : 1.0f;
+        wmma_v8h P_vec;
+        float l_tile = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float p = (S_acc[i] > -1e20f) ? exp2f(S_acc[i] - m_new) : 0.0f;
+            l_tile += p; P_vec[i] = (_Float16)p;
+        }
+        l_tile += __shfl_xor(l_tile, 16, 32);
+        l_run = l_run * alpha + l_tile;
+        bool any_rescale = (__ballot(q_valid && (m_new > m_run)) != 0);
+        m_run = m_new;
+
+        if (any_rescale) {
+#pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) O_acc[dt][i] *= alpha;
+            }
+        }
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            wmma_v8h vv = *(const wmma_v8h *)__builtin_assume_aligned(&smem.kv.sV_T[dt * 16 + ln_r][ln_h * 8], 16);
+            O_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vv, P_vec, O_acc[dt]);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        if constexpr (Q_WAVES > 1) __syncthreads();
+        else __builtin_amdgcn_wave_barrier();
+    }
+
+    float * my_out = smem.s_out[wid];
+#pragma unroll 1
+    for (int ql = 0; ql < Q_CNT; ++ql) {
+        int b_out  = ql / GQA_TILE;
+        int g_out  = ql % GQA_TILE;
+        int qh_out = qh_wave_base + g_out;
+        int slot_out = (b_out * n_head + qh_out) * FA_SPLIT_KV + sp;
+        if (ln_r == ql) {
+            if (ln_h == 0) {
+                part_m[slot_out] = m_run;
+                part_l[slot_out] = l_run;
+            }
+#pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                int d0 = dt * 16 + ln_h * 8;
+                *(float4 *)(my_out + d0 + 0) = make_float4(O_acc[dt][0], O_acc[dt][1], O_acc[dt][2], O_acc[dt][3]);
+                *(float4 *)(my_out + d0 + 4) = make_float4(O_acc[dt][4], O_acc[dt][5], O_acc[dt][6], O_acc[dt][7]);
+            }
+        }
+        __builtin_amdgcn_wave_barrier();
+        const float4 * s4 = (const float4 *)(my_out + base_d);
+        float4 * po4 = (float4 *)(part_o + (size_t)slot_out * 256 + base_d);
+        po4[0] = s4[0];
+        po4[1] = s4[1];
+        __builtin_amdgcn_wave_barrier();
+    }
+#else
+    (void)q_rot; (void)page_table; (void)d_pos0; (void)part_m; (void)part_l; (void)part_o;
+    (void)n_head; (void)n_kv; (void)focus; (void)fa_layer_idx;
+#endif
+}
+
 // Split-KV Stage 2 Reduce for Multi-Token FA (grid = dim3(n_head, K_TOK), block = 32)
 template <bool ROTATED_V, int K_TOK>
 __global__ __launch_bounds__(32, 16)
@@ -1083,24 +1599,32 @@ void fa_splitkv_reduce_multi_kernel(
     if (n_sp < 1) n_sp = 1;
     int base_s = (b * n_head + qh) * FA_SPLIT_KV;
 
-    float mm = -1e30f;
-    for (int s = 0; s < n_sp; ++s) {
-        float l = part_l[base_s + s];
-        if (l > 0.0f) mm = fmaxf(mm, part_m[base_s + s]);
-    }
     float lsum = 0.0f;
     float o[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    for (int s = 0; s < n_sp; ++s) {
-        float l = part_l[base_s + s];
-        if (l > 0.0f) {
-            float w = exp2f(part_m[base_s + s] - mm);
-            lsum = __fmaf_rn(w, l, lsum);
-            const float4 * p4 = (const float4 *)(part_o + (size_t)(base_s + s) * 256 + lane * 8);
-            float4 a = p4[0], bv = p4[1];
-            o[0] = __fmaf_rn(w, a.x, o[0]); o[1] = __fmaf_rn(w, a.y, o[1]);
-            o[2] = __fmaf_rn(w, a.z, o[2]); o[3] = __fmaf_rn(w, a.w, o[3]);
-            o[4] = __fmaf_rn(w, bv.x, o[4]); o[5] = __fmaf_rn(w, bv.y, o[5]);
-            o[6] = __fmaf_rn(w, bv.z, o[6]); o[7] = __fmaf_rn(w, bv.w, o[7]);
+    if (n_sp == 1) {
+        lsum = part_l[base_s];
+        const float4 * p4 = (const float4 *)(part_o + (size_t)base_s * 256 + lane * 8);
+        float4 a = p4[0], bv = p4[1];
+        o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = a.w;
+        o[4] = bv.x; o[5] = bv.y; o[6] = bv.z; o[7] = bv.w;
+    } else {
+        float mm = -1e30f;
+        for (int s = 0; s < n_sp; ++s) {
+            float l = part_l[base_s + s];
+            if (l > 0.0f) mm = fmaxf(mm, part_m[base_s + s]);
+        }
+        for (int s = 0; s < n_sp; ++s) {
+            float l = part_l[base_s + s];
+            if (l > 0.0f) {
+                float w = exp2f(part_m[base_s + s] - mm);
+                lsum = __fmaf_rn(w, l, lsum);
+                const float4 * p4 = (const float4 *)(part_o + (size_t)(base_s + s) * 256 + lane * 8);
+                float4 a = p4[0], bv = p4[1];
+                o[0] = __fmaf_rn(w, a.x, o[0]); o[1] = __fmaf_rn(w, a.y, o[1]);
+                o[2] = __fmaf_rn(w, a.z, o[2]); o[3] = __fmaf_rn(w, a.w, o[3]);
+                o[4] = __fmaf_rn(w, bv.x, o[4]); o[5] = __fmaf_rn(w, bv.y, o[5]);
+                o[6] = __fmaf_rn(w, bv.z, o[6]); o[7] = __fmaf_rn(w, bv.w, o[7]);
+            }
         }
     }
     float inv_l = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;

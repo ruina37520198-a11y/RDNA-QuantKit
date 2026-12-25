@@ -828,7 +828,7 @@ struct DFlashStats {
 };
 
 struct DFlashWorkspace {
-    static constexpr int FC_CHUNK = 128; // Max tokens projected through fc(32768->4096) per chunk
+    static constexpr int FC_CHUNK = 512; // Max tokens projected through fc(32768->4096) per chunk (<= 64 MiB WDDM slab!)
 
     int n_layer = 0;
     int n_gdn_layers = 0;
@@ -837,6 +837,7 @@ struct DFlashWorkspace {
     int kv_cap = 0;
     int max_ctx = 0;
     int max_block = 16;
+    int fc_chunk = FC_CHUNK; // Dynamically WDDM-capped <= 64 MiB for d_ctx_hidden!
     int draft_kv_len = 0;
     size_t total_bytes = 0;
 
@@ -915,17 +916,34 @@ struct DFlashWorkspace {
             total_bytes += 2 * kv_bytes;
         }
 
-        // 2. Draft activation & logits buffers (split into WDDM-safe slabs)
+        // 2. Draft activation & logits buffers (split into WDDM-safe <= 64 MiB slabs!)
+        // Allocate d_ctx_hidden in its own strictly <= 64 MiB slab so fc_chunk never exceeds WDDM cap!
+        constexpr size_t MAX_DFLASH_SLAB = 64ULL * 1024 * 1024;
+        size_t tok_h_bytes = std::max<size_t>(1ULL, (size_t)df.fc_in_dim * sizeof(float));
+        size_t max_h_toks = MAX_DFLASH_SLAB / tok_h_bytes;
+        if (max_h_toks < (size_t)max_block) {
+            fprintf(stderr,
+                    "[RDNA-DFLASH] ERROR: fc_in_dim=%d requires %zu B/tok (>64 MiB WDDM slab for max_block=%d)\n",
+                    df.fc_in_dim, tok_h_bytes, max_block);
+            std::exit(1);
+        }
+        int capped_chunk = (max_h_toks >= 64ULL)
+            ? (int)((max_h_toks / 64ULL) * 64ULL)
+            : (int)max_h_toks;
+        fc_chunk = std::min((int)FC_CHUNK, std::max(max_block, capped_chunk));
+        size_t ctx_h_bytes = (size_t)fc_chunk * (size_t)df.fc_in_dim * 4ULL;
+        HIP_CHECK(hipMalloc(&d_ctx_hidden, ctx_h_bytes));
+        total_bytes += ctx_h_bytes;
+
         auto a256 = [](size_t v) -> size_t { return (v + 255ULL) & ~255ULL; };
         size_t off = 0;
         auto resv = [&](size_t nb) -> size_t { size_t o = off; off += a256(nb); return o; };
-        size_t o_ctx_h  = resv((size_t)FC_CHUNK * df.fc_in_dim * 4);
-        size_t o_ctx_p  = resv((size_t)FC_CHUNK * df.hidden_size * 4);
+        size_t o_ctx_p  = resv((size_t)fc_chunk * df.hidden_size * 4);
         size_t o_h      = resv((size_t)max_block * df.hidden_size * 4);
         size_t o_q      = resv((size_t)max_block * df.n_head * df.head_dim * 4);
         size_t o_qrot   = resv((size_t)max_block * df.n_head * df.head_dim * 4);
-        size_t o_k      = resv((size_t)FC_CHUNK * df.n_kv * df.head_dim * 4);
-        size_t o_v      = resv((size_t)FC_CHUNK * df.n_kv * df.head_dim * 4);
+        size_t o_k      = resv((size_t)fc_chunk * df.n_kv * df.head_dim * 4);
+        size_t o_v      = resv((size_t)fc_chunk * df.n_kv * df.head_dim * 4);
         size_t o_aout   = resv((size_t)max_block * df.n_head * df.head_dim * 4);
         size_t o_ffg    = resv((size_t)max_block * df.intermediate_size * 4);
         size_t o_ffu    = resv((size_t)max_block * df.intermediate_size * 4);
@@ -940,7 +958,6 @@ struct DFlashWorkspace {
         HIP_CHECK(hipMalloc(&d_act_slab, off));
         total_bytes += off;
         auto pa = [&](size_t o) -> uint8_t * { return d_act_slab + o; };
-        d_ctx_hidden = (float   *)pa(o_ctx_h);
         d_ctx_proj   = (float   *)pa(o_ctx_p);
         d_h          = (float   *)pa(o_h);
         d_q          = (float   *)pa(o_q);
@@ -1101,6 +1118,45 @@ struct DFlashWorkspace {
         }
     }
 
+    // Opt #5: Zero-memcpy direct DMA into/from CowHostPagePool pinned blocks on async dma_stream!
+    size_t kv_page_all_bytes() const {
+        return (size_t)n_layer * 2ULL * (size_t)KV_PAGE_SIZE * (size_t)n_kv * (size_t)head_dim * sizeof(__half);
+    }
+
+    void snapshot_kv_pooled_async(int p0, int run, uint8_t * const * dst_ptrs, hipStream_t dma_s) const {
+        size_t one_elems = (size_t)KV_PAGE_SIZE * (size_t)n_kv * (size_t)head_dim;
+        size_t one_bytes = one_elems * sizeof(__half);
+        if (run <= 0 || p0 < 0 || (size_t)(p0 + run) * (size_t)KV_PAGE_SIZE > (size_t)kv_cap || !dst_ptrs) return;
+        for (int k = 0; k < run; ++k) {
+            uint8_t * dst_p = dst_ptrs[k];
+            if (!dst_p) continue;
+            size_t gpu_off = (size_t)(p0 + k) * one_elems;
+            for (int il = 0; il < n_layer; ++il) {
+                HIP_CHECK(hipMemcpyAsync(dst_p + ((size_t)il * 2ULL + 0ULL) * one_bytes,
+                                         d_k_cache[il] + gpu_off, one_bytes, hipMemcpyDeviceToHost, dma_s));
+                HIP_CHECK(hipMemcpyAsync(dst_p + ((size_t)il * 2ULL + 1ULL) * one_bytes,
+                                         d_v_cache[il] + gpu_off, one_bytes, hipMemcpyDeviceToHost, dma_s));
+            }
+        }
+    }
+
+    void restore_kv_pooled_async(int p0, int run, const uint8_t * const * src_ptrs, hipStream_t s) const {
+        size_t one_elems = (size_t)KV_PAGE_SIZE * (size_t)n_kv * (size_t)head_dim;
+        size_t one_bytes = one_elems * sizeof(__half);
+        if (run <= 0 || p0 < 0 || (size_t)(p0 + run) * (size_t)KV_PAGE_SIZE > (size_t)kv_cap || !src_ptrs) return;
+        for (int k = 0; k < run; ++k) {
+            const uint8_t * src_p = src_ptrs[k];
+            if (!src_p) continue;
+            size_t gpu_off = (size_t)(p0 + k) * one_elems;
+            for (int il = 0; il < n_layer; ++il) {
+                HIP_CHECK(hipMemcpyAsync(d_k_cache[il] + gpu_off,
+                                         src_p + ((size_t)il * 2ULL + 0ULL) * one_bytes, one_bytes, hipMemcpyHostToDevice, s));
+                HIP_CHECK(hipMemcpyAsync(d_v_cache[il] + gpu_off,
+                                         src_p + ((size_t)il * 2ULL + 1ULL) * one_bytes, one_bytes, hipMemcpyHostToDevice, s));
+            }
+        }
+    }
+
     ~DFlashWorkspace() {
         if (k1_graph_exec) (void)hipGraphExecDestroy(k1_graph_exec);
         if (k1_graph)      (void)hipGraphDestroy(k1_graph);
@@ -1110,6 +1166,7 @@ struct DFlashWorkspace {
         if (d_rec_slab)      (void)hipFree(d_rec_slab);
         if (d_verify_logits) (void)hipFree(d_verify_logits);
         if (d_draft_logits)  (void)hipFree(d_draft_logits);
+        if (d_ctx_hidden)    (void)hipFree(d_ctx_hidden);
         if (d_act_slab)      (void)hipFree(d_act_slab);
         if (h_toks_pin)      (void)hipHostFree(h_toks_pin);
         if (h_p1_pin)        (void)hipHostFree(h_p1_pin);
@@ -1122,12 +1179,18 @@ struct DFlashWorkspace {
 
 // Ingest `N_ctx` captured target hidden states `d_ctx_in [N_ctx, fc_in_dim]` at positions
 // `[pos0 .. pos0 + N_ctx - 1]` permanently into the 6-layer Draft FP16 KV cache.
-// Requires `N_ctx <= DFlashWorkspace::FC_CHUNK` and `pos0 == dw.draft_kv_len`.
-static inline void dispatch_dflash_ingest_context(
+// Enforces `N_ctx <= dw.fc_chunk` and `0 <= pos0, pos0 + N_ctx <= dw.kv_cap` (P0 OOB guard!).
+static inline bool dispatch_dflash_ingest_context(
         const RDNAModel & target, const RDNADFlashModel & df,
         PrefillWorkspace & pw, DFlashWorkspace & dw,
         const float * d_ctx_in, int N_ctx, int pos0, hipStream_t s) {
-    if (N_ctx <= 0) return;
+    if (N_ctx <= 0) return true;
+    if (pos0 < 0 || N_ctx > dw.fc_chunk || (int64_t)pos0 + (int64_t)N_ctx > (int64_t)dw.kv_cap) {
+        fprintf(stderr,
+                "[RDNA-DFLASH] ERROR: ingest_context OOB (pos0=%d, N_ctx=%d, fc_chunk=%d, kv_cap=%d)\n",
+                pos0, N_ctx, dw.fc_chunk, dw.kv_cap);
+        return false;
+    }
     // 1. ctx = rms_norm(fc(target_hidden), hidden_norm)
     prepare_rotated_x_prefill<false>(d_ctx_in, nullptr, df.signs_fc, nullptr, pw, N_ctx, df.fc_in_dim, s);
     dispatch_rdna_gemm(df.fc, target, pw, dw.d_ctx_proj, N_ctx, false, s);
@@ -1144,18 +1207,25 @@ static inline void dispatch_dflash_ingest_context(
             pos0, pos0, df.n_kv, df.rope_theta, df.rms_eps);
     }
     dw.draft_kv_len = pos0 + N_ctx;
+    return true;
 }
 
 // Run 6-layer DFlash block-diffusion draft at `start_pos` (`dw.draft_kv_len == start_pos`):
 // Input: `cur_tok` at slot 0, `df.mask_token_id` at slots 1..K_draft-1 (`K_draft = min(block_size, remain)`).
 // Output: `out_draft_toks[0..K_draft-2]`, `out_draft_p1[0..K_draft-2]` (host), and `K_eff` after adaptive-K gating.
-// Draft KV length remains `start_pos` (O(1) instant crop!).
+// Draft KV length remains `start_pos` (O(1) instant crop!). Returns -2 on OOB.
 static inline int dispatch_dflash_draft_block(
         const RDNAModel & target, const RDNADFlashModel & df,
         PrefillWorkspace & pw, DFlashWorkspace & dw,
         int32_t cur_tok, int start_pos, int K_draft, const DFlashConfig & cfg,
         int32_t * out_draft_toks, float * out_draft_p1, hipStream_t s) {
     if (K_draft <= 1) return 1;
+    if (start_pos < 0 || K_draft > dw.max_block || (int64_t)start_pos + (int64_t)K_draft > (int64_t)dw.kv_cap) {
+        fprintf(stderr,
+                "[RDNA-DFLASH] ERROR: draft_block OOB (start_pos=%d, K_draft=%d, max_block=%d, kv_cap=%d)\n",
+                start_pos, K_draft, dw.max_block, dw.kv_cap);
+        return -2;
+    }
 
     // 1. Prepare block input IDs: [cur_tok, mask_token_id, ..., mask_token_id]
     dw.h_toks_pin[0] = cur_tok;

@@ -794,6 +794,65 @@ void mcpm_dense_swiglu_q8_kernel(
     mcpm_warp_quant_32_to_q8blk(v, q8_out + (size_t)b * (n_ff >> 7), tile >> 2, tile & 3, lane);
 }
 
+// Opt #4: Single-Weight-Read K=3 Fused Dense Layer-0 (Gate, Up)+SwiGLU -> Direct Q8Blk128!
+// Reads Gate & Up weights ONCE for all 3 tokens (3x less DRAM bandwidth than batch-3 loop), 0-ULP K1==K3!
+// grid = n_ff / 32, block = dim3(32, K_WARPS)
+template <uint32_t FMT, int K_WARPS>
+__global__ __launch_bounds__(32 * K_WARPS, RDNA_GEMV_LAUNCH_MIN_WAVES)
+void mcpm_dense_swiglu_q8_k3_kernel(
+        const uint32_t * __restrict__ w_gate_soa,
+        const uint32_t * __restrict__ w_up_soa,
+        const Q8Blk128 * __restrict__ x0_q8,
+        const Q8Blk128 * __restrict__ x1_q8,
+        const Q8Blk128 * __restrict__ x2_q8,
+        Q8Blk128 * __restrict__ q8_out,
+        int n_ff, int n_kblk256) {
+    constexpr int NW = mcpm_soa_nw_v<FMT>;
+    int tile = blockIdx.x, w = threadIdx.y, lane = threadIdx.x;
+    size_t tile_base = (size_t)tile * n_kblk256 * (NW * 32) + lane;
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f;
+#pragma unroll 1
+    for (int kb = w; kb < n_kblk256; kb += K_WARPS) {
+        dot_kquant_soa_blk256_k3<FMT>(
+            w_gate_soa + tile_base + (size_t)kb * (NW * 32),
+            x0_q8[kb * 2], x0_q8[kb * 2 + 1],
+            x1_q8[kb * 2], x1_q8[kb * 2 + 1],
+            x2_q8[kb * 2], x2_q8[kb * 2 + 1],
+            g0, g1, g2);
+    }
+    __shared__ float s0[K_WARPS][32], s1[K_WARPS][32], s2[K_WARPS][32];
+    if constexpr (K_WARPS > 1) {
+        s0[w][lane] = g0; s1[w][lane] = g1; s2[w][lane] = g2; __syncthreads();
+        if (w == 0) {
+            g0 = 0.0f; g1 = 0.0f; g2 = 0.0f;
+#pragma unroll
+            for (int k = 0; k < K_WARPS; ++k) { g0 += s0[k][lane]; g1 += s1[k][lane]; g2 += s2[k][lane]; }
+        }
+        __syncthreads();
+    }
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f;
+#pragma unroll 1
+    for (int kb = w; kb < n_kblk256; kb += K_WARPS) {
+        dot_kquant_soa_blk256_k3<FMT>(
+            w_up_soa + tile_base + (size_t)kb * (NW * 32),
+            x0_q8[kb * 2], x0_q8[kb * 2 + 1],
+            x1_q8[kb * 2], x1_q8[kb * 2 + 1],
+            x2_q8[kb * 2], x2_q8[kb * 2 + 1],
+            u0, u1, u2);
+    }
+    if constexpr (K_WARPS > 1) {
+        s0[w][lane] = u0; s1[w][lane] = u1; s2[w][lane] = u2; __syncthreads();
+        if (w != 0) return;
+        u0 = 0.0f; u1 = 0.0f; u2 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K_WARPS; ++k) { u0 += s0[k][lane]; u1 += s1[k][lane]; u2 += s2[k][lane]; }
+    }
+    int n_blk128 = n_ff >> 7;
+    mcpm_warp_quant_32_to_q8blk(silu_f(g0) * u0, q8_out + (size_t)0 * n_blk128, tile >> 2, tile & 3, lane);
+    mcpm_warp_quant_32_to_q8blk(silu_f(g1) * u1, q8_out + (size_t)1 * n_blk128, tile >> 2, tile & 3, lane);
+    mcpm_warp_quant_32_to_q8blk(silu_f(g2) * u2, q8_out + (size_t)2 * n_blk128, tile >> 2, tile & 3, lane);
+}
+
 // ============================================================================
 // 6. FP32 MoE Router + Sigmoid + exp_probs_b Top-K Selection + Normalize
 //    + Fused 17-Expert Decode Gate+Up+SwiGLU->Q8 & Weighted Down+Residual Add
@@ -968,6 +1027,15 @@ void mcpm_moe_signal_cpu_kernel(
         const Q8Blk128 * __restrict__ q8_embd,   // [batch, n_embd/128]
         int layer_idx, int batch, int n_used, int n_embd) {
     int tid = threadIdx.x;
+    // [Slice B P1]: Sticky status_err check CTA-uniformly BEFORE overwriting mailbox or advancing gpu_ready!
+    __shared__ uint32_t s_err;
+    if (tid == 0) {
+        s_err = __hip_atomic_load((uint32_t *)&mb->status_err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) |
+                __hip_atomic_load((uint32_t *)&mb->abort_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    __syncthreads();
+    if (s_err != 0u) return;
+
     int n_r = batch * n_used;
     for (int i = tid; i < n_r; i += 256) {
         mb->moe_idx[i] = moe_idx[i];
@@ -986,7 +1054,7 @@ void mcpm_moe_signal_cpu_kernel(
     __syncthreads();
     if (tid == 0) {
         __threadfence_system();
-        __hip_atomic_fetch_add((int32_t *)&mb->gpu_ready, 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_fetch_add((uint32_t *)&mb->gpu_ready, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -1231,16 +1299,34 @@ void mcpm_split_reduce_add_rmsnorm_q8_kernel(
     int n_blk128 = n_embd >> 7;
     int n4       = n_embd >> 2;
 
+    __shared__ int s_cpu_err;
     if constexpr (HAS_CPU) {
         if (tid == 0) {
-            int32_t target = __hip_atomic_load((int32_t *)&d_mb->gpu_ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-            int spins = 0;
-            while (__hip_atomic_load((int32_t *)&d_mb->cpu_done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < target) {
-                if (__hip_atomic_load((int32_t *)&d_mb->abort_flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != 0) break;
-                __builtin_amdgcn_s_sleep(2);
-                if (++spins > 100000000) break; // TDR safety guard
+            // [Slice B P1]: Sticky status_err check BEFORE spinning or reading d_mb->cpu_out!
+            // If an earlier layer timed out or aborted, suppress waiting & CPU merge on ALL subsequent layers.
+            int err = ((__hip_atomic_load((uint32_t *)&d_mb->status_err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) ||
+                       (__hip_atomic_load((uint32_t *)&d_mb->abort_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u)) ? 1 : 0;
+            if (!err) {
+                uint32_t target = __hip_atomic_load((uint32_t *)&d_mb->gpu_ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                int spins = 0;
+                while ((int32_t)(__hip_atomic_load((uint32_t *)&d_mb->cpu_done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - target) < 0) {
+                    if (__hip_atomic_load((uint32_t *)&d_mb->abort_flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != 0u ||
+                        __hip_atomic_load((uint32_t *)&d_mb->status_err, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                        err = 1;
+                        break;
+                    }
+                    __builtin_amdgcn_s_sleep(2);
+                    if (++spins > 100000000) {
+                        err = 1;
+                        break; // TDR safety guard -> mark sticky status_err & skip dirty cpu_b read!
+                    }
+                }
+                if (err) {
+                    __hip_atomic_store((uint32_t *)&d_mb->status_err, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                }
             }
             __threadfence_system();
+            s_cpu_err = err;
         }
         __syncthreads();
     }
@@ -1251,6 +1337,7 @@ void mcpm_split_reduce_add_rmsnorm_q8_kernel(
     float4 *       xno4 = SAVE_NORM ? reinterpret_cast<float4 *>(x_norm_out + (size_t)b * n_embd) : nullptr;
     Q8Blk128 *     q8_b = q8_out + (size_t)b * n_blk128;
     const volatile float * cpu_b = HAS_CPU ? reinterpret_cast<const volatile float *>(d_mb->cpu_out + (size_t)b * n_embd) : nullptr;
+    const bool use_cpu_b = HAS_CPU && (s_cpu_err == 0);
 
     float4 x0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float ss = 0.0f;
@@ -1264,8 +1351,10 @@ void mcpm_split_reduce_add_rmsnorm_q8_kernel(
                 s4.x += pk.x; s4.y += pk.y; s4.z += pk.z; s4.w += pk.w;
             }
             if constexpr (HAS_CPU) {
-                const volatile float * cp = cpu_b + idx4 * 4;
-                s4.x += cp[0]; s4.y += cp[1]; s4.z += cp[2]; s4.w += cp[3];
+                if (use_cpu_b) {
+                    const volatile float * cp = cpu_b + idx4 * 4;
+                    s4.x += cp[0]; s4.y += cp[1]; s4.z += cp[2]; s4.w += cp[3];
+                }
             }
             float4 cur = x4_b[idx4];
             x0 = make_float4(cur.x + s4.x, cur.y + s4.y, cur.z + s4.z, cur.w + s4.w);
@@ -1281,8 +1370,10 @@ void mcpm_split_reduce_add_rmsnorm_q8_kernel(
                 s4.x += pk.x; s4.y += pk.y; s4.z += pk.z; s4.w += pk.w;
             }
             if constexpr (HAS_CPU) {
-                const volatile float * cp = cpu_b + idx4 * 4;
-                s4.x += cp[0]; s4.y += cp[1]; s4.z += cp[2]; s4.w += cp[3];
+                if (use_cpu_b) {
+                    const volatile float * cp = cpu_b + idx4 * 4;
+                    s4.x += cp[0]; s4.y += cp[1]; s4.z += cp[2]; s4.w += cp[3];
+                }
             }
             float4 cur = x4_b[idx4];
             float4 xv = make_float4(cur.x + s4.x, cur.y + s4.y, cur.z + s4.z, cur.w + s4.w);

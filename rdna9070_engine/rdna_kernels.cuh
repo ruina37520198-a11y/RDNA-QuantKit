@@ -20,15 +20,16 @@ static constexpr int RDNA_MAX_FOCUS_SPANS = 16;
 enum KVMode { KV_Q8_0 = 0, KV_RDNA2 = 1, KV_RDNA2_K4 = 2 };
 
 // Inference-time PASTA Attention Steering table (read-time additive logit bias on selected FA layers).
-// Strictly applies ONLY when q_pos >= span.end && span.start <= k_pos < span.end so KV cache entries
-// strictly preceding min(span.end) (e.g., the shared System Prompt prefix) are NEVER mutated and
-// Host-RAM checkpoints at pos <= min(span.end) remain bit-exact across boost values (checkpoints
-// beyond min(span.end) are keyed by active focus wire payload). Stored in fixed device scratch -> HIP-Graph safe!
+// Strictly applies ONLY when q_pos >= max(span.end, span.min_q_pos) && span.start <= k_pos < span.end
+// so KV cache entries strictly preceding min(min_q_pos) (e.g., the shared System Prompt prefix including
+// ChatML footer tokens) are NEVER mutated and Host-RAM checkpoints at pos <= min(min_q_pos) remain
+// bit-exact across boost values (checkpoints beyond min_q_pos are keyed by causally active focus spans).
+// Stored in fixed device scratch -> HIP-Graph safe!
 struct __align__(16) AttnFocusSpan {
     int32_t start;       // inclusive KV token index (skip pos 0..3 Attention Sink!)
     int32_t end;         // exclusive KV token index (end > start)
     float   boost_log2;  // additive logit bias in base-2 log space (= boost_ln * LOG2E)
-    float   _pad;
+    int32_t min_q_pos;   // minimum query position where this span activates (>= end; 0/legacy -> end)
 };
 static_assert(sizeof(AttnFocusSpan) == 16, "AttnFocusSpan must be 16 bytes");
 
@@ -61,7 +62,8 @@ __device__ __forceinline__ bool attn_focus_page_active(
     for (int i = 0; i < n; ++i) {
         int s0 = f->spans[i].start;
         int s1 = f->spans[i].end;
-        if (s0 < pg_pos1 && s1 > pg_pos0 && query_pos_max >= s1) return true;
+        int mq = (f->spans[i].min_q_pos > s1) ? f->spans[i].min_q_pos : s1;
+        if (s0 < pg_pos1 && s1 > pg_pos0 && query_pos_max >= mq) return true;
     }
     return false;
 }
@@ -75,7 +77,8 @@ __device__ __forceinline__ float attn_focus_bias_log2(
     for (int i = 0; i < n; ++i) {
         int s0 = f->spans[i].start;
         int s1 = f->spans[i].end;
-        if (q_pos >= s1 && k_pos >= s0 && k_pos < s1) {
+        int mq = (f->spans[i].min_q_pos > s1) ? f->spans[i].min_q_pos : s1;
+        if (q_pos >= mq && k_pos >= s0 && k_pos < s1) {
             float b = f->spans[i].boost_log2;
             if (!hit || b > best) { best = b; hit = true; }
         }
@@ -921,6 +924,151 @@ void swiglu_mul_kernel(const float * __restrict__ gate, const float * __restrict
 }
 
 // ============================================================================
+// 4b. Fused Multi-Matrix (QKV / QKV+Gate) & Fused (Gate, Up)+SwiGLU Decode Kernels
+//     ALL Formats 150..159, ZERO GGUF changes, 0-ULP K1==K2==K3, 0 VGPR/SGPR spills!
+// ============================================================================
+template <uint32_t FMT, int K_WARPS>
+__device__ __forceinline__ float rdna_gemv_k1_loop(
+        const uint32_t * __restrict__ w_soa,
+        const Q8Blk128 * __restrict__ x_q8,
+        uint32_t v_lut,
+        int tile, int w, int lane, int n_kblk256, float t_scale) {
+    constexpr int NW = rdna_nw_v<FMT>;
+    constexpr int GW = rdna_gw_v<FMT>;
+    float acc = 0.0f;
+    size_t tile_base = (size_t)tile * n_kblk256 * (NW * 32) + lane;
+#pragma unroll 1
+    for (int kb = w; kb < n_kblk256; kb += K_WARPS) {
+        const uint32_t * wp = w_soa + tile_base + (size_t)kb * (NW * 32);
+        if constexpr (rdna_is_g32_v<FMT>) {
+            constexpr int NC = 4 * GW;
+            uint32_t sc0 = wp[(NC + 0) * 32], sc1 = wp[(NC + 1) * 32];
+            uint32_t zp0 = 0u, zp1 = 0u;
+            if constexpr (rdna_is_asym_v<FMT>) {
+                zp0 = wp[(NC + 2) * 32];
+                zp1 = wp[(NC + 3) * 32];
+            }
+#pragma unroll 1
+            for (int g = 0; g < 4; ++g) {
+                const Q8Blk128 & xb = x_q8[kb * 2 + (g >> 1)];
+                int qoff = (g & 1) * 16;
+                int dsoff = (g & 1) * 2;
+                uint32_t scw = (g < 2) ? sc0 : sc1;
+                int sh = (g & 1) * 16;
+                float d0 = decode_e4m4_rel((scw >> (sh + 0)) & 0xFFu);
+                float d1 = decode_e4m4_rel((scw >> (sh + 8)) & 0xFFu);
+                if constexpr (FMT == RDNA_TYPE_Q6I) {
+                    acc += dot_q6i_g64(wp + g*GW*32, xb.q + qoff, xb.ds[dsoff], xb.ds[dsoff + 1], d0, d1);
+                } else {
+                    uint32_t zpw = (g < 2) ? zp0 : zp1;
+                    uint32_t z0 = (zpw >> (sh + 0)) & 0xFFu;
+                    uint32_t z1 = (zpw >> (sh + 8)) & 0xFFu;
+                    if constexpr (FMT == RDNA_TYPE_Q4A) {
+                        acc += dot_q4a_g64(wp + g*GW*32, xb.q + qoff, xb.ds[dsoff], xb.ds[dsoff + 1], d0, d1, z0, z1);
+                    } else if constexpr (FMT == RDNA_TYPE_Q5A) {
+                        acc += dot_q5a_g64(wp + g*GW*32, xb.q + qoff, xb.ds[dsoff], xb.ds[dsoff + 1], d0, d1, z0, z1);
+                    } else {
+                        acc += dot_q3a_g64(wp + g*GW*32, xb.q + qoff, xb.ds[dsoff], xb.ds[dsoff + 1], d0, d1, z0, z1);
+                    }
+                }
+            }
+        } else {
+            uint32_t sc4 = wp[(NW - 1) * 32];
+#pragma unroll 1
+            for (int g = 0; g < 4; ++g) {
+                const Q8Blk128 & xb = x_q8[kb * 2 + (g >> 1)];
+                int qoff = (g & 1) * 16;
+                int dsoff = (g & 1) * 2;
+                float dg = decode_e4m4_rel((sc4 >> (g * 8)) & 0xFFu);
+                if constexpr (FMT == RDNA_TYPE_V4_64) {
+                    acc += dot_v4_64_g64(wp + g*GW*32, xb.q + qoff, xb.ds[dsoff], xb.ds[dsoff + 1], v_lut, dg);
+                } else if constexpr (FMT == RDNA_TYPE_Q2U) {
+                    acc += dot_q2u_g64(wp + g*GW*32, xb.q + qoff, xb.ds[dsoff], xb.ds[dsoff + 1], dg);
+                } else if constexpr (FMT == RDNA_TYPE_S4_8B) {
+                    acc += dot_s4_8b_g64(wp + g*GW*32, xb.q + qoff, xb.ds[dsoff], xb.ds[dsoff + 1], v_lut, dg);
+                } else if constexpr (FMT == RDNA_TYPE_Q3G_PERM) {
+                    acc += dot_q3g_perm_g64(wp + g*GW*32, xb.q + qoff, xb.ds[dsoff], xb.ds[dsoff + 1], dg);
+                } else if constexpr (FMT == RDNA_TYPE_Q8I) {
+                    acc += dot_q8i_g64(wp + g*GW*32, xb.q + qoff, xb.ds[dsoff], xb.ds[dsoff + 1], dg);
+                } else {
+                    acc += dot_q4i_g64(wp + g*GW*32, xb.q + qoff, xb.ds[dsoff], xb.ds[dsoff + 1], dg);
+                }
+            }
+        }
+    }
+    return acc * t_scale;
+}
+
+// Multi-pointer 2-way (GDN QKV+Gate) & 3-way (FA Q+K+V) Fused K=1 GEMV (grid = t0 + t1 [+ t2], block = (32, K_WARPS))
+template <uint32_t FMT, int K_WARPS>
+__global__ __launch_bounds__(32 * K_WARPS, RDNA_GEMV_LAUNCH_MIN_WAVES)
+void rdna_gemv_multi_kw_kernel(
+        const uint32_t * __restrict__ w0, const uint32_t * __restrict__ w1, const uint32_t * __restrict__ w2,
+        float * __restrict__ d0, float * __restrict__ d1, float * __restrict__ d2,
+        float ts0, float ts1, float ts2,
+        int tiles0, int tiles1,
+        const Q8Blk128 * __restrict__ x_q8,
+        const uint32_t * __restrict__ lut,
+        int n_kblk256) {
+    int gtile = blockIdx.x, w = threadIdx.y, lane = threadIdx.x;
+    uint32_t v_lut = 0;
+    if constexpr (FMT == RDNA_TYPE_V4_64) v_lut = lut[lane];
+    if constexpr (FMT == RDNA_TYPE_S4_8B) v_lut = lut[lane & 15];
+
+    const uint32_t * w_soa;
+    float * dst;
+    float ts;
+    int tile;
+    if (gtile < tiles0) {
+        w_soa = w0; dst = d0; ts = ts0; tile = gtile;
+    } else if (gtile < tiles0 + tiles1) {
+        w_soa = w1; dst = d1; ts = ts1; tile = gtile - tiles0;
+    } else {
+        w_soa = w2; dst = d2; ts = ts2; tile = gtile - tiles0 - tiles1;
+    }
+
+    float acc = rdna_gemv_k1_loop<FMT, K_WARPS>(w_soa, x_q8, v_lut, tile, w, lane, n_kblk256, ts);
+    if constexpr (K_WARPS > 1) {
+        __shared__ float red[K_WARPS][32];
+        red[w][lane] = acc; __syncthreads();
+        if (w != 0) return;
+        acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K_WARPS; ++k) acc += red[k][lane];
+    }
+    dst[(tile << 5) + lane] = acc;
+}
+
+// Fused (Gate, Up) + SwiGLU K=1 GEMV (0-ULP identical to separate Gate+Up+swiglu_mul, 0 DRAM intermediate!)
+template <uint32_t FMT, int K_WARPS>
+__global__ __launch_bounds__(32 * K_WARPS, RDNA_GEMV_LAUNCH_MIN_WAVES)
+void rdna_ffn_swiglu_kw_kernel(
+        const uint32_t * __restrict__ w_gate,
+        const uint32_t * __restrict__ w_up,
+        const Q8Blk128 * __restrict__ x_q8,
+        const uint32_t * __restrict__ lut,
+        float * __restrict__ dst_mid,
+        int n_kblk256,
+        float ts_gate, float ts_up) {
+    int tile = blockIdx.x, w = threadIdx.y, lane = threadIdx.x, row = (tile << 5) + lane;
+    uint32_t v_lut = 0;
+    if constexpr (FMT == RDNA_TYPE_V4_64) v_lut = lut[lane];
+    if constexpr (FMT == RDNA_TYPE_S4_8B) v_lut = lut[lane & 15];
+
+    float ag = rdna_gemv_k1_loop<FMT, K_WARPS>(w_gate, x_q8, v_lut, tile, w, lane, n_kblk256, ts_gate);
+    float au = rdna_gemv_k1_loop<FMT, K_WARPS>(w_up,   x_q8, v_lut, tile, w, lane, n_kblk256, ts_up);
+    if constexpr (K_WARPS > 1) {
+        __shared__ float rg[K_WARPS][32], ru[K_WARPS][32];
+        rg[w][lane] = ag; ru[w][lane] = au; __syncthreads();
+        if (w != 0) return;
+        ag = 0.0f; au = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K_WARPS; ++k) { ag += rg[k][lane]; au += ru[k][lane]; }
+    }
+    dst_mid[row] = silu_f(ag) * au;
+}
+
+// ============================================================================
 // 5. Generic GDN & Full-Attention Kernels (support BOTH 0.8B and 27B dynamically!)
 // ============================================================================
 __global__ __launch_bounds__(256, 4)
@@ -1309,24 +1457,32 @@ void fa_splitkv_reduce_kernel(
     if (n_sp < 1) n_sp = 1;
     int base_s = qh * FA_SPLIT_KV;
 
-    float mm = -1e30f;
-    for (int s = 0; s < n_sp; ++s) {
-        float l = part_l[base_s + s];
-        if (l > 0.0f) mm = fmaxf(mm, part_m[base_s + s]);
-    }
     float lsum = 0.0f;
     float o[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    for (int s = 0; s < n_sp; ++s) {
-        float l = part_l[base_s + s];
-        if (l > 0.0f) {
-            float w = exp2f(part_m[base_s + s] - mm);
-            lsum = __fmaf_rn(w, l, lsum);
-            const float4 * p4 = (const float4 *)(part_o + (size_t)(base_s + s) * 256 + lane * 8);
-            float4 a = p4[0], b = p4[1];
-            o[0] = __fmaf_rn(w, a.x, o[0]); o[1] = __fmaf_rn(w, a.y, o[1]);
-            o[2] = __fmaf_rn(w, a.z, o[2]); o[3] = __fmaf_rn(w, a.w, o[3]);
-            o[4] = __fmaf_rn(w, b.x, o[4]); o[5] = __fmaf_rn(w, b.y, o[5]);
-            o[6] = __fmaf_rn(w, b.z, o[6]); o[7] = __fmaf_rn(w, b.w, o[7]);
+    if (n_sp == 1) {
+        lsum = part_l[base_s];
+        const float4 * p4 = (const float4 *)(part_o + (size_t)base_s * 256 + lane * 8);
+        float4 a = p4[0], b = p4[1];
+        o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = a.w;
+        o[4] = b.x; o[5] = b.y; o[6] = b.z; o[7] = b.w;
+    } else {
+        float mm = -1e30f;
+        for (int s = 0; s < n_sp; ++s) {
+            float l = part_l[base_s + s];
+            if (l > 0.0f) mm = fmaxf(mm, part_m[base_s + s]);
+        }
+        for (int s = 0; s < n_sp; ++s) {
+            float l = part_l[base_s + s];
+            if (l > 0.0f) {
+                float w = exp2f(part_m[base_s + s] - mm);
+                lsum = __fmaf_rn(w, l, lsum);
+                const float4 * p4 = (const float4 *)(part_o + (size_t)(base_s + s) * 256 + lane * 8);
+                float4 a = p4[0], b = p4[1];
+                o[0] = __fmaf_rn(w, a.x, o[0]); o[1] = __fmaf_rn(w, a.y, o[1]);
+                o[2] = __fmaf_rn(w, a.z, o[2]); o[3] = __fmaf_rn(w, a.w, o[3]);
+                o[4] = __fmaf_rn(w, b.x, o[4]); o[5] = __fmaf_rn(w, b.y, o[5]);
+                o[6] = __fmaf_rn(w, b.z, o[6]); o[7] = __fmaf_rn(w, b.w, o[7]);
+            }
         }
     }
     float inv_l = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
@@ -1645,7 +1801,7 @@ void argmax_stage1_kernel(const float * __restrict__ logits, int n_vocab, float 
 }
 
 __global__ __launch_bounds__(256, 1)
-void argmax_stage2_kernel(const float * __restrict__ pv, const int32_t * __restrict__ pi, int np, int32_t * d_tok, int32_t * d_pos, int32_t * out_toks, int32_t * d_step) {
+void argmax_stage2_kernel(const float * __restrict__ pv, const int32_t * __restrict__ pi, int np, int32_t * d_tok, int32_t * d_pos, int32_t * out_toks, int32_t * d_step, int max_out_toks = 0) {
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     float bv = (tid < np) ? pv[tid] : -1e38f; int32_t bi = (tid < np) ? pi[tid] : 0;
 #pragma unroll
@@ -1659,7 +1815,11 @@ void argmax_stage2_kernel(const float * __restrict__ pv, const int32_t * __restr
     if (tid == 0) {
         for (int w = 1; w < 8; ++w) if (sv[w] > sv[0] || (sv[w] == sv[0] && si[w] < si[0])) { sv[0] = sv[w]; si[0] = si[w]; }
         *d_tok = si[0]; *d_pos += 1;
-        if (out_toks && d_step) { int s = *d_step; out_toks[s] = si[0]; *d_step = s + 1; }
+        if (out_toks && d_step) {
+            int s = *d_step;
+            if (s >= 0 && s < max_out_toks) out_toks[s] = si[0];
+            *d_step = s + 1;
+        }
     }
 }
 

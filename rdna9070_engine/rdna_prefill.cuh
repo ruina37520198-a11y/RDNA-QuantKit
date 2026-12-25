@@ -2169,7 +2169,8 @@ void batched_fa_causal_prefill_wmma_rdna4_kernel(
                         for (int si = 0; si < n_sp; ++si) {
                             int s0 = focus->spans[si].start;
                             int s1 = focus->spans[si].end;
-                            if (g_pos_q >= s1 && kp >= s0 && kp < s1) {
+                            int mq = (focus->spans[si].min_q_pos > s1) ? focus->spans[si].min_q_pos : s1;
+                            if (g_pos_q >= mq && kp >= s0 && kp < s1) {
                                 bv = fmaxf(bv, focus->spans[si].boost_log2);
                             }
                         }

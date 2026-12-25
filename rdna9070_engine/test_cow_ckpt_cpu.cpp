@@ -293,6 +293,228 @@ int main() {
                     (double)tr_run.stats.pages_copied_on_restore / (double)restore_run_calls);
     }
 
+    // ---- Test 3 (v2.20.0 Opt #5 + P1-3): CowHostPagePool + CowPooledTracker + DFlash Draft-Cancel ----
+    std::printf("[V220-POOL] Running CowHostPagePool + CowPooledTracker + DFlash draft-cancel tests...\n");
+    {
+        // 3a. Pool pinned-slab cap, pageable fallback, reuse, and block-outlives-pool lifetime safety
+        int pin_alloc_cnt = 0, pin_free_cnt = 0;
+        CowPooledPage survivor;
+        {
+            CowHostPagePool pool;
+            // Page = 128B, pinned cap = 256B -> only 2 pinned blocks fit, 3rd+ transparently falls back to pageable!
+            pool.configure(
+                FakeGpuKv::PAGE_BYTES,
+                FakeGpuKv::PAGE_BYTES * 2,
+                [&](size_t nb) -> void * { pin_alloc_cnt++; return std::malloc(nb); },
+                [&](void * p) { pin_free_cnt++; std::free(p); });
+            auto b0 = pool.acquire();
+            auto b1 = pool.acquire();
+            auto b2 = pool.acquire();
+            require(b0 && b1 && b2, "Pool acquire failed");
+            require(b0->pinned && b1->pinned && !b2->pinned, "Expected 2 pinned blocks + 1 pageable fallback");
+            require(pool.stats().pinned_bytes == FakeGpuKv::PAGE_BYTES * 2, "Expected 2 pinned pages in bytes");
+            require(pool.stats().pageable_bytes >= FakeGpuKv::PAGE_BYTES, "Expected >=1 pageable fallback page");
+            std::memset(b0->data(), 0xA5, FakeGpuKv::PAGE_BYTES);
+            survivor = b0; // Keep ref alive past pool destructor!
+            b1.reset();
+            auto b1_reused = pool.acquire();
+            require(b1_reused && pool.stats().acquires_reused >= 1, "Expected released block to be reused");
+        }
+        // Pool destroyed, survivor must still be readable and release pinned slab cleanly upon reset!
+        require(survivor->data()[0] == 0xA5 && survivor->data()[FakeGpuKv::PAGE_BYTES - 1] == 0xA5,
+                "Survivor block corrupted after pool destruction");
+        survivor.reset();
+        require(pin_alloc_cnt > 0 && pin_alloc_cnt == pin_free_cnt,
+                "Pinned slab leak detected after pool + survivor destruction");
+
+        // 3b. 2,500-op randomized CowPooledTracker vs full-copy oracle
+        FakeGpuKv gpu_p, gpu_ref3;
+        CowHostPagePool kv_pool;
+        kv_pool.configure(FakeGpuKv::PAGE_BYTES, 1024 * 1024); // pageable in CPU test
+        CowPooledTracker tr_p;
+        std::unordered_map<int, std::pair<int, CowPooledSnapshot>> p_ckpts;
+        std::unordered_map<int, std::pair<int, std::vector<uint8_t>>> r_ckpts3;
+        SplitMix rng3;
+        rng3.s = 0xDEADBEEF20261225ULL;
+        int32_t cur_pos3 = 0;
+        uint64_t stamp3 = 5000;
+        for (int step = 0; step < 2500; ++step) {
+            int op = rng3.range(0, 9);
+            if (op == 0) {
+                tr_p.reset();
+                cur_pos3 = 0;
+            } else if (op <= 3) {
+                int32_t len = rng3.range(1, 96);
+                if (cur_pos3 + len > 1536) cur_pos3 = 0;
+                uint64_t st = ++stamp3;
+                gpu_p.write_tokens(cur_pos3, len, st);
+                gpu_ref3.write_tokens(cur_pos3, len, st);
+                tr_p.mark_written_range(cur_pos3, len, FakeGpuKv::PAGE_SIZE);
+                cur_pos3 += len;
+            } else if (op <= 5) {
+                if (cur_pos3 + 3 > 1536) cur_pos3 = 0;
+                uint64_t st = ++stamp3;
+                gpu_p.write_tokens(cur_pos3, 3, st);
+                gpu_ref3.write_tokens(cur_pos3, 3, st);
+                tr_p.mark_written_range(cur_pos3, 3, FakeGpuKv::PAGE_SIZE);
+                cur_pos3 += rng3.range(1, 3);
+            } else if (op <= 7) {
+                int slot = rng3.range(0, 7);
+                int np = (cur_pos3 > 0) ? ((cur_pos3 + FakeGpuKv::PAGE_SIZE - 1) / FakeGpuKv::PAGE_SIZE) : 0;
+                CowPooledSnapshot snap;
+                tr_p.save_snapshot_runs(np, kv_pool, snap, [&](int p0, int run, uint8_t * const * dsts) {
+                    for (int k = 0; k < run; ++k) {
+                        std::memcpy(dsts[k], gpu_p.pages[(size_t)(p0 + k)].data(), FakeGpuKv::PAGE_BYTES);
+                    }
+                });
+                p_ckpts[slot] = {cur_pos3, std::move(snap)};
+                r_ckpts3[slot] = {cur_pos3, gpu_ref3.full_snapshot(np)};
+            } else if (op == 8) {
+                int slot = rng3.range(0, 7);
+                auto it_c = p_ckpts.find(slot);
+                auto it_r = r_ckpts3.find(slot);
+                require((it_c == p_ckpts.end()) == (it_r == r_ckpts3.end()), "Pooled slot presence mismatch");
+                if (it_c != p_ckpts.end()) {
+                    int pos3 = it_c->second.first;
+                    int np = (int)it_c->second.second.size();
+                    gpu_p.ensure(np);
+                    tr_p.restore_snapshot_runs(it_c->second.second, [&](int p0, int run, const uint8_t * const * srcs) {
+                        for (int k = 0; k < run; ++k) {
+                            std::memcpy(gpu_p.pages[(size_t)(p0 + k)].data(), srcs[k], FakeGpuKv::PAGE_BYTES);
+                        }
+                    });
+                    gpu_ref3.full_restore(np, it_r->second.second);
+                    cur_pos3 = pos3;
+                    for (int p = 0; p < np; ++p) {
+                        require(gpu_p.pages[(size_t)p] == gpu_ref3.pages[(size_t)p],
+                                "Pooled CoW restored page diverged from full-copy oracle!");
+                    }
+                }
+            } else {
+                int slot = rng3.range(0, 7);
+                p_ckpts.erase(slot);
+                r_ckpts3.erase(slot);
+            }
+        }
+        require(kv_pool.stats().acquires_reused > 0, "Expected pooled CoW tracker to reuse freed blocks");
+
+        // 3c. [P1-3] DFlash draft-then-cancel dirty marking test:
+        // Save at pos=24 (pages 0, 1) -> DRAFT overwrites [24, 40) (pages 1, 2) -> cancel BEFORE VERIFY -> restore!
+        // Page 1 MUST be restored (not falsely skipped!), while untouched page 0 IS skipped!
+        FakeGpuKv df_gpu;
+        CowHostPagePool df_pool;
+        df_pool.configure(FakeGpuKv::PAGE_BYTES, 64 * 1024);
+        CowPooledTracker df_cow;
+        df_gpu.write_tokens(0, 24, 777);
+        df_cow.mark_written_range(0, 24, FakeGpuKv::PAGE_SIZE);
+        std::vector<uint8_t> golden_p0 = df_gpu.pages[0];
+        std::vector<uint8_t> golden_p1 = df_gpu.pages[1];
+
+        CowPooledSnapshot df_snap;
+        df_cow.save_snapshot_runs(2, df_pool, df_snap, [&](int p0, int run, uint8_t * const * dsts) {
+            for (int k = 0; k < run; ++k) std::memcpy(dsts[k], df_gpu.pages[(size_t)(p0 + k)].data(), FakeGpuKv::PAGE_BYTES);
+        });
+        // D_CMD_DFLASH_DRAFT writes speculative draft KV into [24..40) and marks df_cow dirty!
+        df_gpu.write_tokens(24, 16, 999999);
+        df_cow.mark_written_range(24, 16, FakeGpuKv::PAGE_SIZE);
+        require(df_gpu.pages[1] != golden_p1, "Test setup: page 1 should be modified by DFlash draft");
+        // Client cancels BEFORE D_CMD_DFLASH_VERIFY -> next turn restores df_snap!
+        uint64_t skip_before = df_cow.stats.pages_skipped_on_restore;
+        uint64_t copy_before = df_cow.stats.pages_copied_on_restore;
+        df_cow.restore_snapshot_runs(df_snap, [&](int p0, int run, const uint8_t * const * srcs) {
+            for (int k = 0; k < run; ++k) std::memcpy(df_gpu.pages[(size_t)(p0 + k)].data(), srcs[k], FakeGpuKv::PAGE_BYTES);
+        });
+        require(df_gpu.pages[0] == golden_p0 && df_gpu.pages[1] == golden_p1,
+                "P1-3 FAIL: DFlash draft-cancel corrupted restored page 1!");
+        require((df_cow.stats.pages_skipped_on_restore - skip_before) == 1 &&
+                (df_cow.stats.pages_copied_on_restore - copy_before) == 1,
+                "P1-3 FAIL: Expected page 0 skipped and dirty page 1 restored!");
+
+        // 3d. [Slice A P2] Single page > 32 MiB MUST bypass pinned allocation straight to pageable storage!
+        {
+            int oversized_pin_calls = 0;
+            int oversized_pg_calls = 0;
+            int oversized_pg_frees = 0;
+            {
+                CowHostPagePool big_pool;
+                const size_t BIG_PAGE = 33ULL * 1024ULL * 1024ULL;
+                big_pool.configure(
+                    BIG_PAGE,
+                    256ULL * 1024ULL * 1024ULL,
+                    [&](size_t) -> void * { oversized_pin_calls++; return nullptr; },
+                    [&](void *) {},
+                    [&](size_t) -> void * { oversized_pg_calls++; return std::malloc(64); }, // tiny stub buffer in CPU test
+                    [&](void * p) { oversized_pg_frees++; std::free(p); });
+                auto big_blk = big_pool.acquire();
+                require(big_blk && !big_blk->pinned, "Slice A P2 FAIL: >32 MiB page must route straight to pageable");
+                require(oversized_pin_calls == 0 && oversized_pg_calls == 1,
+                        "Slice A P2 FAIL: >32 MiB page must NOT invoke pin_alloc");
+                big_blk.reset();
+                // Released block stays pooled until pool destruction, then frees cleanly!
+                auto big_blk_reused = big_pool.acquire();
+                require(big_blk_reused && big_pool.stats().acquires_reused == 1 && oversized_pg_calls == 1,
+                        "Slice A P2 FAIL: >32 MiB pageable block should reuse from pool");
+            }
+            require(oversized_pg_frees == 1, "Slice A P2 FAIL: pageable block free mismatch after pool destruction");
+        }
+
+        // 3e. [Slice A P1 #3] Atomic 2-phase allocation-failure rollback:
+        // Prior checkpoint slot + live_pages stay 100% untouched, partial acquired pages return to pool,
+        // and read_run_fn is NEVER invoked on mid-snapshot OOM!
+        {
+            FakeGpuKv oom_gpu;
+            CowHostPagePool oom_pool;
+            bool allow_pageable = false;
+            // Pinned budget = exactly 3 pages: snapshot 1 uses 2 pages (leaving 1 free page in pool).
+            // Snapshot 2 needs 2 new pages -> 1st succeeds, 2nd triggers grow -> pinned full + pageable OOM!
+            oom_pool.configure(
+                FakeGpuKv::PAGE_BYTES,
+                FakeGpuKv::PAGE_BYTES * 3,
+                [](size_t nb) -> void * { return std::malloc(nb); },
+                [](void * p) { std::free(p); },
+                [&](size_t nb) -> void * { return allow_pageable ? std::malloc(nb) : nullptr; },
+                [](void * p) { std::free(p); });
+            CowPooledTracker oom_cow;
+            oom_gpu.write_tokens(0, 32, 111); // pages 0, 1
+            oom_cow.mark_written_range(0, 32, FakeGpuKv::PAGE_SIZE);
+            std::vector<uint8_t> snap1_p0 = oom_gpu.pages[0];
+            std::vector<uint8_t> snap1_p1 = oom_gpu.pages[1];
+
+            CowPooledSnapshot slot_snap;
+            int rc1 = oom_cow.save_snapshot_runs(2, oom_pool, slot_snap, [&](int p0, int run, uint8_t * const * dsts) {
+                for (int k = 0; k < run; ++k) std::memcpy(dsts[k], oom_gpu.pages[(size_t)(p0 + k)].data(), FakeGpuKv::PAGE_BYTES);
+            });
+            require(rc1 == 2 && slot_snap.size() == 2 && oom_pool.free_count() == 1,
+                    "OOM setup: initial 2-page snapshot should succeed with 1 free page left");
+
+            // Now dirty 2 new pages (pages 2, 3): page 2 acquires the 1 free page, page 3 OOMs!
+            oom_gpu.write_tokens(32, 32, 222);
+            oom_cow.mark_written_range(32, 32, FakeGpuKv::PAGE_SIZE);
+            int read_calls_on_oom = 0;
+            CowPooledSnapshot staged_snap;
+            int rc2 = oom_cow.save_snapshot_runs(4, oom_pool, staged_snap, [&](int, int, uint8_t * const *) {
+                read_calls_on_oom++;
+            });
+            require(rc2 < 0, "Slice A P1 #3 FAIL: expected negative error code on mid-snapshot OOM");
+            require(read_calls_on_oom == 0, "Slice A P1 #3 FAIL: read_run_fn must NOT run when Phase 1 acquire fails");
+            require(staged_snap.empty(), "Slice A P1 #3 FAIL: failed staged snapshot must be cleared");
+            require(oom_pool.free_count() == 1, "Slice A P1 #3 FAIL: partial acquired page must return to pool on rollback");
+            require(slot_snap.size() == 2, "Slice A P1 #3 FAIL: prior slot snapshot must stay intact");
+
+            // Verify prior slot restores cleanly AND pages 2,3 remain dirty once memory becomes available!
+            oom_gpu.write_tokens(0, 32, 9999);
+            oom_cow.mark_written_range(0, 32, FakeGpuKv::PAGE_SIZE);
+            oom_cow.restore_snapshot_runs(slot_snap, [&](int p0, int run, const uint8_t * const * srcs) {
+                for (int k = 0; k < run; ++k) std::memcpy(oom_gpu.pages[(size_t)(p0 + k)].data(), srcs[k], FakeGpuKv::PAGE_BYTES);
+            });
+            require(oom_gpu.pages[0] == snap1_p0 && oom_gpu.pages[1] == snap1_p1,
+                    "Slice A P1 #3 FAIL: prior slot snapshot corrupted after failed OOM save!");
+        }
+
+        std::printf("  CowHostPagePool (reused=%llu, slab_leaks=0) + 2,500 pooled oracle ops + P1-3 DFlash + >32MiB pageable + OOM rollback: PASS\n",
+                    (unsigned long long)kv_pool.stats().acquires_reused);
+    }
+
     std::printf("[B12 COW KV TESTS] ALL PASS!\n");
     return 0;
 }

@@ -2,10 +2,12 @@
 """Pure-CPU Unit, Property & Adversarial Boundary Tests for rdna_server.py (v2.14.6) and smoke_chat_27b.py."""
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import json
 import os
 import re
+import struct
 import sys
 import tempfile
 import threading
@@ -2469,6 +2471,1134 @@ class TestAttentionFocusSteering(unittest.TestCase):
         with self.assertRaises(_StopNow):
             list(eng.generate_stream("hello", prompt_ids=[1, 2, 3], sys_prefix_len=0, hist_prefix_len=0))
         self.assertEqual(events, ["resolve_focus", "lock_enter", "prepare", "lock_exit"])
+
+
+class TestV220FixesAndOptimizations(unittest.TestCase):
+    def test_p1_1_pasta_min_q_pos_wire_compat_and_zero_setattr(self) -> None:
+        # Static hygiene: zero setattr() calls in rdna_server.py
+        src = (Path(__file__).resolve().parent / "rdna_server.py").read_text(encoding="utf-8")
+        self.assertNotIn("setattr(", src, "rdna_server.py must not use setattr()")
+
+        # 3-tuple and 4-tuple with min_q_pos == end -> compact 12B/span wire (<2if)
+        w12_a = rs._serialize_attn_focus_wire([(4, 78, 1.0)], 0xFC, 0, 0.0, 1024.0, 2.5)
+        w12_b = rs._serialize_attn_focus_wire([(4, 78, 1.0, 78)], 0xFC, 0, 0.0, 1024.0, 2.5)
+        self.assertEqual(len(w12_a), 24 + 12)
+        self.assertEqual(w12_a, w12_b)
+
+        # 4-tuple with min_q_pos > end -> extended v2 16B/span wire (<3if: start, end, min_q_pos, boost)
+        w16 = rs._serialize_attn_focus_wire([(4, 78, 1.0, 80)], 0xFC, 0, 0.0, 1024.0, 2.5)
+        self.assertEqual(len(w16), 24 + 16)
+        s, e, mq, b = struct.unpack("<3if", w16[24:])
+        self.assertEqual((s, e, mq), (4, 78, 80))
+        self.assertAlmostEqual(b, 1.0, places=5)
+
+        # Legacy daemon downgrade (include_min_q_pos=False) strips back to 12B wire
+        w12_down = rs._serialize_attn_focus_wire(
+            [(4, 78, 1.0, 80)], 0xFC, 0, 0.0, 1024.0, 2.5, include_min_q_pos=False
+        )
+        self.assertEqual(w12_down, w12_a)
+
+        # Strict validation rejects min_q_pos < end, bool, float, or overflow
+        for bad_span in [
+            (4, 78, 1.0, 77),
+            (4, 78, 1.0, True),
+            (4, 78, 1.0, 80.5),
+            (4, 78, 1.0, 0x80000000),
+        ]:
+            with self.assertRaises(ValueError):
+                rs._serialize_attn_focus_wire([bad_span], 0xFC, 0)  # type: ignore[list-item]
+
+        # _resolve_attn_focus sets min_q_pos = sys_prefix_len on sys_span when ChatML footer shrinks end!
+        class _FooterTok:
+            def encode(self, text: str) -> List[int]:
+                # Map "<|im_start|>system\n" -> [1,2], "<|im_end|>\n" -> [3,4], other chars -> [10+ord(c)%200]
+                out: List[int] = []
+                i = 0
+                while i < len(text):
+                    if text.startswith("<|im_start|>system\n", i):
+                        out.extend([1, 2])
+                        i += len("<|im_start|>system\n")
+                    elif text.startswith("<|im_end|>\n", i):
+                        out.extend([3, 4])
+                        i += len("<|im_end|>\n")
+                    else:
+                        out.append(10 + (ord(text[i]) % 200))
+                        i += 1
+                return out
+
+        class _StubD:
+            has_attn_focus = True
+            has_attn_focus_v2 = True
+            n_fa_layers = 8
+
+        eng = object.__new__(rs.RDNAInferenceEngine)
+        eng.daemon = _StubD()  # type: ignore[assignment]
+        eng.tok = _FooterTok()  # type: ignore[assignment]
+        eng.add_bos = False
+        eng.bos_id = None
+
+        prompt = "<|im_start|>system\n0123456789abcdef<|im_end|>\n<|im_start|>user\nhello<|im_end|>\n"
+        sys_end = prompt.index("<|im_start|>user")
+        p_ids = eng.tok.encode(prompt)
+        sys_len = len(eng.tok.encode(prompt[:sys_end]))
+        cfg = rs.normalize_attn_focus_config({"system_prompt_boost": 1.0, "skip_sink_tokens": 4}, n_fa_layers=8)
+        payload, en_pos = eng._resolve_attn_focus(
+            prompt_text=prompt, prompt_ids=p_ids, sys_end_char=sys_end, sys_prefix_len=sys_len, cfg=cfg
+        )
+        self.assertIsNotNone(payload)
+        assert payload is not None
+        self.assertEqual(en_pos, sys_len)
+        # sys_span end = sys_len - 2 (footer length = 2), min_q_pos = sys_len -> 4-tuple!
+        self.assertEqual(len(payload[0]), 1)
+        self.assertEqual(payload[0][0], (4, sys_len - 2, 1.0, sys_len))
+
+        # cmd_set_attn_focus honors has_attn_focus_v2 flag (16B when True, 12B when False)
+        sent_wires: List[bytes] = []
+        d_cli = object.__new__(rs.RDNADaemonClient)
+        d_cli.has_attn_focus = True
+        d_cli.n_fa_layers = 8
+        d_cli._last_attn_focus_wire = None
+        d_cli._rpc = lambda op, pl=b"": (sent_wires.append(pl), struct.pack("<i", 0))[1]  # type: ignore[method-assign]
+        d_cli.has_attn_focus_v2 = True
+        d_cli.cmd_set_attn_focus(*payload)
+        self.assertEqual(len(sent_wires[-1]), 24 + 16)
+        d_cli.has_attn_focus_v2 = False
+        d_cli._last_attn_focus_wire = None
+        d_cli.cmd_set_attn_focus(*payload)
+        self.assertEqual(len(sent_wires[-1]), 24 + 12)
+
+    def test_p1_4_causal_prefix_focus_tag_restores_turn_slot_hits(self) -> None:
+        trace: List[Tuple[str, Any]] = []
+
+        class _MockDaemon:
+            has_full_kv_ckpt = True
+            has_mtp = False
+            has_attn_focus = True
+            has_attn_focus_v2 = True
+            n_fa_layers = 8
+            _sys_slots = (0, 1, 2, 3)
+            _turn_slots = (4, 5, 6, 7)
+
+            def __init__(self) -> None:
+                self.active_tokens: List[int] = []
+                self.checkpoints: Dict[int, Tuple[int, ...]] = {}
+                self.checkpoint_focus: Dict[int, Tuple[bytes, int]] = {}
+                self._slot_lru: "rs.collections.OrderedDict[int, int]" = rs.collections.OrderedDict()
+
+            def _main_sys_slots(self) -> Tuple[int, ...]:
+                return (0, 1)
+
+            def _aux_sys_slots(self) -> Tuple[int, ...]:
+                return (2, 3)
+
+            def _pick_lru_slot(self, pool: Tuple[int, ...]) -> int:
+                for s in pool:
+                    if s not in self.checkpoints:
+                        return s
+                return pool[0]
+
+            def cmd_reset(self, clear_ckpts: bool = True) -> None:
+                trace.append(("reset", clear_ckpts))
+
+            def cmd_ckpt_restore(self, slot: int, pos: int) -> bool:
+                trace.append(("restore", (slot, pos)))
+                return True
+
+            def cmd_ckpt_save(self, slot: int, toks: List[int], allowed_victims: Any = None) -> bool:
+                self.checkpoints[slot] = tuple(toks)
+                self._slot_lru[slot] = len(toks)
+                self._slot_lru.move_to_end(slot)
+                trace.append(("save", (slot, len(toks))))
+                return True
+
+            def cmd_set_attn_focus(self, *args: Any) -> bool:
+                trace.append(("focus", len(args[0]) if (args and args[0]) else 0))
+                return True
+
+            def cmd_prefill(self, pos: int, toks: List[int], **kwargs: Any) -> float:
+                trace.append(("prefill", (pos, len(toks))))
+                return 1.0
+
+        eng = object.__new__(rs.RDNAInferenceEngine)
+        eng.daemon = _MockDaemon()  # type: ignore[assignment]
+        t1_ids = list(range(10, 130))  # 120 toks, sys_prefix_len=80
+        sys_span = (4, 78, 1.0, 80)
+        p_t1 = ([sys_span], 0xFC, 0, 0.0, 1024.0, 2.5)
+        eng._prepare_prefix_and_prefill(
+            t1_ids, sys_prefix_len=80, hist_prefix_len=0, attn_focus_payload=p_t1, focus_enable_pos=80
+        )
+        eng._save_turn_checkpoint(t1_ids, focus_enable_pos=80, attn_focus_payload=p_t1)
+        self.assertEqual(eng.daemon.checkpoint_focus[0], (b"", 0))
+        self.assertEqual(eng.daemon.checkpoint_focus[4], (rs._serialize_attn_focus_wire(*p_t1), 80))
+
+        # Turn 2: appends user/RAG span [125, 145) strictly AFTER hist_prefix_len=120!
+        # Causal prefix tag at pos=120 MUST match slot 4 (100% _turn_slots cache hit!).
+        t2_ids = t1_ids + list(range(500, 560))  # 180 toks
+        p_t2_rag = ([sys_span, (125, 145, 1.2)], 0xFC, 0, 0.0, 1024.0, 2.5)
+        trace.clear()
+        cached2, _ = eng._prepare_prefix_and_prefill(
+            t2_ids, sys_prefix_len=80, hist_prefix_len=120, attn_focus_payload=p_t2_rag, focus_enable_pos=80
+        )
+        self.assertEqual(cached2, 120)
+        self.assertEqual(trace[0], ("restore", (4, 120)))
+        self.assertEqual(trace[1], ("focus", 2))
+        self.assertEqual(trace[2], ("prefill", (120, 60)))
+
+        # Turn 3: appends an INNER span [90, 110) with min_q_pos=110 < 120 -> causally alters [110..120)!
+        # MUST NOT restore slot 4; falls back to boost-invariant sys slot 0 at 80 tokens!
+        p_t3_inner = ([sys_span, (90, 110, 1.2)], 0xFC, 0, 0.0, 1024.0, 2.5)
+        trace.clear()
+        cached3, _ = eng._prepare_prefix_and_prefill(
+            t2_ids, sys_prefix_len=80, hist_prefix_len=120, attn_focus_payload=p_t3_inner, focus_enable_pos=80
+        )
+        self.assertEqual(cached3, 80)
+        self.assertEqual(trace[0], ("restore", (0, 80)))
+
+        # Turn 4: NO sys boost, ONLY post-history RAG span [125, 145) -> hits unboosted turn slot at 120!
+        eng._save_turn_checkpoint(t1_ids, focus_wire=b"", focus_enable_pos=1 << 62)
+        unboosted_slot = next(
+            sl for sl, toks in eng.daemon.checkpoints.items()
+            if len(toks) == 120 and eng.daemon.checkpoint_focus.get(sl) == (b"", 0)
+        )
+        p_t4_rag_only = ([(125, 145, 1.2)], 0xFC, 0, 0.0, 1024.0, 2.5)
+        trace.clear()
+        cached4, _ = eng._prepare_prefix_and_prefill(
+            t2_ids, sys_prefix_len=80, hist_prefix_len=120, attn_focus_payload=p_t4_rag_only, focus_enable_pos=145
+        )
+        self.assertEqual(cached4, 120)
+        self.assertEqual(trace[0], ("restore", (unboosted_slot, 120)))
+        # Must split prefill at eff_enable_pos=145 (OFF on [120..145), ON on [145..180))!
+        self.assertIn(("prefill", (120, 25)), trace)
+        self.assertIn(("prefill", (145, 35)), trace)
+
+        # Legacy !has_full_kv_ckpt mode: Turn 2 with post-pos RAG span still reuses Turn 1's live KV!
+        eng.daemon.has_full_kv_ckpt = False
+        eng.daemon.checkpoints = {1: tuple(t1_ids)}
+        eng.daemon.checkpoint_focus = {1: (rs._serialize_attn_focus_wire(*p_t1), 80)}
+        eng.daemon.active_tokens = list(t1_ids)
+        eng.daemon.active_focus_wire = rs._serialize_attn_focus_wire(*p_t1)
+        eng.daemon.active_focus_enable_pos = 80
+        eng.daemon.active_focus_payload = p_t1
+        trace.clear()
+        cached_leg, _ = eng._prepare_prefix_and_prefill(
+            t2_ids, sys_prefix_len=80, hist_prefix_len=120, attn_focus_payload=p_t2_rag, focus_enable_pos=80
+        )
+        self.assertEqual(cached_leg, 120)
+        self.assertEqual(trace[0], ("restore", (1, 120)))
+
+    def test_p2_6_semaphore_backpressure_503_before_prep_and_sse_release(self) -> None:
+        from fastapi.testclient import TestClient
+
+        started_ev = threading.Event()
+        release_ev = threading.Event()
+        encode_calls = 0
+
+        class _StubProc:
+            def poll(self) -> Optional[int]:
+                return None
+
+        class _StubDaemon:
+            proc = _StubProc()
+            lock = threading.Lock()
+            has_mtp = False
+            has_dflash = False
+            has_cpu_embd = False
+            has_cpu_moe = False
+            has_full_kv_ckpt = True
+            has_trunk_k3 = False
+            has_attn_focus = False
+            n_fa_layers = 8
+            kv_mode = "q8_0"
+            pp_mode = "auto"
+            max_ctx_toks = 4096
+            n_vocab = 256
+            mtp_k = 1
+            use_fr_spec = False
+
+        eng = object.__new__(rs.RDNAInferenceEngine)
+        eng.daemon = _StubDaemon()  # type: ignore[assignment]
+        eng.model_id = "test-model"
+        eng.xml_style = "qwen35"
+        eng.tool_call_start_id = None
+        eng.tool_call_end_id = None
+        eng.think_start_id = None
+        eng.think_end_id = None
+        eng._phrase_rules_lock = threading.Lock()
+        eng._phrase_rules_path = None
+        eng._phrase_rules = rs.normalize_phrase_rules(None)
+        eng._phrase_rules_last_error = None
+
+        def _count_encode(prompt_text: str, s_cut: int, h_cut: int) -> Tuple[List[int], int, int]:
+            nonlocal encode_calls
+            encode_calls += 1
+            return [1, 2, 3, 4], 0, 0
+
+        def _gated_gen(**kwargs: Any) -> Any:
+            started_ev.set()
+            release_ev.wait(timeout=5.0)
+            yield {"type": "delta", "text": "done"}
+            yield {
+                "type": "done",
+                "finish_reason": "stop",
+                "usage": {"prompt_tokens": 4, "cached_tokens": 0, "completion_tokens": 1, "total_tokens": 5},
+                "timings": {},
+            }
+
+        eng._encode_prompt_with_cuts = _count_encode  # type: ignore[method-assign]
+        eng._resolve_attn_focus = lambda **kw: (None, 1 << 62)  # type: ignore[method-assign]
+        eng.generate_stream = _gated_gen  # type: ignore[method-assign]
+
+        # Bounded queue of 1 + short 50ms wait -> 2nd concurrent request gets 503 + Retry-After BEFORE encode!
+        app = rs.create_app(eng, max_queued_requests=1, queue_timeout_sec=0.05)
+
+        async def _run_concurrent_check() -> None:
+            import httpx
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                t1 = asyncio.create_task(
+                    ac.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "req1"}]})
+                )
+                while not started_ev.is_set():
+                    await asyncio.sleep(0.01)
+                self.assertEqual(encode_calls, 1)
+                r2 = await ac.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "req2"}]})
+                self.assertEqual(r2.status_code, 503)
+                self.assertEqual(r2.headers.get("retry-after"), "1")
+                self.assertEqual(r2.json()["error"]["type"], "overloaded_error")
+                # Backpressure fired BEFORE _prep_prompt_and_grammar (encode_calls stays 1!)
+                self.assertEqual(encode_calls, 1)
+                release_ev.set()
+                r1 = await t1
+                self.assertEqual(r1.status_code, 200)
+                # After req1 finishes, semaphore is released -> req3 + SSE req4 succeed!
+                r3 = await ac.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "req3"}]})
+                self.assertEqual(r3.status_code, 200)
+                r4 = await ac.post(
+                    "/v1/chat/completions",
+                    json={"messages": [{"role": "user", "content": "req4"}], "stream": True},
+                )
+                self.assertEqual(r4.status_code, 200)
+                self.assertIn("data: [DONE]", r4.text)
+                # Verify SSE released semaphore by sending one more request cleanly
+                r5 = await ac.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "req5"}]})
+                self.assertEqual(r5.status_code, 200)
+
+        asyncio.run(_run_concurrent_check())
+
+        # Quick TestClient sanity check on /health exposing max_queued_requests
+        client = TestClient(app)
+        rh = client.get("/health")
+        self.assertEqual(rh.status_code, 200)
+        self.assertEqual(rh.json()["max_queued_requests"], 1)
+
+    def test_p2_6_daemon_crash_auto_restart_clears_state_and_rate_limits(self) -> None:
+        from fastapi.testclient import TestClient
+
+        class _FakeProc:
+            def __init__(self, rc: Optional[int]) -> None:
+                self._rc = rc
+            def poll(self) -> Optional[int]:
+                return self._rc
+            def kill(self) -> None:
+                self._rc = -9
+            def wait(self, timeout: float = 1.0) -> int:
+                return int(self._rc or 0)
+
+        d = object.__new__(rs.RDNADaemonClient)
+        d.lock = threading.Lock()
+        d.cpu_embd = False
+        d.dflash_path = None
+        d.kv_mode = "q8_0"
+        d.pp_mode = "auto"
+        d.mtp_k = 3
+        d.use_fr_spec = False
+        d._spawn_cmd = ["rdna9070.exe", "--daemon"]
+        d._spawn_env = {}
+        d._win32_job_handle = None
+        d._in = None  # type: ignore[assignment]
+        d._out = None  # type: ignore[assignment]
+        d.max_restarts_per_window = 2
+        d.restart_window_sec = 60.0
+        d._restart_times = rs.collections.deque()
+        d.restart_count = 0
+        d.active_tokens = [1, 2, 3]
+        d.checkpoints = {0: (1, 2), 4: (1, 2, 3)}
+        d.checkpoint_focus = {0: (b"", 0), 4: (b"wire", 2)}
+        d._slot_lru = rs.collections.OrderedDict([(0, 100), (4, 200)])
+        d._last_attn_focus_wire = b"wire"
+        d.active_focus_wire = b"wire"
+        d.active_focus_enable_pos = 2
+        d.active_focus_payload = ([(0, 2, 1.0)], 1, 0, 0.0, 1024.0, 2.5)
+        d.proc = _FakeProc(rc=-1073741819)  # Simulate GPU daemon crash!
+
+        spawn_count = 0
+
+        def _fake_spawn() -> None:
+            nonlocal spawn_count
+            spawn_count += 1
+            d.proc = _FakeProc(rc=None)  # Newly spawned healthy process!
+
+        def _fake_info() -> Dict[str, Any]:
+            return {
+                "n_vocab": 256, "n_embd": 64, "n_layer": 4,
+                "eos_id": 2, "eot_id": 3, "has_mtp": 0, "kv_mode": 0,
+                "max_ctx_toks": 4096, "gdn_snap_bytes": 0, "caps": 1 | 4 | 128 | 256 | 512,
+                "has_full_kv_ckpt": True, "has_trunk_k3": False, "has_ckpt_drop": True,
+                "has_cpu_embd": False, "has_dflash": False, "has_cpu_moe": False,
+                "moe_dynamic_cache": False, "has_attn_focus": True, "has_attn_focus_v2": True,
+                "has_burst_decode": True, "has_burst_mtp3": False, "n_fa_layers": 4,
+            }
+
+        d._spawn_process = _fake_spawn  # type: ignore[method-assign]
+        d.cmd_info = _fake_info  # type: ignore[method-assign]
+        d._apply_info(_fake_info())
+
+        eng = object.__new__(rs.RDNAInferenceEngine)
+        eng.daemon = d
+        eng.model_id = "test-model"
+        eng.xml_style = "qwen35"
+        eng.tool_call_start_id = None
+        eng.tool_call_end_id = None
+        eng.think_start_id = None
+        eng.think_end_id = None
+        eng._active_draft_tiles_sig = (1, 2, 3)
+        eng._phrase_rules_lock = threading.Lock()
+        eng._phrase_rules_path = None
+        eng._phrase_rules = rs.normalize_phrase_rules(None)
+        eng._phrase_rules_last_error = None
+        eng._encode_prompt_with_cuts = lambda t, s, h: ([1, 2, 3], 0, 0)  # type: ignore[method-assign]
+        eng._resolve_attn_focus = lambda **kw: (None, 1 << 62)  # type: ignore[method-assign]
+
+        def _ok_gen(**kw: Any) -> Any:
+            yield {"type": "delta", "text": "recovered"}
+            yield {"type": "done", "finish_reason": "stop", "usage": {}, "timings": {}}
+
+        eng.generate_stream = _ok_gen  # type: ignore[method-assign]
+
+        app = rs.create_app(eng)
+        client = TestClient(app)
+
+        # 1st crash -> REST auto-recovers! Clears checkpoints, focus cache, FR-Spec tile sig, increments restart_count!
+        r1 = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r1.json()["choices"][0]["message"]["content"], "recovered")
+        self.assertEqual(spawn_count, 1)
+        self.assertEqual(d.restart_count, 1)
+        self.assertEqual(d.checkpoints, {})
+        self.assertEqual(d.checkpoint_focus, {})
+        self.assertEqual(len(d._slot_lru), 0)
+        self.assertIsNone(d._last_attn_focus_wire)
+        self.assertIsNone(d.active_focus_payload)
+        self.assertIsNone(eng._active_draft_tiles_sig)
+
+        # 2nd crash within window -> still recovers (2/2)
+        d.proc = _FakeProc(rc=1)
+        r2 = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi2"}]})
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(d.restart_count, 2)
+
+        # 3rd crash within window -> rate limit exceeded -> returns HTTP 503 cleanly without looping!
+        d.proc = _FakeProc(rc=1)
+        r3 = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi3"}]})
+        self.assertEqual(r3.status_code, 503)
+        self.assertEqual(d.restart_count, 2)
+        self.assertEqual(spawn_count, 2)
+
+    def test_opt2_cmd_info_v220_caps_and_burst_rpc_pack_unpack_and_generate(self) -> None:
+        # 1) D_CMD_INFO v2.20.0 capability bits (bit8=attn_focus_v2, bit9=burst_decode, bit10=burst_mtp3)
+        d = object.__new__(rs.RDNADaemonClient)
+        caps = 1 | 2 | 4 | 128 | 256 | 512 | 1024
+        info_frame = struct.pack("<8iQI4ii", 256, 64, 8, 2, 3, 1, 0, 4096, 1024, caps, 0, 0, 0, 0, 2)
+        d._rpc = lambda op, pl=b"": info_frame  # type: ignore[method-assign]
+        info = d.cmd_info()
+        self.assertTrue(info["has_attn_focus_v2"])
+        self.assertTrue(info["has_burst_decode"])
+        self.assertTrue(info["has_burst_mtp3"])
+
+        # 2) D_CMD_BURST_DECODE wire format (56B hdr + stops + hist) + unpack + error handling
+        captured: List[Tuple[int, bytes]] = []
+        d.n_vocab = 256
+
+        def _rpc_burst(op: int, pl: bytes = b"") -> bytes:
+            captured.append((op, pl))
+            if op == rs.D_CMD_BURST_DECODE:
+                return struct.pack("<4i", 3, 11, 12, 2)
+            if op == rs.D_CMD_BURST_MTP3:
+                # 2 steps: step0 acc1 (2 toks) + step1 acc1 (2 toks) -> steps=2, acc1=2, acc2=0, n_emit=4 (2+2+0)
+                return struct.pack("<10i", 2, 2, 0, 40, 41, 4, 21, 22, 23, 24)
+            raise AssertionError(f"Unexpected op {op}")
+
+        d._rpc = _rpc_burst  # type: ignore[method-assign]
+        sp = rs._pack_sampler(0.0)
+        em_k1 = d.cmd_burst_decode(10, 5, 4, True, sp, stop_ids=[2, 3])
+        self.assertEqual(em_k1, [11, 12, 2])
+        op0, pl0 = captured[-1]
+        self.assertEqual(op0, rs.D_CMD_BURST_DECODE)
+        self.assertEqual(len(pl0), 56 + 8)
+        self.assertEqual(struct.unpack("<iiBBBB", pl0[:12]), (10, 5, 4, 1, 2, 0))
+        self.assertEqual(struct.unpack("<2i", pl0[56:64]), (2, 3))
+
+        st_d, a1, a2, nd1, nd2, em_m3 = d.cmd_burst_mtp3(10, 21, 22, 5, 4, 12, sp, stop_ids=[2])
+        self.assertEqual((st_d, a1, a2, nd1, nd2, em_m3), (2, 2, 0, 40, 41, [21, 22, 23, 24]))
+        op1, pl1 = captured[-1]
+        self.assertEqual(op1, rs.D_CMD_BURST_MTP3)
+        self.assertEqual(len(pl1), 64 + 4)
+        self.assertEqual(struct.unpack("<iiiiBBBB", pl1[:20]), (10, 21, 22, 5, 4, 12, 1, 0))
+        self.assertEqual(struct.unpack("<i", pl1[64:68]), (2,))
+
+        # Negative daemon error code (-4 MoE timeout) raises RuntimeError
+        d._rpc = lambda op, pl=b"": struct.pack("<i", -4) if op == rs.D_CMD_BURST_DECODE else struct.pack("<6i", -4, 0, 0, -1, -1, 0)  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            d.cmd_burst_decode(10, 5, 4, True, sp)
+        with self.assertRaises(RuntimeError):
+            d.cmd_burst_mtp3(10, 21, 22, 5, 4, 12, sp)
+
+        # [Slice A P2] Strict burst RPC response validation: trailing bytes, >max_steps, OOB token, bad MTP3 counters!
+        for bad_k1_raw in (
+            struct.pack("<5i", 3, 11, 12, 2, 99),          # extra trailing bytes
+            struct.pack("<6i", 5, 11, 12, 13, 14, 15),     # n_emit=5 > max_steps=4
+            struct.pack("<3i", 2, 11, 999),                # token 999 >= n_vocab(256)
+            struct.pack("<3i", 2, -1, 12),                 # negative token
+        ):
+            d._rpc = (lambda raw: (lambda op, pl=b"": raw))(bad_k1_raw)  # type: ignore[method-assign]
+            with self.assertRaises(RuntimeError):
+                d.cmd_burst_decode(10, 5, 4, True, sp)
+
+        for bad_m3_raw in (
+            struct.pack("<10i", 2, 2, 1, 40, 41, 4, 21, 22, 23, 24),   # 2+2+1=5 != n_emit=4
+            struct.pack("<9i", 2, 1, 2, 40, 41, 3, 21, 22, 23),        # acc2(2) > acc1(1)
+            struct.pack("<10i", 2, 2, 0, 40, 41, 4, 21, 22, 23, 999),  # OOB emitted tok
+            struct.pack("<10i", 2, 2, 0, 999, 41, 4, 21, 22, 23, 24),  # OOB next_d1
+            struct.pack("<11i", 2, 2, 0, 40, 41, 4, 21, 22, 23, 24, 0),# extra trailing bytes
+        ):
+            d._rpc = (lambda raw: (lambda op, pl=b"": raw))(bad_m3_raw)  # type: ignore[method-assign]
+            with self.assertRaises(RuntimeError):
+                d.cmd_burst_mtp3(10, 21, 22, 5, 4, 12, sp)
+
+        # 3) generate_stream burst K=1 and burst MTP3 produce exact tokens & stop cleanly on EOS!
+        class _BurstDaemon:
+            lock = threading.Lock()
+            max_ctx_toks = 4096
+            n_vocab = 64
+            has_full_kv_ckpt = True
+            has_attn_focus = False
+            has_dflash = False
+            has_trunk_k3 = False
+            has_burst_decode = True
+            has_burst_mtp3 = True
+            burst_steps = 4
+            mtp_k = 3
+            use_fr_spec = False
+
+            def __init__(self, has_mtp: bool, has_dflash: bool = False) -> None:
+                self.has_mtp = has_mtp
+                self.has_dflash = has_dflash
+                self.active_tokens: List[int] = []
+                self.checkpoints: Dict[int, Tuple[int, ...]] = {}
+                self.checkpoint_focus: Dict[int, Tuple[bytes, int]] = {}
+                self._slot_lru: "rs.collections.OrderedDict[int, int]" = rs.collections.OrderedDict()
+                self._sys_slots = (0, 1, 2, 3)
+                self._turn_slots = (4, 5, 6, 7)
+                self._last_attn_focus_wire = None
+                self.active_focus_wire = b""
+                self.active_focus_enable_pos = 1 << 62
+                self.active_focus_payload = None
+                self.burst_k1_calls = 0
+                self.burst_mtp3_calls = 0
+                self.step_k1_calls = 0
+
+            def _main_sys_slots(self) -> Tuple[int, ...]:
+                return (0, 1)
+
+            def _aux_sys_slots(self) -> Tuple[int, ...]:
+                return (2, 3)
+
+            def _pick_lru_slot(self, pool: Tuple[int, ...]) -> int:
+                return pool[0]
+
+            def cmd_reset(self, clear_ckpts: bool = True) -> None:
+                pass
+
+            def cmd_prefill(self, pos0: int, toks: List[int], **kw: Any) -> float:
+                return 0.5
+
+            def cmd_ckpt_save(self, slot: int, toks: List[int], allowed_victims: Any = None) -> bool:
+                self.checkpoints[slot] = tuple(toks)
+                return True
+
+            def cmd_sample_last(self, *args: Any) -> int:
+                return 10  # 'A'
+
+            def cmd_step_k1(self, *args: Any) -> int:
+                self.step_k1_calls += 1
+                return (11, 12, 2)[min(2, self.step_k1_calls - 1)]
+
+            def cmd_burst_decode(self, in_tok: int, pos0: int, max_steps: int, save_h: bool, sp: bytes, **kw: Any) -> List[int]:
+                self.burst_k1_calls += 1
+                # Emit 'B'(11), 'C'(12), EOS(2)
+                return [11, 12, 2]
+
+            def cmd_mtp3_init_draft(self, first_tok: int, mtp_pos: int, *args: Any) -> Tuple[int, int]:
+                return 11, 12
+
+            def cmd_burst_mtp3(self, cur_tok: int, d1: int, d2: int, trunk_pos: int, max_steps: int, max_toks_out: int, sp: bytes, **kw: Any) -> Tuple[int, int, int, int, int, List[int]]:
+                self.burst_mtp3_calls += 1
+                # 2 steps + 1 acc1 + 0 acc2 = 3 emitted tokens
+                return 2, 1, 0, -1, -1, [11, 12, 2]
+
+        for mode_mtp in (False, True):
+            bd = _BurstDaemon(has_mtp=mode_mtp)
+            eng = object.__new__(rs.RDNAInferenceEngine)
+            eng.daemon = bd  # type: ignore[assignment]
+            eng._fr_profiles = {}
+            eng.xml_style = "qwen35"
+            eng.default_stop_ids = {2}
+            eng.special_set = {2}
+            eng.id_to_bytes = [b""] * 64
+            eng.id_to_bytes[10] = b"A"
+            eng.id_to_bytes[11] = b"B"
+            eng.id_to_bytes[12] = b"C"
+            events = list(eng.generate_stream("hi", prompt_ids=[1, 2, 3], max_tokens=16, use_mtp=mode_mtp))
+            text = "".join(e["text"] for e in events if e["type"] == "delta")
+            done = [e for e in events if e["type"] == "done"][0]
+            self.assertEqual(text, "ABC")
+            self.assertEqual(done["finish_reason"], "stop")
+            self.assertEqual(done["usage"]["completion_tokens"], 3)
+            # Committed tokens: prompt [1,2,3] + [10(A), 11(B), 12(C)] (EOS 2 never fed!)
+            self.assertEqual(bd.active_tokens, [1, 2, 3, 10, 11, 12])
+            if mode_mtp:
+                self.assertEqual(bd.burst_mtp3_calls, 1)
+            else:
+                self.assertEqual(bd.burst_k1_calls, 1)
+
+        # [Slice A P1 #4] Even with use_mtp=False and has_burst_decode=True, has_dflash=True MUST NOT call cmd_burst_decode!
+        bd_df = _BurstDaemon(has_mtp=False, has_dflash=True)
+        eng_df = object.__new__(rs.RDNAInferenceEngine)
+        eng_df.daemon = bd_df  # type: ignore[assignment]
+        eng_df._fr_profiles = {}
+        eng_df.xml_style = "qwen35"
+        eng_df.default_stop_ids = {2}
+        eng_df.special_set = {2}
+        eng_df.id_to_bytes = [b""] * 64
+        eng_df.id_to_bytes[10] = b"A"
+        eng_df.id_to_bytes[11] = b"B"
+        eng_df.id_to_bytes[12] = b"C"
+        events_df = list(eng_df.generate_stream("hi", prompt_ids=[1, 2, 3], max_tokens=16, use_mtp=False))
+        self.assertEqual("".join(e["text"] for e in events_df if e["type"] == "delta"), "ABC")
+        self.assertEqual(bd_df.burst_k1_calls, 0)
+        self.assertEqual(bd_df.step_k1_calls, 3)
+
+    def test_slice_a_legacy_pasta_no_footer_contamination_full_and_legacy_kv(self) -> None:
+        """[Slice A P1 #1] On legacy daemons (!has_attn_focus_v2), combining early_span=(10,20) with
+        delayed sys_span=(4,78,boost,min_q=80) MUST NOT install sys_span while prefilling [20..80),
+        preventing footer queries 78..79 from being boosted in BOTH full-KV and legacy-KV modes!"""
+        for full_kv_mode in (True, False):
+            trace: List[Tuple[str, Any]] = []
+
+            class _LegacyPastaDaemon:
+                has_full_kv_ckpt = full_kv_mode
+                has_mtp = False
+                has_attn_focus = True
+                has_attn_focus_v2 = False  # Legacy v2.19.0 daemon (no caps & 256!)
+                n_fa_layers = 8
+                _sys_slots = (0, 1, 2, 3)
+                _turn_slots = (4, 5, 6, 7)
+
+                def __init__(self) -> None:
+                    self.active_tokens: List[int] = []
+                    self.checkpoints: Dict[int, Tuple[int, ...]] = {}
+                    self.checkpoint_focus: Dict[int, Tuple[bytes, int]] = {}
+                    self._slot_lru: "rs.collections.OrderedDict[int, int]" = rs.collections.OrderedDict()
+
+                def _main_sys_slots(self) -> Tuple[int, ...]:
+                    return (0, 1)
+
+                def _aux_sys_slots(self) -> Tuple[int, ...]:
+                    return (2, 3)
+
+                def _pick_lru_slot(self, pool: Tuple[int, ...]) -> int:
+                    for s in pool:
+                        if s not in self.checkpoints:
+                            return s
+                    return pool[0]
+
+                def cmd_reset(self, clear_ckpts: bool = True) -> None:
+                    if clear_ckpts:
+                        self.checkpoints.clear()
+                        self.checkpoint_focus.clear()
+                    trace.append(("reset", clear_ckpts))
+
+                def cmd_ckpt_restore(self, slot: int, pos: int) -> bool:
+                    trace.append(("restore", (slot, pos)))
+                    return True
+
+                def cmd_ckpt_save(self, slot: int, toks: List[int], allowed_victims: Any = None) -> bool:
+                    self.checkpoints[slot] = tuple(toks)
+                    self._slot_lru[slot] = len(toks)
+                    self._slot_lru.move_to_end(slot)
+                    trace.append(("save", (slot, len(toks))))
+                    return True
+
+                def cmd_set_attn_focus(self, *args: Any) -> bool:
+                    spans_arg = tuple(args[0]) if (args and args[0]) else ()
+                    trace.append(("focus", spans_arg))
+                    return True
+
+                def cmd_prefill(self, pos: int, toks: List[int], **kwargs: Any) -> float:
+                    trace.append(("prefill", (pos, pos + len(toks))))
+                    return 1.0
+
+            eng = object.__new__(rs.RDNAInferenceEngine)
+            eng.daemon = _LegacyPastaDaemon()  # type: ignore[assignment]
+            t1_ids = list(range(10, 130))  # 120 tokens, sys_prefix_len=80
+            early_span = (10, 20, 1.0)
+            sys_span = (4, 78, 1.0, 80)  # footer tokens 78..79 MUST NOT be boosted!
+            p_t1 = ([early_span, sys_span], 0xFC, 0, 0.0, 1024.0, 2.5)
+
+            eng._prepare_prefix_and_prefill(
+                t1_ids, sys_prefix_len=80, hist_prefix_len=0, attn_focus_payload=p_t1, focus_enable_pos=20
+            )
+            # Exact segment trace:
+            # [0..20) with focus OFF ()
+            # [20..80) with ONLY early_span (NEVER sys_span -> footer 78..79 uncontaminated!)
+            # save checkpoint at pos=80
+            # [80..120) with BOTH early_span and sys_span!
+            self.assertEqual(
+                trace,
+                [
+                    ("reset", not full_kv_mode),
+                    ("focus", ()),
+                    ("prefill", (0, 20)),
+                    ("focus", (early_span,)),
+                    ("prefill", (20, 80)),
+                    ("save", (0, 80)),
+                    ("focus", (early_span, sys_span)),
+                    ("prefill", (80, 120)),
+                ],
+                f"Legacy PASTA segment isolation failed (full_kv={full_kv_mode})",
+            )
+
+            # Turn 2: same prefix [0..80), ONLY early_span (no sys_span), new user suffix ->
+            # MUST cleanly reuse uncontaminated pos=80 checkpoint in BOTH full-KV and legacy-KV modes!
+            t2_ids = t1_ids[:80] + list(range(600, 640))
+            p_t2_early_only = ([early_span], 0xFC, 0, 0.0, 1024.0, 2.5)
+            trace.clear()
+            cached2, _ = eng._prepare_prefix_and_prefill(
+                t2_ids, sys_prefix_len=80, hist_prefix_len=0, attn_focus_payload=p_t2_early_only, focus_enable_pos=20
+            )
+            self.assertEqual(cached2, 80, f"Expected clean pos=80 hit (full_kv={full_kv_mode})")
+            self.assertEqual(trace[0], ("restore", (0, 80)))
+
+            # Turn 3: same prefix [0..80), but sys_span WITHOUT footer guard (min_q_pos=78) ->
+            # MUST MISS pos=80 checkpoint because 78..79 WERE unboosted in slot 0!
+            p_t3_unguarded = ([early_span, (4, 78, 1.0, 78)], 0xFC, 0, 0.0, 1024.0, 2.5)
+            trace.clear()
+            cached3, _ = eng._prepare_prefix_and_prefill(
+                t2_ids, sys_prefix_len=80, hist_prefix_len=0, attn_focus_payload=p_t3_unguarded, focus_enable_pos=20
+            )
+            self.assertEqual(cached3, 0, f"Unguarded min_q=78 must NOT reuse guarded pos=80 slot (full_kv={full_kv_mode})")
+
+    def test_slice_a_sse_permit_no_leak_on_start_disconnect_and_held_until_worker_exits(self) -> None:
+        """[Slice A P1 #5] Verify BOTH:
+        (a) Disconnect during ASGI http.response.start (before generator iteration) does NOT leak permit;
+        (b) Cancelling SSE or non-streaming request while worker thread is blocked on daemon.lock keeps
+            permit held until the worker thread actually exits (zero background thread accumulation)!"""
+        import httpx
+
+        in_worker_ev = threading.Event()
+        release_worker_ev = threading.Event()
+        worker_exited_ev = threading.Event()
+        block_next_request = [False]
+
+        class _StubProc:
+            def poll(self) -> Optional[int]:
+                return None
+
+        class _StubDaemon:
+            proc = _StubProc()
+            lock = threading.Lock()
+            has_mtp = False
+            has_dflash = False
+            has_cpu_embd = False
+            has_cpu_moe = False
+            has_full_kv_ckpt = True
+            has_trunk_k3 = False
+            has_attn_focus = False
+            n_fa_layers = 8
+            kv_mode = "q8_0"
+            pp_mode = "auto"
+            max_ctx_toks = 4096
+            n_vocab = 256
+            mtp_k = 1
+            use_fr_spec = False
+
+        eng = object.__new__(rs.RDNAInferenceEngine)
+        eng.daemon = _StubDaemon()  # type: ignore[assignment]
+        eng.model_id = "test-model"
+        eng.xml_style = "qwen35"
+        eng.tool_call_start_id = None
+        eng.tool_call_end_id = None
+        eng.think_start_id = None
+        eng.think_end_id = None
+        eng._phrase_rules_lock = threading.Lock()
+        eng._phrase_rules_path = None
+        eng._phrase_rules = rs.normalize_phrase_rules(None)
+        eng._phrase_rules_last_error = None
+        eng._encode_prompt_with_cuts = lambda t, s, h: ([1, 2, 3, 4], 0, 0)  # type: ignore[method-assign]
+        eng._resolve_attn_focus = lambda **kw: (None, 1 << 62)  # type: ignore[method-assign]
+
+        def _gen(**kwargs: Any) -> Any:
+            if block_next_request[0]:
+                in_worker_ev.set()
+                try:
+                    release_worker_ev.wait(timeout=5.0)
+                finally:
+                    worker_exited_ev.set()
+            yield {"type": "delta", "text": "ok"}
+            yield {"type": "done", "finish_reason": "stop", "usage": {}, "timings": {}}
+
+        eng.generate_stream = _gen  # type: ignore[method-assign]
+        app = rs.create_app(eng, max_queued_requests=1, queue_timeout_sec=0.05)
+
+        async def _run_asgi_checks() -> None:
+            # (a) Direct ASGI call failing during http.response.start BEFORE generator iteration!
+            req_body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "stream": True}).encode("utf-8")
+            body_sent = False
+
+            async def _recv() -> Dict[str, Any]:
+                nonlocal body_sent
+                if not body_sent:
+                    body_sent = True
+                    return {"type": "http.request", "body": req_body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def _failing_send(msg: Dict[str, Any]) -> None:
+                if msg.get("type") == "http.response.start":
+                    raise RuntimeError("client disconnected during response start")
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/v1/chat/completions",
+                "raw_path": b"/v1/chat/completions",
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 8080),
+            }
+            with self.assertRaises(RuntimeError):
+                await app(scope, _recv, _failing_send)
+
+            # Immediately send a normal request with max_queued_requests=1 -> MUST succeed (200 OK, zero leak!)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                r_ok = await ac.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "after"}]})
+                self.assertEqual(r_ok.status_code, 200)
+
+                # (b) Cancel BOTH SSE and non-streaming requests while worker thread is blocked!
+                for is_stream_mode in (True, False):
+                    in_worker_ev.clear()
+                    release_worker_ev.clear()
+                    worker_exited_ev.clear()
+                    block_next_request[0] = True
+
+                    t_blocked = asyncio.create_task(
+                        ac.post(
+                            "/v1/chat/completions",
+                            json={"messages": [{"role": "user", "content": "stuck"}], "stream": is_stream_mode},
+                        )
+                    )
+                    while not in_worker_ev.is_set():
+                        await asyncio.sleep(0.01)
+
+                    # Cancel client request while worker thread is STILL blocked!
+                    t_blocked.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await t_blocked
+                    await asyncio.sleep(0.02)
+
+                    # Permit MUST STILL BE HELD because worker thread has NOT exited yet!
+                    r_busy = await ac.post(
+                        "/v1/chat/completions",
+                        json={"messages": [{"role": "user", "content": "probe"}]},
+                    )
+                    self.assertEqual(
+                        r_busy.status_code,
+                        503,
+                        f"Permit released prematurely while worker still alive (stream={is_stream_mode})",
+                    )
+
+                    # Unblock worker -> once worker exits, permit is released cleanly!
+                    block_next_request[0] = False
+                    release_worker_ev.set()
+                    while not worker_exited_ev.is_set():
+                        await asyncio.sleep(0.01)
+                    await asyncio.sleep(0.02)
+
+                    r_after = await ac.post(
+                        "/v1/chat/completions",
+                        json={"messages": [{"role": "user", "content": "recovered"}]},
+                    )
+                    self.assertEqual(
+                        r_after.status_code,
+                        200,
+                        f"Permit failed to release after worker exited (stream={is_stream_mode})",
+                    )
+
+        asyncio.run(_run_asgi_checks())
+
+    def test_slice_a_respawn_handshake_timeout_kills_hung_child(self) -> None:
+        """[Slice A P2] ensure_alive_or_restart enforces respawn_info_timeout_sec and kills hung child."""
+        killed = [False]
+        unblock_info = threading.Event()
+
+        class _HungProc:
+            def __init__(self, rc: Optional[int]) -> None:
+                self._rc = rc
+            def poll(self) -> Optional[int]:
+                return self._rc
+            def kill(self) -> None:
+                killed[0] = True
+                self._rc = -9
+                unblock_info.set()
+            def wait(self, timeout: float = 1.0) -> int:
+                return int(self._rc or 0)
+
+        d = object.__new__(rs.RDNADaemonClient)
+        d.lock = threading.Lock()
+        d._spawn_cmd = ["rdna9070.exe", "--daemon"]
+        d._spawn_env = {}
+        d._win32_job_handle = None
+        d._in = None  # type: ignore[assignment]
+        d._out = None  # type: ignore[assignment]
+        d.max_restarts_per_window = 2
+        d.restart_window_sec = 60.0
+        d.respawn_info_timeout_sec = 0.05
+        d._restart_times = rs.collections.deque()
+        d.restart_count = 0
+        d.active_tokens = []
+        d.checkpoints = {}
+        d.checkpoint_focus = {}
+        d._slot_lru = rs.collections.OrderedDict()
+        d._last_attn_focus_wire = None
+        d.active_focus_wire = b""
+        d.active_focus_enable_pos = 1 << 62
+        d.active_focus_payload = None
+        d.proc = _HungProc(rc=1)
+
+        def _spawn_hung() -> None:
+            d.proc = _HungProc(rc=None)
+
+        def _hung_info() -> Dict[str, Any]:
+            unblock_info.wait(timeout=5.0)
+            raise RuntimeError("pipe closed after kill")
+
+        d._spawn_process = _spawn_hung  # type: ignore[method-assign]
+        d.cmd_info = _hung_info  # type: ignore[method-assign]
+
+        t0 = rs.time.monotonic()
+        ok = d.ensure_alive_or_restart()
+        elapsed = rs.time.monotonic() - t0
+        self.assertFalse(ok)
+        self.assertTrue(killed[0])
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(d.restart_count, 0)
+
+    def test_slice_a_queued_cancel_no_leak_and_prep_recovery_cancel_holds_permit(self) -> None:
+        """[Slice A final 2 P1s] Verify BOTH:
+        (a) Cancelling a queued non-streaming job (before ThreadPoolExecutor starts it) releases permit immediately -> 200 OK;
+        (b) Cancelling while blocked in _prep_prompt_and_grammar OR ensure_alive_or_restart keeps permit held
+            until the worker thread actually exits (zero premature release & zero unretrieved Future exceptions)!"""
+        import concurrent.futures
+        import httpx
+
+        class _StubProc:
+            def __init__(self, rc: Optional[int] = None) -> None:
+                self._rc = rc
+            def poll(self) -> Optional[int]:
+                return self._rc
+
+        class _StubDaemon:
+            def __init__(self) -> None:
+                self.proc = _StubProc(None)
+                self.lock = threading.Lock()
+                self.has_mtp = False
+                self.has_dflash = False
+                self.has_cpu_embd = False
+                self.has_cpu_moe = False
+                self.has_full_kv_ckpt = True
+                self.has_trunk_k3 = False
+                self.has_attn_focus = False
+                self.n_fa_layers = 8
+                self.kv_mode = "q8_0"
+                self.pp_mode = "auto"
+                self.max_ctx_toks = 4096
+                self.n_vocab = 256
+                self.mtp_k = 1
+                self.use_fr_spec = False
+
+            def ensure_alive_or_restart(self) -> bool:
+                return True
+
+        eng = object.__new__(rs.RDNAInferenceEngine)
+        eng.daemon = _StubDaemon()  # type: ignore[assignment]
+        eng.model_id = "test-model"
+        eng.xml_style = "qwen35"
+        eng.tool_call_start_id = None
+        eng.tool_call_end_id = None
+        eng.think_start_id = None
+        eng.think_end_id = None
+        eng._active_draft_tiles_sig = None
+        eng._phrase_rules_lock = threading.Lock()
+        eng._phrase_rules_path = None
+        eng._phrase_rules = rs.normalize_phrase_rules(None)
+        eng._phrase_rules_last_error = None
+        eng._resolve_attn_focus = lambda **kw: (None, 1 << 62)  # type: ignore[method-assign]
+
+        prep_entered = threading.Event()
+        prep_release = threading.Event()
+        prep_exited = threading.Event()
+        block_prep = [False]
+
+        rec_entered = threading.Event()
+        rec_release = threading.Event()
+        rec_exited = threading.Event()
+        block_rec = [False]
+
+        gen_runs = [0]
+
+        def _encode(prompt_text: str, s_cut: int, h_cut: int) -> Tuple[List[int], int, int]:
+            if block_prep[0]:
+                prep_entered.set()
+                try:
+                    prep_release.wait(timeout=5.0)
+                finally:
+                    prep_exited.set()
+            return [1, 2, 3, 4], 0, 0
+
+        def _recover() -> bool:
+            if block_rec[0]:
+                rec_entered.set()
+                try:
+                    rec_release.wait(timeout=5.0)
+                finally:
+                    eng.daemon.proc = _StubProc(None)  # type: ignore[assignment]
+                    rec_exited.set()
+            return True
+
+        def _gen(**kwargs: Any) -> Any:
+            gen_runs[0] += 1
+            yield {"type": "delta", "text": "ok"}
+            yield {"type": "done", "finish_reason": "stop", "usage": {}, "timings": {}}
+
+        eng._encode_prompt_with_cuts = _encode  # type: ignore[method-assign]
+        eng.daemon.ensure_alive_or_restart = _recover  # type: ignore[method-assign]
+        eng.generate_stream = _gen  # type: ignore[method-assign]
+
+        app = rs.create_app(eng, max_queued_requests=1, queue_timeout_sec=0.05)
+
+        async def _run() -> None:
+            loop = asyncio.get_running_loop()
+            # (a) Force non-streaming run_sync() to sit QUEUED behind a 1-thread executor blocker, then cancel!
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as tiny_exec:
+                loop.set_default_executor(tiny_exec)
+                exec_held = threading.Event()
+                exec_free = threading.Event()
+
+                def _blocker() -> None:
+                    exec_held.set()
+                    exec_free.wait(timeout=5.0)
+
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                    # First let prep finish on a fast path, then saturate the 1-thread executor right before run_sync?
+                    # Even simpler: saturate the 1-thread executor before request so _prep_prompt_and_grammar itself
+                    # is queued AND also test run_sync queued via a hook inside _encode!
+                    queued_blocker_fut: List[concurrent.futures.Future] = []
+
+                    def _encode_then_jam(prompt_text: str, s_cut: int, h_cut: int) -> Tuple[List[int], int, int]:
+                        # Schedule a blocker immediately after _prep returns, jamming tiny_exec before run_sync starts!
+                        queued_blocker_fut.append(tiny_exec.submit(_blocker))
+                        return [1, 2, 3, 4], 0, 0
+
+                    eng._encode_prompt_with_cuts = _encode_then_jam  # type: ignore[method-assign]
+                    t_queued = asyncio.create_task(
+                        ac.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "queued"}]})
+                    )
+                    while not exec_held.is_set():
+                        await asyncio.sleep(0.01)
+                    await asyncio.sleep(0.02)  # run_sync() is now queued in tiny_exec behind _blocker!
+                    t_queued.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await t_queued
+
+                    # Release tiny_exec blocker & switch back to normal _encode; queued run_sync MUST NOT have run AND permit MUST NOT leak!
+                    eng._encode_prompt_with_cuts = _encode  # type: ignore[method-assign]
+                    exec_free.set()
+                    queued_blocker_fut[0].result(timeout=5.0)
+                    await asyncio.sleep(0.02)
+                    self.assertEqual(gen_runs[0], 0, "Cancelled queued run_sync should have been skipped cleanly")
+
+                    r_ok = await ac.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "ok"}]})
+                    self.assertEqual(r_ok.status_code, 200, "Permit leaked after queued non-streaming cancel!")
+                    self.assertEqual(gen_runs[0], 1)
+
+            # Reset default executor to normal multi-worker pool for part (b)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool4:
+                loop.set_default_executor(pool4)
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                    # (b1) Cancel while blocked in _prep_prompt_and_grammar -> permit stays held until prep exits!
+                    prep_entered.clear(); prep_release.clear(); prep_exited.clear()
+                    block_prep[0] = True
+                    t_prep = asyncio.create_task(
+                        ac.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "slow-prep"}]})
+                    )
+                    while not prep_entered.is_set():
+                        await asyncio.sleep(0.01)
+                    t_prep.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await t_prep
+                    await asyncio.sleep(0.02)
+
+                    r_busy1 = await ac.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "probe1"}]})
+                    self.assertEqual(r_busy1.status_code, 503, "Permit released prematurely while _prep worker still alive!")
+                    block_prep[0] = False
+                    prep_release.set()
+                    while not prep_exited.is_set():
+                        await asyncio.sleep(0.01)
+                    await asyncio.sleep(0.02)
+                    r_ok1 = await ac.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "ok1"}]})
+                    self.assertEqual(r_ok1.status_code, 200)
+
+                    # (b2) Cancel while blocked in _try_recover_daemon -> permit stays held until recovery exits!
+                    rec_entered.clear(); rec_release.clear(); rec_exited.clear()
+                    eng.daemon.proc = _StubProc(1)  # type: ignore[assignment]
+                    block_rec[0] = True
+                    t_rec = asyncio.create_task(
+                        ac.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "slow-rec"}]})
+                    )
+                    while not rec_entered.is_set():
+                        await asyncio.sleep(0.01)
+                    t_rec.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await t_rec
+                    await asyncio.sleep(0.02)
+
+                    r_busy2 = await ac.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "probe2"}]})
+                    self.assertEqual(r_busy2.status_code, 503, "Permit released prematurely while recovery worker still alive!")
+                    block_rec[0] = False
+                    rec_release.set()
+                    while not rec_exited.is_set():
+                        await asyncio.sleep(0.01)
+                    await asyncio.sleep(0.02)
+                    r_ok2 = await ac.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "ok2"}]})
+                    self.assertEqual(r_ok2.status_code, 200)
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

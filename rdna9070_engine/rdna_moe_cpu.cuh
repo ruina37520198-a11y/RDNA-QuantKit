@@ -34,12 +34,13 @@ static constexpr int MCPM_CPU_MAX_BLK128 = MCPM_CPU_MAX_EMBD / 128;
 
 // Shared Coherent Pinned Mailbox between GPU HIP Graph and CPU Worker Pool
 struct alignas(64) MoECpuMailbox {
-    alignas(64) volatile int32_t gpu_ready;   // monotonic counter incremented by GPU signal kernel
-    alignas(64) volatile int32_t cpu_done;    // monotonic counter written by CPU coordinator
-    alignas(64) volatile int32_t abort_flag;  // set to 1 on shutdown to prevent GPU spin hang
-    alignas(64) volatile int32_t layer_idx;   // active MoE layer index [0..n_layer-1]
-    volatile int32_t batch_size;              // 1 (K=1 decode) or 3 (K=3 verify)
-    int32_t pad_meta[14];
+    alignas(64) volatile uint32_t gpu_ready;   // modular monotonic counter incremented by GPU signal kernel
+    alignas(64) volatile uint32_t cpu_done;    // modular monotonic counter written by CPU coordinator
+    alignas(64) volatile uint32_t abort_flag;  // set to 1 on shutdown to prevent GPU spin hang
+    alignas(64) volatile int32_t  layer_idx;   // active MoE layer index [0..n_layer-1]
+    volatile int32_t  batch_size;              // 1 (K=1 decode) or 3 (K=3 verify)
+    volatile uint32_t status_err;              // set to 1 by GPU on TDR spin timeout / abort (prevents dirty read!)
+    int32_t pad_meta[13];
     alignas(64) int32_t  moe_idx[MCPM_CPU_MAX_BATCH * MCPM_CPU_MAX_USED];
     alignas(64) float    moe_w[MCPM_CPU_MAX_BATCH * MCPM_CPU_MAX_USED];
     alignas(64) Q8Blk128 q8_embd[MCPM_CPU_MAX_BATCH * MCPM_CPU_MAX_BLK128];
@@ -951,15 +952,17 @@ public:
     MoECpuMailbox * h_mb = nullptr;
     MoECpuMailbox * d_mb = nullptr;
 
-    // Pinned mapped Host RAM buffers for concurrent Prefill
+    // Ping-pong [2] pinned mapped Host RAM buffers for async-overlapped concurrent Prefill (Opt #3)
     int pp_max_chunk = 0;
-    int32_t  * h_pp_idx  = nullptr;
-    float    * h_pp_w    = nullptr;
-    Q8Blk128 * h_pp_q8   = nullptr;
-    Q8Blk128 * d_pp_q8   = nullptr;
-    float    * h_pp_out  = nullptr;
-    float    * d_pp_out  = nullptr;
-    hipEvent_t ev_pp_ready = nullptr;
+    int32_t  * h_pp_idx[2]       = {nullptr, nullptr};
+    float    * h_pp_w[2]         = {nullptr, nullptr};
+    Q8Blk128 * h_pp_q8[2]        = {nullptr, nullptr};
+    Q8Blk128 * d_pp_q8[2]        = {nullptr, nullptr};
+    float    * h_pp_out[2]       = {nullptr, nullptr};
+    float    * d_pp_out[2]       = {nullptr, nullptr};
+    hipEvent_t ev_pp_ready[2]    = {nullptr, nullptr};
+    hipEvent_t ev_pp_consumed[2] = {nullptr, nullptr};
+    bool       pp_slot_busy[2]   = {false, false};
 
     std::atomic<uint64_t> stat_decode_layers{0};
     std::atomic<uint64_t> stat_decode_cpu_exps{0};
@@ -1082,9 +1085,14 @@ public:
         for (int i = 0; i < max_unique; ++i) dec_mid_x_[i].resize_for(n_ff_exp);
         dec_out_cache_.resize((size_t)MCPM_CPU_MAX_BATCH * (size_t)n_embd);
 
-        stop_flag_.store(false, std::memory_order_release);
+        coord_stop_.store(false, std::memory_order_release);
+        helper_stop_.store(false, std::memory_order_release);
         active_flag_.store(true, std::memory_order_release);
-        seen_seq_ = 0;
+        seen_seq_.store(0u, std::memory_order_release);
+        pp_async_pending_.store(false, std::memory_order_release);
+        pp_async_done_.store(true, std::memory_order_release);
+        pp_async_failed_.store(false, std::memory_order_release);
+        pp_async_err_.store(false, std::memory_order_release);
         helper_gen_.store(0, std::memory_order_release);
         helper_done_cnt_.store(0, std::memory_order_release);
         helpers_sleeping_.store(0, std::memory_order_release);
@@ -1098,18 +1106,61 @@ public:
         return true;
     }
 
+    // [P1-2 + Slice B P1] Inspect mailbox status_err (and async prefill error) after hipStreamSynchronize();
+    // serialized under pool_mtx_ so coordinator cannot race completion/publication against host reset!
+    bool check_and_reset_error() {
+        if (!initialized_ || !h_mb) return false;
+        uint32_t err = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->status_err).load(std::memory_order_acquire);
+        bool pp_err = pp_async_err_.load(std::memory_order_acquire);
+        bool pp_fail = pp_async_failed_.load(std::memory_order_acquire);
+        if (err == 0u && !pp_err && !pp_fail) return false;
+        std::lock_guard<std::mutex> plk(pool_mtx_);
+        err = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->status_err).load(std::memory_order_acquire);
+        pp_err = pp_async_err_.exchange(false, std::memory_order_acq_rel);
+        pp_fail = pp_async_failed_.exchange(false, std::memory_order_acq_rel);
+        uint32_t gr = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->gpu_ready).load(std::memory_order_acquire);
+        uint32_t cd = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->cpu_done).load(std::memory_order_acquire);
+        uint32_t cur_seen = seen_seq_.load(std::memory_order_acquire);
+        fprintf(stderr,
+                "[RDNA-MOE-CPU] ERROR: MoECpuMailbox/Prefill failure detected (status_err=%u, pp_err=%d, pp_fail=%d, gpu_ready=%u, cpu_done=%u, seen_seq=%u); resetting mailbox.\n",
+                err, (int)pp_err, (int)pp_fail, gr, cd, cur_seen);
+        // Align cpu_done & seen_seq_ to gpu_ready under pool_mtx_ so coordinator cannot publish a stale completion!
+        seen_seq_.store(gr, std::memory_order_release);
+        std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->cpu_done).store(gr, std::memory_order_release);
+        std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->status_err).store(0u, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(pp_done_mtx_);
+            pp_async_failed_.store(false, std::memory_order_release);
+            if (!pp_async_pending_.load(std::memory_order_acquire)) {
+                pp_async_done_.store(true, std::memory_order_release);
+            }
+        }
+        return true;
+    }
+
+    inline void mark_prefill_error() {
+        pp_async_err_.store(true, std::memory_order_release);
+        if (h_mb) {
+            std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->status_err).store(1u, std::memory_order_release);
+        }
+    }
+
     void ensure_prefill_buffers(int chunk) {
-        if (chunk <= pp_max_chunk && h_pp_out != nullptr) return;
+        if (chunk <= pp_max_chunk && h_pp_out[0] != nullptr) return;
         free_prefill_buffers();
         pp_max_chunk = chunk;
         size_t tot_a = (size_t)chunk * (size_t)n_used;
-        HIP_CHECK(hipHostMalloc(&h_pp_idx, tot_a * sizeof(int32_t), hipHostMallocDefault));
-        HIP_CHECK(hipHostMalloc(&h_pp_w,   tot_a * sizeof(float),   hipHostMallocDefault));
-        HIP_CHECK(hipHostMalloc(&h_pp_q8,  (size_t)chunk * (n_embd / 128) * sizeof(Q8Blk128), hipHostMallocMapped | hipHostMallocCoherent));
-        HIP_CHECK(hipHostGetDevicePointer((void **)&d_pp_q8, h_pp_q8, 0));
-        HIP_CHECK(hipHostMalloc(&h_pp_out, (size_t)chunk * (size_t)n_embd * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
-        HIP_CHECK(hipHostGetDevicePointer((void **)&d_pp_out, h_pp_out, 0));
-        HIP_CHECK(hipEventCreateWithFlags(&ev_pp_ready, hipEventDisableTiming));
+        for (int sl = 0; sl < 2; ++sl) {
+            HIP_CHECK(hipHostMalloc(&h_pp_idx[sl], tot_a * sizeof(int32_t), hipHostMallocDefault));
+            HIP_CHECK(hipHostMalloc(&h_pp_w[sl],   tot_a * sizeof(float),   hipHostMallocDefault));
+            HIP_CHECK(hipHostMalloc(&h_pp_q8[sl],  (size_t)chunk * (n_embd / 128) * sizeof(Q8Blk128), hipHostMallocMapped | hipHostMallocCoherent));
+            HIP_CHECK(hipHostGetDevicePointer((void **)&d_pp_q8[sl], h_pp_q8[sl], 0));
+            HIP_CHECK(hipHostMalloc(&h_pp_out[sl], (size_t)chunk * (size_t)n_embd * sizeof(float), hipHostMallocMapped | hipHostMallocCoherent));
+            HIP_CHECK(hipHostGetDevicePointer((void **)&d_pp_out[sl], h_pp_out[sl], 0));
+            HIP_CHECK(hipEventCreateWithFlags(&ev_pp_ready[sl], hipEventDisableTiming));
+            HIP_CHECK(hipEventCreateWithFlags(&ev_pp_consumed[sl], hipEventDisableTiming));
+            pp_slot_busy[sl] = false;
+        }
         pp_xs_.resize(chunk);
         for (int i = 0; i < chunk; ++i) pp_xs_[i].resize_for(n_embd);
         pp_q8_cache_.resize((size_t)chunk * (n_embd / 128));
@@ -1124,14 +1175,86 @@ public:
         }
     }
 
-    void compute_prefill_layer(int il, int N) {
-        if (!initialized_ || il < 0 || il >= n_layer) return;
-        const MoECpuLayerRef & lr = layers[il];
-        if (lr.n_cpu_experts <= 0) {
-            std::memset(h_pp_out, 0, (size_t)N * (size_t)n_embd * sizeof(float));
+    // Opt #3: Wait for previous GPU consumer of ping-pong `slot` (2 layers ago -> usually already complete!)
+    void wait_prefill_slot_free(int slot) {
+        int sl = slot & 1;
+        if (pp_slot_busy[sl] && ev_pp_consumed[sl]) {
+            HIP_CHECK(hipEventSynchronize(ev_pp_consumed[sl]));
+            pp_slot_busy[sl] = false;
+        }
+    }
+
+    // Opt #3: Kick off CPU prefill layer `il` asynchronously on `coord_thread_` IMMEDIATELY after
+    // ev_pp_ready[slot] is recorded (BEFORE host queues GPU Shared+Routed WMMA kernels -> true overlap!).
+    void start_prefill_layer_async(int il, int N, int slot) {
+        if (!initialized_ || il < 0 || il >= n_layer || coord_stop_.load(std::memory_order_acquire)) {
+            mark_prefill_error();
             return;
         }
-        HIP_CHECK(hipEventSynchronize(ev_pp_ready));
+        (void)wait_prefill_layer_async();
+        pp_req_il_   = il;
+        pp_req_N_    = N;
+        pp_req_slot_ = slot & 1;
+        {
+            std::lock_guard<std::mutex> lk(pp_done_mtx_);
+            pp_async_done_.store(false, std::memory_order_relaxed);
+            pp_async_failed_.store(false, std::memory_order_relaxed);
+        }
+        pp_async_pending_.store(true, std::memory_order_release);
+        wake();
+    }
+
+    // Returns true ONLY if the async CPU prefill layer completed cleanly; returns false on cancel/HIP error!
+    bool wait_prefill_layer_async() {
+        if (!initialized_) return false;
+        int spins = 0;
+        while (!pp_async_done_.load(std::memory_order_acquire)) {
+            if (coord_stop_.load(std::memory_order_acquire)) {
+                pp_async_failed_.store(false, std::memory_order_release);
+                mark_prefill_error();
+                return false;
+            }
+            if (++spins < 200000) {
+                cpu_pause_hint();
+            } else {
+                std::unique_lock<std::mutex> lk(pp_done_mtx_);
+                pp_done_cv_.wait_for(lk, std::chrono::milliseconds(1), [&]() {
+                    return pp_async_done_.load(std::memory_order_acquire) ||
+                           coord_stop_.load(std::memory_order_acquire);
+                });
+                spins = 0;
+            }
+        }
+        // Consume pp_async_failed_ once so a cleared failure cannot leak into the next request!
+        if (pp_async_failed_.exchange(false, std::memory_order_acq_rel)) {
+            mark_prefill_error();
+            return false;
+        }
+        return true;
+    }
+
+    void mark_prefill_slot_consumed(int slot, hipStream_t s) {
+        int sl = slot & 1;
+        if (ev_pp_consumed[sl]) {
+            HIP_CHECK(hipEventRecord(ev_pp_consumed[sl], s));
+            pp_slot_busy[sl] = true;
+        }
+    }
+
+    bool compute_prefill_layer(int il, int N, int slot = 0) {
+        if (!initialized_ || il < 0 || il >= n_layer || coord_stop_.load(std::memory_order_acquire)) return false;
+        int sl = slot & 1;
+        const MoECpuLayerRef & lr = layers[il];
+        if (lr.n_cpu_experts <= 0) {
+            std::memset(h_pp_out[sl], 0, (size_t)N * (size_t)n_embd * sizeof(float));
+            return true;
+        }
+        hipError_t ev_rc = hipEventSynchronize(ev_pp_ready[sl]);
+        if (ev_rc != hipSuccess) {
+            fprintf(stderr, "[RDNA-MOE-CPU] ERROR: hipEventSynchronize(ev_pp_ready) failed (%s)\n", hipGetErrorString(ev_rc));
+            return false;
+        }
+        if (coord_stop_.load(std::memory_order_acquire)) return false;
 
         wake();
         std::lock_guard<std::mutex> plk(pool_mtx_);
@@ -1142,7 +1265,7 @@ public:
         uint64_t gpu_hits = 0, cpu_misses = 0;
         for (int t = 0; t < N; ++t) {
             for (int k = 0; k < n_used; ++k) {
-                int e = h_pp_idx[(size_t)t * n_used + k];
+                int e = h_pp_idx[sl][(size_t)t * n_used + k];
                 if (e >= 0 && e < n_expert) {
                     if (dynamic_cache && ls.n_gpu > 0) {
                         ls.pp_counts[e]++;
@@ -1153,7 +1276,7 @@ public:
                     } else {
                         cpu_misses++;
                         if (pp_buckets_[e].empty()) active_exps_cnt++;
-                        pp_buckets_[e].push_back({t, h_pp_w[(size_t)t * n_used + k]});
+                        pp_buckets_[e].push_back({t, h_pp_w[sl][(size_t)t * n_used + k]});
                     }
                 }
             }
@@ -1163,13 +1286,13 @@ public:
         if (ls.pp_dirty) pending_pp_flag_.store(true, std::memory_order_release);
 
         if (active_exps_cnt == 0) {
-            std::memset(h_pp_out, 0, (size_t)N * (size_t)n_embd * sizeof(float));
-            return;
+            std::memset(h_pp_out[sl], 0, (size_t)N * (size_t)n_embd * sizeof(float));
+            return true;
         }
 
         // Single streaming copy of Q8Blk128 from coherent/WC host memory -> cacheable L2/L3 RAM!
         size_t n_q8 = (size_t)N * (size_t)(n_embd >> 7);
-        std::memcpy(pp_q8_cache_.data(), h_pp_q8, n_q8 * sizeof(Q8Blk128));
+        std::memcpy(pp_q8_cache_.data(), h_pp_q8[sl], n_q8 * sizeof(Q8Blk128));
 
         pp_active_exps_.clear();
         pp_active_exps_.reserve(active_exps_cnt);
@@ -1177,8 +1300,9 @@ public:
             if (!pp_buckets_[e].empty()) pp_active_exps_.push_back(e);
         }
 
-        pp_job_il_ = il;
-        pp_job_N_  = N;
+        pp_job_il_   = il;
+        pp_job_N_    = N;
+        pp_job_slot_ = sl;
         pp_next_item_.store(0, std::memory_order_relaxed);
         dispatch_helpers(JOB_PP_PACK);
         run_pp_pack_worker();
@@ -1196,6 +1320,7 @@ public:
         dispatch_helpers(JOB_PP_REDUCE);
         run_pp_reduce_worker(0);
         wait_helpers();
+        return !coord_stop_.load(std::memory_order_acquire);
     }
 
     // Plan bulk Top-G hot-expert promotions right after Prefill (byte-budgeted for 15B..80B+ MoE!).
@@ -1439,22 +1564,35 @@ public:
     void shutdown() {
         if (initialized_) {
             if (h_mb) {
-                std::atomic_ref<int32_t>(*(int32_t *)&h_mb->abort_flag).store(1, std::memory_order_release);
-                std::atomic_ref<int32_t>(*(int32_t *)&h_mb->cpu_done).store(0x7FFFFFFF, std::memory_order_release);
+                std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->abort_flag).store(1u, std::memory_order_release);
             }
+            // [Slice B P1]: Deadlock-free 2-phase shutdown!
+            // Phase 1: Stop & join coord_thread_ FIRST while helper threads remain alive to satisfy any
+            // in-flight wait_helpers(), and mark any cancelled prefill as failed (never publish success!).
             {
                 std::lock_guard<std::mutex> lk(sleep_mtx_);
-                stop_flag_.store(true, std::memory_order_release);
+                coord_stop_.store(true, std::memory_order_release);
                 active_flag_.store(true, std::memory_order_release);
                 sleep_cv_.notify_all();
             }
+            {
+                std::lock_guard<std::mutex> lk(pp_done_mtx_);
+                if (!pp_async_done_.load(std::memory_order_acquire)) {
+                    pp_async_failed_.store(true, std::memory_order_release);
+                    pp_async_err_.store(true, std::memory_order_release);
+                }
+                pp_done_cv_.notify_all();
+            }
+            if (coord_thread_.joinable()) coord_thread_.join();
+
+            // Phase 2: coord_thread_ is fully joined -> safe to stop & join all helper threads!
+            helper_stop_.store(true, std::memory_order_release);
             helper_job_.store(JOB_STOP, std::memory_order_release);
             helper_gen_.fetch_add(1, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lk(helper_mtx_);
                 helper_cv_.notify_all();
             }
-            if (coord_thread_.joinable()) coord_thread_.join();
             for (auto & th : helpers_) {
                 if (th.joinable()) th.join();
             }
@@ -1501,7 +1639,8 @@ private:
     };
 
     bool initialized_ = false;
-    std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> coord_stop_{false};
+    std::atomic<bool> helper_stop_{false};
     std::atomic<bool> active_flag_{true};
     std::atomic<bool> pending_dec_flag_{false};
     std::atomic<bool> pending_pp_flag_{false};
@@ -1512,7 +1651,16 @@ private:
 
     std::thread coord_thread_;
     std::vector<std::thread> helpers_;
-    int32_t seen_seq_ = 0;
+    std::atomic<uint32_t> seen_seq_{0u};
+
+    // Async prefill overlap state (Opt #3)
+    std::atomic<bool> pp_async_pending_{false};
+    std::atomic<bool> pp_async_done_{true};
+    std::atomic<bool> pp_async_failed_{false};
+    std::atomic<bool> pp_async_err_{false};
+    int pp_req_il_ = 0, pp_req_N_ = 0, pp_req_slot_ = 0;
+    std::mutex pp_done_mtx_;
+    std::condition_variable pp_done_cv_;
 
     std::atomic<int> helper_job_{JOB_NONE};
     std::atomic<uint64_t> helper_gen_{0};
@@ -1534,7 +1682,7 @@ private:
 
     // Prefill per-layer scratch
     struct PpAssign { int tok; float w; };
-    int pp_job_il_ = 0, pp_job_N_ = 0;
+    int pp_job_il_ = 0, pp_job_N_ = 0, pp_job_slot_ = 0;
     std::vector<Q8Blk128>   pp_q8_cache_;
     std::vector<CpuPackedX> pp_xs_;
     std::vector<std::vector<PpAssign>> pp_buckets_;
@@ -1543,11 +1691,15 @@ private:
     std::atomic<int> pp_next_item_{0};
 
     void free_prefill_buffers() {
-        if (ev_pp_ready) { (void)hipEventDestroy(ev_pp_ready); ev_pp_ready = nullptr; }
-        if (h_pp_idx) { (void)hipHostFree(h_pp_idx); h_pp_idx = nullptr; }
-        if (h_pp_w)   { (void)hipHostFree(h_pp_w);   h_pp_w   = nullptr; }
-        if (h_pp_q8)  { (void)hipHostFree(h_pp_q8);  h_pp_q8  = nullptr; d_pp_q8  = nullptr; }
-        if (h_pp_out) { (void)hipHostFree(h_pp_out); h_pp_out = nullptr; d_pp_out = nullptr; }
+        for (int sl = 0; sl < 2; ++sl) {
+            if (ev_pp_ready[sl])    { (void)hipEventDestroy(ev_pp_ready[sl]);    ev_pp_ready[sl] = nullptr; }
+            if (ev_pp_consumed[sl]) { (void)hipEventDestroy(ev_pp_consumed[sl]); ev_pp_consumed[sl] = nullptr; }
+            if (h_pp_idx[sl]) { (void)hipHostFree(h_pp_idx[sl]); h_pp_idx[sl] = nullptr; }
+            if (h_pp_w[sl])   { (void)hipHostFree(h_pp_w[sl]);   h_pp_w[sl]   = nullptr; }
+            if (h_pp_q8[sl])  { (void)hipHostFree(h_pp_q8[sl]);  h_pp_q8[sl]  = nullptr; d_pp_q8[sl]  = nullptr; }
+            if (h_pp_out[sl]) { (void)hipHostFree(h_pp_out[sl]); h_pp_out[sl] = nullptr; d_pp_out[sl] = nullptr; }
+            pp_slot_busy[sl] = false;
+        }
         pp_max_chunk = 0;
     }
 
@@ -1572,10 +1724,10 @@ private:
 
     void helper_loop(int tid) {
         uint64_t my_gen = 0;
-        while (!stop_flag_.load(std::memory_order_acquire)) {
+        while (!helper_stop_.load(std::memory_order_acquire)) {
             int spins = 0;
             while (helper_gen_.load(std::memory_order_acquire) == my_gen) {
-                if (stop_flag_.load(std::memory_order_acquire)) return;
+                if (helper_stop_.load(std::memory_order_acquire)) return;
                 if (++spins < 120000) {
                     cpu_pause_hint();
                 } else {
@@ -1583,7 +1735,7 @@ private:
                     helpers_sleeping_.fetch_add(1, std::memory_order_release);
                     helper_cv_.wait_for(lk, std::chrono::milliseconds(1), [&]() {
                         return helper_gen_.load(std::memory_order_acquire) != my_gen ||
-                               stop_flag_.load(std::memory_order_acquire);
+                               helper_stop_.load(std::memory_order_acquire);
                     });
                     helpers_sleeping_.fetch_sub(1, std::memory_order_release);
                     spins = 0;
@@ -1591,7 +1743,7 @@ private:
             }
             my_gen = helper_gen_.load(std::memory_order_acquire);
             int job = helper_job_.load(std::memory_order_acquire);
-            if (job == JOB_STOP || stop_flag_.load(std::memory_order_acquire)) return;
+            if (job == JOB_STOP || helper_stop_.load(std::memory_order_acquire)) return;
             if      (job == JOB_DEC_GU)     run_dec_gu_worker();
             else if (job == JOB_DEC_DOWN)   run_dec_down_worker(tid);
             else if (job == JOB_PP_PACK)    run_pp_pack_worker();
@@ -1603,19 +1755,46 @@ private:
 
     void coord_loop() {
         auto last_work = std::chrono::steady_clock::now();
-        while (!stop_flag_.load(std::memory_order_acquire)) {
-            int32_t cur_ready = std::atomic_ref<int32_t>(*(int32_t *)&h_mb->gpu_ready).load(std::memory_order_acquire);
-            if (cur_ready <= seen_seq_) {
+        while (!coord_stop_.load(std::memory_order_acquire)) {
+            if (pp_async_pending_.exchange(false, std::memory_order_acq_rel)) {
+                bool ok_pp = compute_prefill_layer(pp_req_il_, pp_req_N_, pp_req_slot_);
+                {
+                    std::lock_guard<std::mutex> lk(pp_done_mtx_);
+                    if (!ok_pp) {
+                        pp_async_failed_.store(true, std::memory_order_release);
+                        pp_async_err_.store(true, std::memory_order_release);
+                    }
+                    pp_async_done_.store(true, std::memory_order_release);
+                }
+                pp_done_cv_.notify_all();
+                last_work = std::chrono::steady_clock::now();
+                continue;
+            }
+            uint32_t cur_ready = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->gpu_ready).load(std::memory_order_acquire);
+            uint32_t cur_err   = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->status_err).load(std::memory_order_acquire);
+            uint32_t cur_abort = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->abort_flag).load(std::memory_order_acquire);
+            uint32_t cur_seen  = seen_seq_.load(std::memory_order_acquire);
+            if (cur_err != 0u || cur_abort != 0u || (int32_t)(cur_ready - cur_seen) <= 0) {
                 auto now = std::chrono::steady_clock::now();
                 if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_work).count() >= 4) {
                     std::unique_lock<std::mutex> lk(sleep_mtx_);
                     active_flag_.store(false, std::memory_order_release);
-                    if (std::atomic_ref<int32_t>(*(int32_t *)&h_mb->gpu_ready).load(std::memory_order_acquire) <= seen_seq_ &&
-                        !stop_flag_.load(std::memory_order_acquire)) {
+                    uint32_t cur_chk  = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->gpu_ready).load(std::memory_order_acquire);
+                    uint32_t err_chk  = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->status_err).load(std::memory_order_acquire);
+                    uint32_t ab_chk   = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->abort_flag).load(std::memory_order_acquire);
+                    uint32_t seen_chk = seen_seq_.load(std::memory_order_acquire);
+                    if ((err_chk != 0u || ab_chk != 0u || (int32_t)(cur_chk - seen_chk) <= 0) &&
+                        !pp_async_pending_.load(std::memory_order_acquire) &&
+                        !coord_stop_.load(std::memory_order_acquire)) {
                         sleep_cv_.wait_for(lk, std::chrono::milliseconds(2), [&]() {
+                            uint32_t r  = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->gpu_ready).load(std::memory_order_acquire);
+                            uint32_t er = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->status_err).load(std::memory_order_acquire);
+                            uint32_t ab = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->abort_flag).load(std::memory_order_acquire);
+                            uint32_t sn = seen_seq_.load(std::memory_order_acquire);
                             return active_flag_.load(std::memory_order_acquire) ||
-                                   stop_flag_.load(std::memory_order_acquire) ||
-                                   std::atomic_ref<int32_t>(*(int32_t *)&h_mb->gpu_ready).load(std::memory_order_acquire) > seen_seq_;
+                                   pp_async_pending_.load(std::memory_order_acquire) ||
+                                   coord_stop_.load(std::memory_order_acquire) ||
+                                   (er == 0u && ab == 0u && (int32_t)(r - sn) > 0);
                         });
                     }
                     active_flag_.store(true, std::memory_order_release);
@@ -1625,15 +1804,31 @@ private:
                 }
                 continue;
             }
-            process_decode_layer();
-            seen_seq_++;
-            std::atomic_ref<int32_t>(*(int32_t *)&h_mb->cpu_done).store(seen_seq_, std::memory_order_release);
+            // [Slice B P1]: Serialize request validation, decode execution, seen_seq_++, and cpu_done
+            // publication under pool_mtx_ so check_and_reset_error() can NEVER race a stale completion!
+            {
+                std::lock_guard<std::mutex> plk(pool_mtx_);
+                uint32_t r_chk  = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->gpu_ready).load(std::memory_order_acquire);
+                uint32_t er_chk = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->status_err).load(std::memory_order_acquire);
+                uint32_t ab_chk = std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->abort_flag).load(std::memory_order_acquire);
+                uint32_t s_chk  = seen_seq_.load(std::memory_order_acquire);
+                if (!coord_stop_.load(std::memory_order_acquire) &&
+                    er_chk == 0u && ab_chk == 0u && (int32_t)(r_chk - s_chk) > 0) {
+                    process_decode_layer_locked();
+                    if (!coord_stop_.load(std::memory_order_acquire) &&
+                        std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->status_err).load(std::memory_order_acquire) == 0u &&
+                        std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->abort_flag).load(std::memory_order_acquire) == 0u) {
+                        uint32_t next_seq = s_chk + 1u;
+                        seen_seq_.store(next_seq, std::memory_order_release);
+                        std::atomic_ref<uint32_t>(*(uint32_t *)&h_mb->cpu_done).store(next_seq, std::memory_order_release);
+                    }
+                }
+            }
             last_work = std::chrono::steady_clock::now();
         }
     }
 
-    void process_decode_layer() {
-        std::lock_guard<std::mutex> plk(pool_mtx_);
+    void process_decode_layer_locked() {
         int il = h_mb->layer_idx;
         int B  = h_mb->batch_size;
         if (il < 0 || il >= n_layer || B <= 0 || B > MCPM_CPU_MAX_BATCH) return;
@@ -1901,11 +2096,12 @@ private:
         size_t total = (size_t)pp_job_N_ * (size_t)n_embd;
         size_t s0 = ((size_t)tid * total) / (size_t)n_threads;
         size_t s1 = ((size_t)(tid + 1) * total) / (size_t)n_threads;
-        // Write sequentially into coherent h_pp_out (single pure write, 0 WC reads!)
+        float * dst = h_pp_out[pp_job_slot_];
+        // Write sequentially into coherent h_pp_out[slot] (single pure write, 0 WC reads!)
         for (size_t i = s0; i < s1; ++i) {
             float sum = 0.0f;
             for (int t = 0; t < n_threads; ++t) sum += pp_tls_out_[(size_t)t * total + i];
-            h_pp_out[i] = sum;
+            dst[i] = sum;
         }
     }
 };
@@ -2018,10 +2214,11 @@ public:
     int n_threads = 0;
     bool dynamic_cache = false;
     MoECpuMailbox * h_mb = nullptr, * d_mb = nullptr;
-    int32_t * h_pp_idx = nullptr;
-    float * h_pp_w = nullptr, * h_pp_out = nullptr, * d_pp_out = nullptr;
-    Q8Blk128 * h_pp_q8 = nullptr, * d_pp_q8 = nullptr;
-    hipEvent_t ev_pp_ready = nullptr;
+    int32_t * h_pp_idx[2] = {nullptr, nullptr};
+    float * h_pp_w[2] = {nullptr, nullptr}, * h_pp_out[2] = {nullptr, nullptr}, * d_pp_out[2] = {nullptr, nullptr};
+    Q8Blk128 * h_pp_q8[2] = {nullptr, nullptr}, * d_pp_q8[2] = {nullptr, nullptr};
+    hipEvent_t ev_pp_ready[2] = {nullptr, nullptr}, ev_pp_consumed[2] = {nullptr, nullptr};
+    bool pp_slot_busy[2] = {false, false};
     std::atomic<uint64_t> stat_dec_gpu_hits{0}, stat_dec_cpu_misses{0}, stat_pp_gpu_hits{0}, stat_pp_cpu_misses{0};
     uint64_t stat_promos_pp = 0, stat_promos_dec = 0;
     double stat_promo_ms = 0.0;
@@ -2032,9 +2229,15 @@ public:
     void reset_stats() {}
     bool verify_bijection() const { return true; }
     bool init(const std::vector<MoECpuLayerRef> &, int, int, int, int, int, int = 0, bool = true) { return false; }
+    bool check_and_reset_error() { return false; }
+    void mark_prefill_error() {}
     void ensure_prefill_buffers(int) {}
     void wake() {}
-    void compute_prefill_layer(int, int) {}
+    void wait_prefill_slot_free(int) {}
+    void start_prefill_layer_async(int, int, int) {}
+    bool wait_prefill_layer_async() { return true; }
+    void mark_prefill_slot_consumed(int, hipStream_t) {}
+    bool compute_prefill_layer(int, int, int = 0) { return true; }
     std::vector<PromoTask> plan_prefill_promotions(size_t = 0) { return {}; }
     std::vector<PromoTask> plan_decode_promotions(int = 8, size_t = 0) { return {}; }
     static bool verify_cache_policy_invariants() { return true; }
